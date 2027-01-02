@@ -26,7 +26,7 @@
   font: 600 12px/1.5 var(--sp-font-mono);
   letter-spacing: .12em;
   text-transform: uppercase;
-  color: var(--sp-launch-accent);
+  color: var(--sp-text);
 }
 
 .sp-home-screen {
@@ -110,12 +110,13 @@
 .sp-launch-modal {
   width: min(1100px, 100%);
   max-height: calc(100dvh - 32px);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-top: 2px solid var(--sp-brass);
   border-radius: 2px;
   padding: 0;
   gap: 0;
-  box-shadow: 0 22px 80px #0009;
+  --sp-shadow-state: 0 22px 80px #0009;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   --sp-launch-space: clamp(14px, 2vw, 26px);
 }
 
@@ -151,11 +152,11 @@
   align-items: start;
 }
 
-.sp-launch-grid[data-tier="star_system"] {
+.sp-launch-grid:is([data-tier="star_system"], [data-tier="province"]) {
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
 }
 
-.sp-launch-grid[data-tier="star_system"] .sp-scenario-grid { grid-template-columns: minmax(0, 1fr); }
+.sp-launch-grid:is([data-tier="star_system"], [data-tier="province"]) .sp-scenario-grid { grid-template-columns: minmax(0, 1fr); }
 
 .sp-launch-grid .sp-scenario-card {
   position: relative;
@@ -167,7 +168,8 @@
 
 .sp-launch-grid .sp-scenario-card.sp-selected {
   border-color: var(--sp-gold);
-  box-shadow: inset 3px 0 var(--sp-gold);
+  --sp-shadow-state: inset 3px 0 var(--sp-gold);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-launch-grid .sp-scenario-thumb {
@@ -183,7 +185,8 @@
   align-self: flex-start;
   background: transparent;
   padding: 0;
-  min-height: 24px;
+  min-height: 32px;
+  min-width: 32px;
   border: none;
   font-weight: 600;
 }
@@ -192,7 +195,7 @@
 .sp-launch-select[aria-pressed="true"] { color: var(--sp-gold); }
 .sp-launch-select[aria-pressed="true"]::before { content: "✓"; }
 .sp-scenario-card:has(.sp-launch-select:is(:hover, :focus-visible)) {
-  outline: 2px solid var(--sp-focus);
+  outline: 2px solid transparent;
   outline-offset: 2px;
 }
 
@@ -208,10 +211,11 @@
 .sp-launch-roles { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .sp-launch-controls .sp-faction-pick { justify-content: space-between; gap: 8px; }
 .sp-launch-controls .sp-faction-pick.sp-btn-active {
-  box-shadow: inset 0 -2px var(--sp-launch-accent);
+  --sp-shadow-state: inset 0 -2px var(--sp-launch-accent);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   background: var(--sp-surface);
   border-color: var(--sp-launch-accent);
-  color: var(--sp-launch-accent);
+  color: var(--sp-text);
 }
 
 .sp-faction-pick .sp-muted { font-size: 12px; }
@@ -256,7 +260,7 @@
 .sp-modal-wide .sp-launch-footer { background: none; padding: 16px 0 0; }
 
 @media (max-width: 900px) {
-  .sp-launch-grid[data-tier="star_system"], .sp-home-factions { grid-template-columns: minmax(0, 1fr); }
+  .sp-launch-grid:is([data-tier="star_system"], [data-tier="province"]), .sp-home-factions { grid-template-columns: minmax(0, 1fr); }
   .sp-home-scrim { background: linear-gradient(90deg, #060e19f5, #060e1980), linear-gradient(0deg, #060e19, transparent); }
   .sp-launch-story { display: block; }
   .sp-launch-story .sp-briefing-banner { width: 100%; max-height: 180px; margin-bottom: 12px; }
@@ -290,3 +294,12 @@
   .sp-launch-grid .sp-scenario-card { padding: 10px 14px; gap: 5px; }
   .sp-launch-controls section { padding-bottom: 10px; margin-bottom: 10px; }
 }
+
+.sp-home-screen .sp-home-scrim { background: linear-gradient(90deg, #071523fa, #071523d9); }
+.sp-home-screen :is(.sp-home-hero, .sp-home-factions, .sp-home-faction-card) {
+  background-color: #071523f0;
+  padding: clamp(10px, 2vw, 22px);
+  border-radius: 6px;
+}
+.sp-launch-controls details label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sp-launch-controls details select { max-width: 100%; }

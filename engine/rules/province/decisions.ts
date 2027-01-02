@@ -2,7 +2,6 @@ import type {
   EntityId,
   EnvironId,
   OperativeId,
-  PdbLevel,
   PlanetId,
   PossessionId,
   Role,
@@ -26,7 +25,7 @@ export interface Tier2DecisionPayloadMap extends HqDecisionPayloadMap {
   readonly "province.upgradePdb": {
     readonly role: Role;
     readonly planetId: PlanetId;
-    readonly targetLevel: PdbLevel;
+    readonly operation: "place_up" | "raise_level" | "reduce_level";
   };
   readonly "province.deployReinforcements": {
     readonly role: Role;
@@ -40,6 +39,7 @@ export interface Tier2DecisionPayloadMap extends HqDecisionPayloadMap {
   readonly "space.hyperjump": {
     readonly unitIds: readonly UnitId[];
     readonly fromSystemId: SystemId;
+    readonly useConcealedNav2?: boolean;
     readonly toSystemId: SystemId;
     readonly targetPlanetId: PlanetId | null;
   };
@@ -58,6 +58,7 @@ export interface Tier2DecisionPayloadMap extends HqDecisionPayloadMap {
   };
   readonly "space.declareBattle": {
     readonly planetId: PlanetId;
+    readonly targetKind: "interception" | "open_fleet" | "pdb";
     readonly attackerUnitIds: readonly UnitId[];
     readonly defenderUnitIds: readonly UnitId[];
   };
@@ -102,12 +103,13 @@ export interface Tier2DecisionPayloadMap extends HqDecisionPayloadMap {
   readonly "landing.surfaceMove": {
     readonly planetId: PlanetId;
     readonly targetEnvironId: EnvironId;
+    readonly landingPriorityOrder?: readonly UnitId[];
     readonly landingUnitIds: readonly UnitId[];
   };
   readonly "landing.blockadeSelect": {
     readonly planetId: PlanetId;
     readonly targetEnvironId: EnvironId;
-    readonly blockedUnitIds: readonly UnitId[];
+    readonly landingPriorityOrder: readonly UnitId[];
   };
   readonly "landing.determinedAssault": {
     readonly environId: EnvironId;
@@ -291,7 +293,7 @@ export const TIER2_DECISION_CATALOG: Readonly<Record<Tier2DecisionKind, Tier2Dec
       kind: "province.orbitalRescue",
       subsystem: "missions",
       surface: "slideover",
-      allowedRoles: Object.freeze(["insurgent"] as const),
+      allowedRoles: Object.freeze(["insurgent", "hegemony"] as const),
     }),
     "hq.setupSelect": Object.freeze({
       kind: "hq.setupSelect",

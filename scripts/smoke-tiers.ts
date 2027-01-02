@@ -1,6 +1,15 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { RandomLegalAgent } from "../engine/ai/index.js";
+import {
+  AggressiveRandomAgentV2,
+  createCandidateLegalActionSpace,
+  createDecisionContext,
+  createObserveContext,
+  ProvinceHeuristicAgentV2,
+  RandomLegalAgent,
+  resolveProvinceAiProfileConfig,
+  UniformRandomAgentV2,
+} from "../engine/ai/index.js";
 import type {
   CampaignPack,
   GalacticEventDef,
@@ -10,7 +19,8 @@ import type {
 } from "../engine/core/campaign.js";
 import { canonicalStringify, compareOrdinal } from "../engine/core/canonical.js";
 import type { SeatClient } from "../engine/core/client.js";
-import type { HqMode, RulesTier } from "../engine/core/config.js";
+import type { HqMode, RulesTier, RulesetConfig } from "../engine/core/config.js";
+import { ALL_DECISION_KINDS } from "../engine/core/decisions.js";
 import { LocalGameHost } from "../engine/core/host.js";
 import type {
   EntityId,
@@ -23,7 +33,9 @@ import type {
   UnitTemplateId,
 } from "../engine/core/ids.js";
 import { checkStateInvariants } from "../engine/core/invariants.js";
-import { createRng, nextInt, rollDie, type SeededRngState } from "../engine/core/rng.js";
+import type { ObservedStateV2 } from "../engine/core/observation.js";
+import type { GameState } from "../engine/core/state.js";
+import { createRng, nextInt, type SeededRngState } from "../engine/core/rng.js";
 import { loadCampaignPackFromDir } from "../engine/loader/node.js";
 import { compileRuleset, computeCanonicalFingerprint } from "../engine/rules/compile.js";
 import {
@@ -64,31 +76,12 @@ import {
   type GalacticUnitTemplate,
   type SeatRedactedGalacticEventPrompt,
 } from "../engine/rules/galactic/index.js";
-import {
-  buildLegalHqRelocations,
-  buildLegalHqSetupSelections,
-  buildLegalHqSweeps,
-  createInitialHqState,
-  decrementHqCooldown,
-  handleHqInitiateRelocation,
-  handleHqSetupSelect,
-  handleHqSweep,
-  resolveEndOfHegemonyTurnCheckpoint,
-  type HqSiteCandidate,
-  type HqState,
-} from "../engine/rules/hq/index.js";
-import {
-  advanceProvinceClock,
-  createInitialProvinceClock,
-  validateTier2DecisionRole,
-  type ProvinceClock,
-} from "../engine/rules/province/index.js";
-import {
-  previewHqRelocation,
-  previewHqSweep,
-  previewHyperjump,
-  type TaxRateChoice,
-} from "../engine/rules/queries/index.js";
+import type { PublicRules } from "../engine/rules/forward-model/types.js";
+import { buildLegalActionSpace, type ActivePromptHint } from "../engine/rules/forward-model/legal-space.js";
+import { provinceEconomyContext, setupHqSites } from "../engine/rules/province/economy.js";
+import { composeProvinceKernel } from "../engine/rules/province/kernel.js";
+import { createProvinceInitialState } from "../engine/rules/province/session.js";
+import { type TaxRateChoice } from "../engine/rules/queries/index.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../engine/rules/tables/planet-control.js";
 import { createStarSystemGameState } from "../engine/rules/setup.js";
 import { buildPublicCatalog, createStarSystemKernel } from "../engine/rules/star-system.js";
@@ -226,6 +219,7 @@ async function runStarSystemSingleSeed(
       if (!res.ok) {
         throw new Error(`Star system submit failed (${res.code}): ${res.message}`);
       }
+      if ("awaitingPeer" in res) throw new Error("Expected a resolved local submission.");
       actionTrace.push(JSON.stringify({ role, kind: action.kind, payload: action.payload }));
       steps += 1;
       submittedThisIter = true;
@@ -273,341 +267,243 @@ async function runStarSystemSingleSeed(
 // Tier 2 Province Smoke Runner
 // ============================================================================
 
-export function runProvinceSingleSeed(
+const provinceProfiles: readonly Partial<RulesetConfig>[] = [
+  { hqMode: "relocatable_extension", variantProfile: "standard" },
+  { hqMode: "fixed_baseline", variantProfile: "standard" },
+  { hqMode: "relocatable_extension", variantProfile: "optional_balance" },
+  { hqMode: "relocatable_extension", variantProfile: "extended_overhaul" },
+];
+
+// Keep the soak bounded. Agents choose from public legal candidates, with stationary
+// forces, scheduled reinforcements and at most one HQ sweep per Insurgent turn.
+function provinceSmokeActions(
+  observed: ObservedStateV2,
+  publicRules: PublicRules,
+  { kind, context }: ActivePromptHint,
+  lastSweepTurn: number,
+  designatedPlanets: readonly PlanetId[],
+) {
+  const { catalog } = publicRules;
+  const legalActions = buildLegalActionSpace(observed, publicRules, { kind, context });
+  if (kind === "province.deployReinforcements" && observed.phase === "setup_purchase_deploy") {
+    // A single destination cannot accommodate mixed terrain and orbital starting forces.
+    const role = observed.viewerRole;
+    const controlled = observed.planets.filter(p => p.controlState === role + "_controlled" ||
+      (role === "insurgent" && p.controlState === "rebellion")).map(p => p.id);
+    const planets = controlled.length ? controlled : designatedPlanets;
+    const sites = catalog.systems.flatMap(system => system.planets.filter(p => planets.includes(p.id)));
+    // Leave designated Insurgent deployment planets open where other sites are available.
+    const preferred = role === "hegemony" ? sites.filter(p => !designatedPlanets.includes(p.id)) : sites;
+    const groups = [preferred, sites.filter(p => !preferred.includes(p))].map(group => group.flatMap(p => [
+      { kind: "orbit", planetId: p.id },
+      ...p.environs.map(e => ({ kind: "environ", environId: e.id, terrain: e.environType })),
+    ]));
+    const partial = buildLegalActionSpace(observed, publicRules, {
+      kind,
+      context: { role, ...(context["isFixedStartingBatch"] === true ? { isFixedStartingBatch: true } : {}) },
+    });
+    const placements: { unitIds: string[]; destination: Record<string, string> }[] = [];
+    const deployment = () => ({ type: kind, data: { role, deploymentKind: "staged_purchase", placements } });
+    for (const unit of observed.setupPool ?? []) {
+      const affinity = unit.environAffinity ?? Object.keys(catalog.startingForceAffinitiesByRole?.[role][unit.templateId] ?? {})[0];
+      const placed = groups.some(destinations => destinations.some((site, index) => {
+        if ("terrain" in site && affinity && site.terrain !== affinity) return false;
+        const destination = "terrain" in site ? { kind: site.kind, environId: site.environId } : site;
+        placements.push({ unitIds: [unit.id], destination });
+        if (partial.contains(deployment())) {
+          // Spread starting forces across sites before stacking more units.
+          destinations.splice(index, 1);
+          destinations.push(site);
+          return true;
+        }
+        placements.pop();
+        return false;
+      }));
+      if (!placed) throw new Error(`Cannot deploy ${unit.templateId} during setup`);
+    }
+    if (!legalActions.contains(deployment())) throw new Error("No complete legal setup deployment");
+    return createCandidateLegalActionSpace([deployment()]);
+  }
+  if (kind === "province.deployReinforcements" && !observed.phase.startsWith("setup")) {
+    const scheduled = legalActions.enumerate(256).filter(a => a.data?.["deploymentKind"] === "scheduled_reinforcement");
+    const orbital = scheduled.filter(a => {
+      const placements = a.data?.["placements"];
+      return Array.isArray(placements) && placements.every(p => p.destination.kind === "orbit");
+    });
+    if (scheduled.length) return createCandidateLegalActionSpace(orbital.length ? orbital : scheduled);
+  }
+  const pass = { type: kind, data: { pass: true } };
+  if (kind === "missions.assign") {
+    // Keep the assignment tree small by sending one operative on one mission.
+    const candidates = legalActions.enumerate(64).flatMap(action => {
+      const assignments = action.data?.["assignments"];
+      if (!Array.isArray(assignments) || assignments.length !== 1) return [];
+      const [assignment] = assignments;
+      const memberIds = assignment.memberIds.slice(0, 1);
+      const candidate = { type: kind, data: { assignments: [{ ...assignment, memberIds }] } };
+      return legalActions.contains(candidate) ? [candidate] : [];
+    });
+    if (candidates.length) return createCandidateLegalActionSpace([...(legalActions.contains(pass) ? [pass] : []), ...candidates]);
+  }
+  const stationary = kind.startsWith("space.") || kind === "ops.move" ||
+    kind === "landing.surfaceMove" || kind === "reaction.move";
+  const optionalPurchase = kind === "province.purchaseUnits" &&
+    (observed.phase !== "setup_purchase_deploy" || observed.viewerRole === "insurgent");
+  const swept = kind === "hq.sweep" && lastSweepTurn === observed.turn;
+  if ((stationary || optionalPurchase || swept || kind === "province.upgradePdb") && legalActions.contains(pass)) {
+    return createCandidateLegalActionSpace([pass]);
+  }
+  return legalActions;
+}
+
+function continuation(state: GameState): string {
+  return computeCanonicalFingerprint({
+    frames: state.frameStack ?? [],
+    window: state.activeDecisionWindow ?? null,
+    pending: state.pendingDecisions,
+  });
+}
+
+function provinceResult(state: GameState, host: LocalGameHost) {
+  const outcome = state.board!.outcome;
+  return {
+    turns: outcome?.turn ?? state.turn,
+    winner: outcome?.winner ?? "none" as const,
+    reason: outcome?.reason ?? "incomplete",
+    hash: host.getStateHash(),
+  };
+}
+
+export async function runProvinceSingleSeed(
   campaign: CampaignPack,
   scenario: ScenarioDef,
   seed: number,
-): {
-  readonly turns: number;
-  readonly steps: number;
-  readonly winner: Role | "none";
-  readonly reason: string;
-  readonly hash: string;
-  readonly infiniteLoop: boolean;
-  readonly invariantViolations: readonly string[];
-  readonly actionLog: readonly string[];
-} {
-  const compiled = compileRuleset(scenario.ruleset);
-  const hqMode = compiled.hqMode;
-  const allowStationary = scenario.ruleset.allowStationaryOrbitalInterception === true;
-  const activeSystems = resolveScenarioSystems(campaign, scenario);
-  const homeworldPlanetIds = new Set<PlanetId>();
-  for (const pids of Object.values(campaign.galaxy.populationHomeworlds ?? {})) {
-    for (const pid of pids) {
-      homeworldPlanetIds.add(pid);
+  options?: {
+    readonly rulesetOverride?: Partial<RulesetConfig>;
+    readonly agentProfile?: "heuristic" | "uniform" | "aggressive";
+  },
+) {
+  const compiled = compileRuleset({ ...scenario.ruleset, ...options?.rulesetOverride });
+  const ruleset = compiled.config;
+  const context = { campaign, ruleset: compiled };
+
+  function freshHost() {
+    const initial = createProvinceInitialState({ campaign, scenarioId: scenario.id, seed, rulesetConfig: ruleset });
+    if (compiled.hqMode !== "disabled" && !setupHqSites(initial.board, provinceEconomyContext(context, scenario.id)).length) {
+      throw new Error("Province setup has no legally eligible HQ sites.");
     }
+    const host = new LocalGameHost(initial, { kernel: composeProvinceKernel(context) });
+    const boot = host.bootstrap();
+    if (!boot.ok) throw new Error(`Province bootstrap failed (${boot.code}): ${boot.message}`);
+    return host;
   }
 
-  const sites: HqSiteCandidate[] = [];
-  for (const sys of activeSystems) {
-    for (const planet of sys.planets) {
-      for (const env of planet.environs) {
-        sites.push(
-          Object.freeze({
-            environId: env.id,
-            planetId: planet.id,
-            systemId: sys.id,
-            hqForbiddenSystem: sys.hqForbidden === true,
-            isPopulationHomeworld: homeworldPlanetIds.has(planet.id),
-            hasActiveSecret: false,
-            isHqEligible: env.isHqEligible ?? env.environType !== "urban",
-            occupiedByHegemonyMilitary: false,
-            previouslySwept: false,
-            hidingCapacity: env.hidingCapacity ?? env.size,
-            searchModifier: env.searchModifier ?? 0,
-          }),
-        );
-      }
-    }
-  }
-
-  const effectiveSites: HqSiteCandidate[] = sites;
-
-  let rng = createRng(seed);
-  let clock: ProvinceClock = createInitialProvinceClock();
-  let hqState: HqState = createInitialHqState({
-    tier: "province",
-    mode: hqMode,
-    startingPrivateBalance: scenario.startingForcePoints?.insurgent ?? 4,
-    config: {
-      ...(scenario.ruleset.hqConcealmentModifier !== undefined
-        ? { hqConcealmentModifier: scenario.ruleset.hqConcealmentModifier }
-        : {}),
-      ...(scenario.ruleset.hqRelocationCooldownPlayerTurns !== undefined
-        ? { hqRelocationCooldownPlayerTurns: scenario.ruleset.hqRelocationCooldownPlayerTurns }
-        : {}),
-      ...(scenario.ruleset.hqRelocationInterruptionCooldownPlayerTurns !== undefined
-        ? {
-            hqRelocationInterruptionCooldownPlayerTurns:
-              scenario.ruleset.hqRelocationInterruptionCooldownPlayerTurns,
-          }
-        : {}),
-    },
+  const host = freshHost();
+  const catalog = { ...host.getRoleView("insurgent").catalog, ...buildPublicCatalog(campaign, scenario.id, ruleset) };
+  const publicRules = { catalog, ruleset, rulesHash: compiled.fingerprint };
+  const profile = resolveProvinceAiProfileConfig("standard", "balanced");
+  const seats = (["insurgent", "hegemony"] as const).map(role => {
+    const session = host.createPlayerSession(role);
+    const agentSeed = `${seed}:${role}`;
+    const agent = options?.agentProfile === "uniform" ? new UniformRandomAgentV2({ role })
+      : options?.agentProfile === "aggressive" ? new AggressiveRandomAgentV2({ role })
+      : new ProvinceHeuristicAgentV2({ role, agentSeed });
+    const initialObserved = host.getObservedStateV2(role);
+    agent.init(publicRules, { role, campaignId: campaign.manifest.id, scenarioId: scenario.id, initialObserved }, profile);
+    return { session, agent, agentSeed, lastSweepTurn: 0, nextSeq: initialObserved.obsSeq + 1 };
   });
-
-  // Exercise pure Tier 2 queries deterministically
-  if (activeSystems.length >= 2) {
-    previewHyperjump({
-      systems: activeSystems,
-      fromSystemId: activeSystems[0]!.id,
-      toSystemId: activeSystems[1]!.id,
-      stackNavigationRatings: [3],
-    });
-  }
-
-  const transportId = campaign.possessions.transports[0]?.id ?? "smoke_tr_01";
-  const pilotId =
-    campaign.characters.find((c) => c.role === "insurgent")?.id ??
-    campaign.characters[0]?.id ??
-    "smoke_pilot_01";
-
-  const turnLimit = Math.max(1, scenario.turnLimit);
-  const maxSteps = Math.max(500, turnLimit * 60);
-  let steps = 0;
-  let lastPlayerTurnOrdinal = -1;
-  let infiniteLoop = false;
-  let finalWinner: Role | "none" = "none";
-  let finalReason = "incomplete";
   const invariantViolations: string[] = [];
+  function checkedSnapshot(source: LocalGameHost) {
+    const state = source.getStateSnapshot();
+    const inv = checkStateInvariants(state);
+    if (!inv.ok) {
+      for (const v of inv.violations) invariantViolations.push(`Revision ${state.revision} ${v.code}: ${v.message}`);
+    }
+    return state;
+  }
+
   const actionLog: string[] = [];
-
-  const checkProvinceInvariants = (): boolean => {
-    if (clock.playerTurnOrdinal < lastPlayerTurnOrdinal) {
-      invariantViolations.push(
-        `Non-monotonic playerTurnOrdinal: ${clock.playerTurnOrdinal} < ${lastPlayerTurnOrdinal}`,
+  let state = checkedSnapshot(host);
+  const continuations = [continuation(state)];
+  const maxSteps = 1000 * (scenario.turnLimit + 1);
+  while (!state.board!.outcome && actionLog.length < maxSteps) {
+    const { gameTurn, turnSlot, activeRole } = state.board!.province!.clock;
+    let committed = false;
+    for (const seat of seats) {
+      const { session, agent, agentSeed } = seat;
+      const prompt = await session.getActiveDecision();
+      if (!prompt) continue;
+      const observed = await session.getSnapshot();
+      if (seat.nextSeq <= observed.obsSeq) {
+        const batch = await session.getObservationBatch(seat.nextSeq);
+        agent.observe(batch, createObserveContext(agentSeed, profile.budget.maxBeliefParticles));
+        seat.nextSeq = batch.toSeq + 1;
+      }
+      const { promptOrdinal, kind, context, deadlinePhase } = prompt;
+      const legalActions = provinceSmokeActions(
+        observed, publicRules, { kind, context }, seat.lastSweepTurn, scenario.startingInsurgentDeploymentPlanetIds ?? [],
       );
-      return false;
-    }
-    lastPlayerTurnOrdinal = clock.playerTurnOrdinal;
-    if (hqState.cooldownRemainingPlayerTurns < 0) {
-      invariantViolations.push(`Negative HQ cooldown: ${hqState.cooldownRemainingPlayerTurns}`);
-      return false;
-    }
-    if (hqState.insurgentPrivateBalance < 0) {
-      invariantViolations.push(`Negative HQ private balance: ${hqState.insurgentPrivateBalance}`);
-      return false;
-    }
-    return true;
-  };
-
-  while (steps < maxSteps && clock.phase !== "game_over") {
-    steps += 1;
-    if (!checkProvinceInvariants()) {
+      const { action } = await agent.decide(
+        { promptOrdinal, kind, context, deadlinePhase, legalActions, observed },
+        createDecisionContext(agentSeed, observed.obsSeq, promptOrdinal, profile.budget),
+      );
+      const selected = ALL_DECISION_KINDS.find(k => k === action.type);
+      if (!selected) throw new Error(`Unknown Province decision ${action.type}`);
+      const payload: Readonly<Record<string, unknown>> = selected === "missions.drawOrStop" || selected === "missions.bankOrContinue"
+        ? { decision: action.data?.["decision"] } : action.data ?? {};
+      const result = await session.submitDecision({
+        decisionToken: prompt.decisionToken, action: { kind: selected, payload },
+      });
+      if (!result.ok) throw new Error(`Revision ${state.revision} ${selected}: ${result.code} ${result.message}`);
+      if ("awaitingPeer" in result) throw new Error("Expected a resolved local submission.");
+      if (selected === "hq.sweep") seat.lastSweepTurn = observed.turn;
+      const target = selected === "hq.sweep" && !payload["pass"] && typeof payload["environId"] === "string"
+        ? ":" + payload["environId"] : "";
+      actionLog.push(`turn${gameTurn}:${activeRole}:slot${turnSlot}:${selected}${target}`);
+      state = checkedSnapshot(host);
+      continuations.push(continuation(state));
+      committed = true;
       break;
     }
-
-    if (clock.phase === "setup_hq_select" && hqMode !== "disabled") {
-      const roleCheck = validateTier2DecisionRole("hq.setupSelect", "insurgent");
-      if (!roleCheck.ok) {
-        invariantViolations.push(roleCheck.message);
-        break;
-      }
-      const legalSetups = buildLegalHqSetupSelections(hqState, { sites: effectiveSites });
-      if (legalSetups.length === 0) {
-        throw new Error(
-          `Scenario "${scenario.id}" requires HQ setup (hqMode=${hqMode}) but has 0 legally eligible HQ sites.`,
-        );
-      }
-      const pick = nextInt(rng, 0, legalSetups.length - 1, "setup");
-      rng = pick.next;
-      const chosen = legalSetups[pick.value]!;
-      const res = handleHqSetupSelect(hqState, chosen, { sites: effectiveSites });
-      if (!res.ok) {
-        invariantViolations.push(`hq.setupSelect failed: ${res.message}`);
-        break;
-      }
-      if (res.state !== undefined) {
-        hqState = res.state;
-      }
-      actionLog.push(`T0:hq.setupSelect:${chosen.environId}`);
-    } else if (clock.phase === "reinforcements_and_fp") {
-      hqState = Object.freeze({
-        ...hqState,
-        insurgentPrivateBalance: hqState.insurgentPrivateBalance + 2,
-      });
-    } else if (
-      clock.phase === "hq_transit_init" &&
-      hqMode === "relocatable_extension" &&
-      clock.activeRole === "insurgent"
-    ) {
-      const relocCtx = {
-        sites: effectiveSites,
-        transports: [
-          {
-            transportId,
-            pilotId,
-            pilotNavigation: 3,
-            pilotOwnsTransport: true,
-            transportDamaged: false,
-          },
-        ],
-        currentTurn: clock.gameTurn,
-        currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
-        isStartOfInsurgentCharacterMovement: true,
-      };
-      const legalRelocs = buildLegalHqRelocations(hqState, relocCtx);
-      if (legalRelocs.length > 0) {
-        const coin = nextInt(rng, 0, 1, "dice");
-        rng = coin.next;
-        if (coin.value === 1) {
-          const pick = nextInt(rng, 0, legalRelocs.length - 1, "dice");
-          rng = pick.next;
-          const chosen = legalRelocs[pick.value]!;
-          const depRoll = rollDie(rng, 6, "dice");
-          rng = depRoll.next;
-          const depDetected = depRoll.value === 1;
-          const destSite = effectiveSites.find((s) => s.environId === chosen.destinationEnvironId)!;
-          previewHqRelocation({
-            viewerRole: "insurgent",
-            hqMode,
-            tier: "province",
-            hqDestroyed: hqState.destroyed,
-            alreadyInTransit: hqState.inTransit !== null,
-            isStartOfInsurgentCharacterMovement: true,
-            insurgentPrivateBalance: hqState.insurgentPrivateBalance,
-            cooldownRemainingPlayerTurns: hqState.cooldownRemainingPlayerTurns,
-            destinationEligible: destSite.isHqEligible,
-            hasEligibleOwnerTransport: true,
-          });
-          const res = handleHqInitiateRelocation(hqState, chosen, relocCtx, depDetected);
-          if (!res.ok) {
-            invariantViolations.push(`hq.initiateRelocation failed: ${res.message}`);
-            break;
-          }
-          if (res.state !== undefined) {
-            hqState = res.state;
-          }
-          actionLog.push(`T${clock.gameTurn}:hq.relocate:${chosen.destinationEnvironId}:${depDetected}`);
-        }
-      }
-    } else if (
-      clock.phase === "opposing_search" &&
-      clock.activeRole === "insurgent" &&
-      hqMode === "relocatable_extension"
-    ) {
-      const searchGroupsByEnviron: Record<
-        EnvironId,
-        readonly {
-          readonly mode: "military" | "character";
-          readonly searcherIds: readonly EntityId[];
-          readonly rawSearchStrength: number;
-          readonly alreadySearched: boolean;
-        }[]
-      > = {};
-      for (const s of effectiveSites.slice(0, 6)) {
-        searchGroupsByEnviron[s.environId] = [
-          {
-            mode: "military",
-            searcherIds: ["smoke_heg_searcher_1"],
-            rawSearchStrength: 4,
-            alreadySearched: false,
-          },
-        ];
-      }
-      const sweepCtx = {
-        sites: effectiveSites,
-        isHegemonyOpposingSearchPhase: true,
-        searchGroupsByEnviron,
-        currentTurn: clock.gameTurn,
-        currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
-      };
-      const legalSweeps = buildLegalHqSweeps(hqState, sweepCtx);
-      if (legalSweeps.length > 0) {
-        const pick = nextInt(rng, 0, legalSweeps.length - 1, "dice");
-        rng = pick.next;
-        const chosen = legalSweeps[pick.value]!;
-        const sweepDie = rollDie(rng, 6, "dice");
-        rng = sweepDie.next;
-        const targetSite = effectiveSites.find((s) => s.environId === chosen.environId)!;
-        previewHqSweep({
-          environId: chosen.environId,
-          mode: chosen.mode,
-          rawSearchStrength: 4,
-          environHidingCapacity: targetSite.hidingCapacity,
-          environSearchModifier: targetSite.searchModifier,
-          hqConcealmentModifier: hqState.concealmentModifier,
-          isPubliclyHqEligible: targetSite.isHqEligible && !targetSite.hqForbiddenSystem,
-        });
-        const res = handleHqSweep(hqState, chosen, sweepCtx, sweepDie.value);
-        if (!res.ok) {
-          invariantViolations.push(`hq.sweep failed: ${res.message}`);
-          break;
-        }
-        if (res.state !== undefined) {
-          hqState = res.state;
-        }
-        actionLog.push(
-          `T${clock.gameTurn}:slot${clock.turnSlot}:hq.sweep:${chosen.environId}:d${sweepDie.value}`,
-        );
-      }
-    } else if (clock.phase === "end_of_player_turn" && clock.turnSlot === 1) {
-      hqState = decrementHqCooldown(hqState);
-    } else if (clock.phase === "control_checkpoint_recheck") {
-      const destId = hqState.inTransit?.destinationEnvironId;
-      const destSite =
-        destId !== undefined
-          ? effectiveSites.find((s) => s.environId === destId) ?? null
-          : null;
-      const arrDie = rollDie(rng, 6, "dice");
-      rng = arrDie.next;
-      const cp = resolveEndOfHegemonyTurnCheckpoint(hqState, {
-        currentTurn: clock.gameTurn,
-        currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
-        destinationSite: destSite,
-        rollArrivalDetected: () => arrDie.value === 1,
-        evaluateVictory: () =>
-          clock.gameTurn >= turnLimit
-            ? { winner: "hegemony", reason: "turn_limit_reached" }
-            : null,
-      });
-      hqState = cp.state;
-      actionLog.push(`T${clock.gameTurn}:checkpoint:${cp.stepOrder.join(">")}`);
-      if (cp.victoryResult !== null) {
-        const vic = cp.victoryResult as { readonly winner: Role; readonly reason: string };
-        finalWinner = vic.winner;
-        finalReason = vic.reason;
-        clock = Object.freeze({ ...clock, strategicStage: "game_over", phase: "game_over" });
-        break;
-      }
-    }
-
-    clock = advanceProvinceClock(clock, {
-      hqMode,
-      allowStationaryOrbitalInterception: allowStationary,
-    });
-
-    if (clock.gameTurn > turnLimit) {
-      finalWinner = "hegemony";
-      finalReason = "turn_limit_reached";
-      clock = Object.freeze({ ...clock, strategicStage: "game_over", phase: "game_over" });
-      break;
-    }
+    if (!committed) throw new Error(`No Province decision at revision ${state.revision}`);
   }
 
-  checkProvinceInvariants();
-
-  if (steps >= maxSteps && clock.phase !== "game_over") {
-    infiniteLoop = true;
+  const live = provinceResult(state, host);
+  const replay = host.exportFullGenesisReplay();
+  function verifyReplay(): string | undefined {
+    const restored = freshHost();
+    function compareStep(revision: number) {
+      const snapshot = checkedSnapshot(restored);
+      // The host includes barrier commitments and the event prefix digest in its V3 hash.
+      if (snapshot.revision !== revision || restored.getStateHash() !== replay.stateHashesByRevision?.[revision]) {
+        throw new Error(`Revision or state hash mismatch at revision ${revision}`);
+      }
+      if (continuation(snapshot) !== continuations[revision]) {
+        throw new Error(`Continuation mismatch at revision ${revision}`);
+      }
+      return snapshot;
+    }
+    let snapshot = compareStep(0);
+    for (const record of replay.actions) {
+      const step = restored.replayRecordedAction(record);
+      if (!step.ok) return `Replay failed at revision ${record.revision}: ${step.error}`;
+      snapshot = compareStep(record.revision);
+    }
+    if (!state.board!.outcome || canonicalStringify(provinceResult(snapshot, restored)) !== canonicalStringify(live)) {
+      return "Terminal outcome or hash mismatch";
+    }
+    return undefined;
   }
-
-  const hash = computeCanonicalFingerprint({
-    clock,
-    hqState,
-    rng,
-    finalWinner,
-    finalReason,
-    actionLog,
-  });
-
+  let replayMismatchDetail;
+  try {
+    replayMismatchDetail = verifyReplay();
+  } catch (error) {
+    replayMismatchDetail = error instanceof Error ? error.message : String(error);
+  }
   return {
-    turns: Math.min(clock.gameTurn, turnLimit),
-    steps,
-    winner: finalWinner,
-    reason: finalReason,
-    hash,
-    infiniteLoop,
-    invariantViolations,
-    actionLog,
+    ...live, steps: actionLog.length, infiniteLoop: !state.board!.outcome, invariantViolations,
+    actionLog: actionLog as readonly string[], replayMatched: replayMismatchDetail === undefined,
+    ...(replayMismatchDetail !== undefined && { replayMismatchDetail }),
   };
 }
 
@@ -781,8 +677,7 @@ export function buildInitialGalacticStateFromCampaign(
       role: u.role,
       category: u.category,
       recruitmentCategory: recCat,
-      recruitmentSources:
-        u.recruitmentSources !== undefined ? [...u.recruitmentSources] : ["resource_track"],
+      recruitmentSources: u.recruitmentSources ?? ["resource_track"],
       resourceCost: u.resourceCost ?? Math.max(1, u.forcePointCost),
       upkeepCost: u.upkeepCost ?? 0,
       unpaidUpkeepBehavior:
@@ -2150,7 +2045,7 @@ export function runGalacticSingleSeed(
 export async function runTierSmoke(
   campaign: CampaignPack,
   scenarioId: string,
-  options: { readonly seeds: number; readonly seedStart?: number },
+  options: { readonly seeds: number; readonly seedStart?: number; readonly multiProfile?: boolean },
 ): Promise<TierSmokeReport> {
   const scenario = campaign.scenarios.find((s) => s.id === scenarioId);
   if (scenario === undefined) {
@@ -2180,12 +2075,14 @@ export async function runTierSmoke(
     try {
       let run1;
       let run2;
+      let mismatch: string | undefined;
       if (compiled.config.tier === "star_system") {
         run1 = await runStarSystemSingleSeed(campaign, scenario, seed);
         run2 = await runStarSystemSingleSeed(campaign, scenario, seed);
       } else if (compiled.config.tier === "province") {
-        run1 = runProvinceSingleSeed(campaign, scenario, seed);
-        run2 = runProvinceSingleSeed(campaign, scenario, seed);
+        run1 = await runProvinceSingleSeed(campaign, scenario, seed, options.multiProfile
+          ? { rulesetOverride: provinceProfiles[i % provinceProfiles.length]! } : undefined);
+        if (!run1.replayMatched) mismatch = run1.replayMismatchDetail ?? "Province replay mismatch";
       } else {
         run1 = runGalacticSingleSeed(campaign, scenario, seed);
         run2 = runGalacticSingleSeed(campaign, scenario, seed);
@@ -2203,7 +2100,10 @@ export async function runTierSmoke(
           errors.push(`Seed ${seed} invariant: ${v}`);
         }
       }
-      if (run1.hash !== run2.hash) {
+      if (mismatch !== undefined) {
+        replayMismatches += 1;
+        errors.push(`Seed ${seed}: ${mismatch}`);
+      } else if (run2 && run1.hash !== run2.hash) {
         replayMismatches += 1;
         errors.push(`Seed ${seed}: replay hash mismatch (${run1.hash} !== ${run2.hash}).`);
       }
@@ -2247,20 +2147,24 @@ export async function runTierSmoke(
   };
 }
 
-function parseCliArgs(argv: readonly string[]): {
+export function parseCliArgs(argv: readonly string[]): {
   readonly campaignDir: string;
   readonly scenarioId: string;
   readonly seeds: number;
   readonly seedStart: number;
+  readonly multiProfile: boolean;
 } {
   let campaignDir = "";
   let scenarioId = "";
   let seeds = 50;
   let seedStart = 1;
+  let multiProfile = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === "--campaign" && argv[i + 1] !== undefined) {
+    if (arg === "--multi-profile") {
+      multiProfile = true;
+    } else if (arg === "--campaign" && argv[i + 1] !== undefined) {
       campaignDir = argv[i + 1]!;
       i += 1;
     } else if (arg === "--scenario" && argv[i + 1] !== undefined) {
@@ -2277,10 +2181,10 @@ function parseCliArgs(argv: readonly string[]): {
 
   if (campaignDir.length === 0 || scenarioId.length === 0 || !Number.isFinite(seeds) || seeds < 1) {
     throw new Error(
-      "Usage: node dist/scripts/smoke-tiers.js --campaign <dir> --scenario <id> --seeds <N> [--seed-start <S>]",
+      "Usage: node dist/scripts/smoke-tiers.js --campaign <dir> --scenario <id> --seeds <N> [--seed-start <S>] [--multi-profile]",
     );
   }
-  return { campaignDir, scenarioId, seeds, seedStart };
+  return { campaignDir, scenarioId, seeds, seedStart, multiProfile };
 }
 
 const isMain =
@@ -2301,6 +2205,7 @@ if (isMain) {
   runTierSmoke(loaded.value, args.scenarioId, {
     seeds: args.seeds,
     seedStart: args.seedStart,
+    multiProfile: args.multiProfile,
   })
     .then((report) => {
       console.log(JSON.stringify(report, null, 2));

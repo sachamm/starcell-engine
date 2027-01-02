@@ -1,4 +1,4 @@
-import type { CreatureDef } from "../../core/campaign.js";
+import type { CreatureDef, PossessionMode, SovereignDef, StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type { DecisionPrompt } from "../../core/decisions.js";
 import type { OperativeCombatFrame } from "../../core/frames.js";
@@ -6,24 +6,31 @@ import type {
   CombatMode,
   CombatObjective,
   CreatureId,
+  EntityId,
   EnvironId,
   OperativeId,
   PossessionId,
   Role,
   SpeciesId,
 } from "../../core/ids.js";
-import { nextInt, rollDie } from "../../core/rng.js";
-import type { GameState } from "../../core/state.js";
+import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
+import type { GameState, OperativeState } from "../../core/state.js";
+import { evaluateOperativeTraits } from "../../core/trait-resolve.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { FrameHandler, ProfileProviderFn, RuleContext } from "../contracts.js";
 import { evaluateCondition } from "../effects/conditions.js";
 import {
+  accumulateGroupBonusDrawDelta as sharedAccumulateGroupBonusDrawDelta,
   allocateId,
   appendDomainEvent,
   clearDanglingPrisonerGuards,
   findCharacterDef,
   findCreatureDef,
+  findEnvironDef,
+  findPossessionDef,
   findSpeciesDef,
   findUnitTemplateDef,
+  getActualController,
   getEffectiveEndurance,
   getEffectiveOperativeStat,
   getOperativesInEnviron,
@@ -32,13 +39,19 @@ import {
   requireBoard,
 } from "../effects/helpers.js";
 import { executeEffects, expireModifiersForPhase } from "../effects/interpreter.js";
-import { disposeOperativeEquipment } from "../possessions/disposal.js";
+import {
+  disposeOperativeEquipment,
+  retireProvinceSubstitute,
+} from "../possessions/disposal.js";
 import {
   activatePossessionMode,
   canActivatePossessionMode,
   rollPerCombatBreakdowns,
 } from "../possessions/activation.js";
 import { operativeCombatPossessionModifier } from "../possessions/modifiers.js";
+import type { ProvinceBoard, SovereignRuntimeState } from "../province/types.js";
+import { isOperableOwnedPossession } from "../queries/possessions.js";
+import { activationPhaseOf } from "../queries/province-phases.js";
 import {
   applyShieldAndMode,
   clampOpcColumn,
@@ -52,6 +65,11 @@ import {
   OPERATIVE_CRT_COLUMNS,
 } from "../tables/operative-crt.js";
 import { lookupSquadProfile } from "../tables/squad.js";
+import {
+  resolveUnitDependentSquadProfile,
+  resolveVariants,
+  type SquadGeneratorCandidate,
+} from "../variants/index.js";
 
 export interface OperativeCombatProfileResult {
   readonly attackerCombat: number;
@@ -69,6 +87,857 @@ export interface OperativeCombatProfileResult {
   readonly orderedShieldMath: string | null;
 }
 
+export interface CombatItemBonusSnapshot {
+  readonly possessionId: PossessionId;
+  readonly modeId: string;
+  readonly side: "attacker" | "defender";
+  readonly ownerOperativeId: OperativeId;
+  readonly duration: "combat_round" | "combat";
+  readonly expiresAfterRound: number | null;
+  readonly ownerStatDeltas: Readonly<Partial<Record<StatKey, number>>>;
+  readonly forceStatDeltas: Readonly<Partial<Record<StatKey, number>>>;
+  readonly residentsScale: {
+    readonly numerator: number;
+    readonly denominator: number;
+    readonly rounding: "up" | "down";
+  } | null;
+  readonly negateCreatureSurprise: boolean;
+  readonly immuneToMentalCreatures: boolean;
+}
+
+export interface ValidatedCombatItemsResult {
+  readonly ok: true;
+  readonly resolvedModes: Readonly<Record<PossessionId, string>>;
+  readonly snapshots: readonly CombatItemBonusSnapshot[];
+}
+
+export type ResolvedCombatParticipant =
+  | {
+      readonly kind: "operative";
+      readonly id: OperativeId;
+      readonly role: Role;
+      readonly alive: boolean;
+      readonly disabled: boolean;
+      readonly combat: number;
+      readonly endurance: number;
+      readonly wounds: number;
+      readonly intelligence: number;
+      readonly leadership: number;
+      readonly diplomacy: number;
+      readonly navigation: number;
+      readonly operative: OperativeState;
+    }
+  | {
+      readonly kind: "sovereign";
+      readonly id: EntityId;
+      readonly role: Role;
+      readonly alive: boolean;
+      readonly disabled: false;
+      readonly combat: number;
+      readonly endurance: number;
+      readonly wounds: number;
+      readonly intelligence: number;
+      readonly leadership: number;
+      readonly diplomacy: number;
+      readonly navigation: number;
+      readonly sovereign: SovereignRuntimeState;
+      readonly sovereignDef: SovereignDef;
+    };
+
+export { sharedAccumulateGroupBonusDrawDelta as accumulateGroupBonusDrawDelta };
+const accumulateGroupBonusDrawDelta = sharedAccumulateGroupBonusDrawDelta;
+
+function getProvinceSovereign(
+  state: GameState,
+  sovereignId: EntityId,
+): SovereignRuntimeState | undefined {
+  const board = state.board as ProvinceBoard | undefined;
+  return board?.province?.sovereigns?.[sovereignId];
+}
+
+function findSovereignDef(context: RuleContext, sovereignId: EntityId): SovereignDef | undefined {
+  return context.campaign.sovereigns?.find((s) => s.id === sovereignId);
+}
+
+/**
+ * Resolves either an ordinary/substitute operative or a summoned Province sovereign
+ * as a combat participant (`Math.max(0, combat - wounds)` for sovereigns).
+ */
+export function resolveCombatParticipant(
+  state: GameState,
+  participantId: EntityId,
+  context: RuleContext,
+  options?: {
+    readonly combatSide?: "attacker" | "defender";
+    readonly combatMode?: CombatMode;
+  },
+): ResolvedCombatParticipant | null {
+  const board = requireBoard(state);
+  const op = board.operatives[participantId];
+  if (op !== undefined) {
+    const charDef = findCharacterDef(context.campaign, op.characterDefId ?? op.id);
+    const alive = op.lane !== "eliminated" && op.lane !== "prisoner" && op.lane !== "reserve";
+    return {
+      kind: "operative",
+      id: op.id,
+      role: op.role,
+      alive,
+      disabled: op.disabledThisPhase,
+      combat:
+        charDef !== undefined
+          ? getEffectiveOperativeStat(op, charDef, "combat", options)
+          : 0,
+      endurance: charDef !== undefined ? getEffectiveEndurance(op, charDef) : 99,
+      wounds: op.wounds,
+      intelligence:
+        charDef !== undefined
+          ? getEffectiveOperativeStat(op, charDef, "intelligence", options)
+          : 0,
+      leadership:
+        charDef !== undefined
+          ? getEffectiveOperativeStat(op, charDef, "leadership", options)
+          : 0,
+      diplomacy:
+        charDef !== undefined
+          ? getEffectiveOperativeStat(op, charDef, "diplomacy", options)
+          : 0,
+      navigation:
+        charDef !== undefined
+          ? getEffectiveOperativeStat(op, charDef, "navigation", options)
+          : 0,
+      operative: op,
+    };
+  }
+
+  if (board.province !== undefined) {
+    const sov = getProvinceSovereign(state, participantId);
+    const sovDef = findSovereignDef(context, participantId);
+    if (sov !== undefined && sovDef !== undefined) {
+      const role = sov.controller ?? sov.activeRole;
+      const alive =
+        role !== null &&
+        (sov.status === "summoned" ||
+          (sov.status === undefined && sov.activated && !sov.capturedOrRemoved && !sov.assassinated));
+      const wounds = sov.wounds ?? 0;
+      const baseCombat = sovDef.combat ?? 0;
+      return {
+        kind: "sovereign",
+        id: sov.sovereignId,
+        role: role ?? "insurgent",
+        alive,
+        disabled: false,
+        combat: Math.max(0, baseCombat - wounds),
+        endurance: sovDef.endurance ?? 1,
+        wounds,
+        intelligence: 0,
+        leadership: sovDef.groundLeadership ?? 0,
+        diplomacy: sovDef.diplomacy ?? 0,
+        navigation: 0,
+        sovereign: sov,
+        sovereignDef: sovDef,
+      };
+    }
+  }
+
+  return null;
+}
+
+function updateProvinceSovereign(
+  state: GameState,
+  sovereignId: EntityId,
+  patch: Partial<SovereignRuntimeState>,
+): GameState {
+  const board = requireBoard(state);
+  if (board.province === undefined) return state;
+  const pBoard = board as ProvinceBoard;
+  const sov = pBoard.province.sovereigns[sovereignId];
+  if (sov === undefined) return state;
+  const nextBoard: ProvinceBoard = {
+    ...pBoard,
+    province: {
+      ...pBoard.province,
+      sovereigns: {
+        ...pBoard.province.sovereigns,
+        [sovereignId]: { ...sov, ...patch },
+      },
+    },
+  };
+  return {
+    ...state,
+    board: nextBoard as unknown as NonNullable<GameState["board"]>,
+  };
+}
+
+/**
+ * Marks either an operative (`actedThisTurn = true`) or a summoned sovereign
+ * (`performedActiveActionThisTurn = true`) as having acted this turn.
+ */
+export function markParticipantActed(state: GameState, participantId: EntityId): GameState {
+  const board = requireBoard(state);
+  const op = board.operatives[participantId];
+  if (op !== undefined) {
+    if (op.actedThisTurn) return state;
+    return {
+      ...state,
+      board: {
+        ...board,
+        operatives: {
+          ...board.operatives,
+          [op.id]: { ...op, actedThisTurn: true },
+        },
+      },
+    };
+  }
+  if (board.province !== undefined) {
+    const pBoard = board as ProvinceBoard;
+    const sov = pBoard.province.sovereigns[participantId];
+    if (sov !== undefined && !sov.performedActiveActionThisTurn) {
+      return updateProvinceSovereign(state, participantId, {
+        performedActiveActionThisTurn: true,
+      });
+    }
+  }
+  return state;
+}
+
+/**
+ * Canonical Province active-defender normalization:
+ * filters out eliminated/prisoner/disabled participants (operatives & summoned sovereigns),
+ * preserves canonical order (operatives before sovereigns, each in defender-list order),
+ * and falls back to the first eligible defender when `requestedActiveIds` has none.
+ */
+export function normalizeProvinceActiveDefenders(
+  state: GameState,
+  defenderIds: readonly EntityId[],
+  requestedActiveIds: readonly EntityId[] | undefined,
+  context: RuleContext,
+): readonly EntityId[] {
+  const eligible: EntityId[] = [];
+  const seen = new Set<EntityId>();
+  const isSovereign = new Set<EntityId>();
+  for (const id of defenderIds) {
+    if (seen.has(id)) continue;
+    const part = resolveCombatParticipant(state, id, context);
+    if (part !== null && part.alive && !part.disabled) {
+      seen.add(id);
+      eligible.push(id);
+      if (part.kind === "sovereign") {
+        isSovereign.add(id);
+      }
+    }
+  }
+  if (eligible.length === 0) return [];
+
+  const canonicalize = (ids: readonly EntityId[]): readonly EntityId[] => {
+    const ops = ids.filter((id) => !isSovereign.has(id));
+    const sovs = ids.filter((id) => isSovereign.has(id));
+    return [...ops, ...sovs];
+  };
+
+  const canonicalEligible = canonicalize(eligible);
+  if (requestedActiveIds === undefined || requestedActiveIds.length === 0) {
+    return [canonicalEligible[0]!];
+  }
+  const requestedSet = new Set(requestedActiveIds);
+  const filtered = canonicalEligible.filter((id) => requestedSet.has(id));
+  if (filtered.length === 0) {
+    return [canonicalEligible[0]!];
+  }
+  return filtered;
+}
+
+/**
+ * Exact BigInt resident combat scaling (floored at 1n).
+ */
+export function scaleResidentCombatBigInt(
+  combat: bigint | number,
+  numerator: bigint | number,
+  denominator: bigint | number,
+  rounding: "up" | "down",
+): bigint {
+  const c = BigInt(combat);
+  const num = BigInt(numerator);
+  const den = BigInt(denominator);
+  if (den <= 0n) return c < 1n ? 1n : c;
+  const prod = c * num;
+  if (prod <= 0n) return 1n;
+  const scaled = rounding === "up" ? (prod + den - 1n) / den : prod / den;
+  return scaled < 1n ? 1n : scaled;
+}
+
+export function differentialToOperativeColumnIndexBigInt(diff: bigint): number {
+  if (diff <= -7n) return 0;
+  if (diff <= -4n) return 1;
+  if (diff <= -2n) return 2;
+  if (diff === -1n) return 3;
+  if (diff === 0n) return 4;
+  if (diff === 1n) return 5;
+  if (diff <= 3n) return 6;
+  if (diff <= 6n) return 7;
+  if (diff <= 10n) return 8;
+  return 9;
+}
+
+function clampBigIntToSafeNumber(value: bigint): number {
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+  if (value > maxSafe) return Number.MAX_SAFE_INTEGER;
+  if (value < minSafe) return Number.MIN_SAFE_INTEGER;
+  return Number(value);
+}
+
+/**
+ * Resolves the maximum value of any of the 13 `StatKey`s across eligible active defenders,
+ * including persisted modifiers, Province authored character traits, and active combat-item snapshots.
+ */
+export function resolveCreatureMaxGroupStat(
+  state: GameState,
+  activeDefenderIds: readonly EntityId[],
+  stat: StatKey,
+  context: RuleContext,
+  options?: {
+    readonly combatMode?: CombatMode;
+    readonly snapshots?: readonly CombatItemBonusSnapshot[];
+    readonly round?: number;
+  },
+): number {
+  const board = requireBoard(state);
+  const isProvince = board.province !== undefined || context.ruleset?.config?.tier === "province";
+  const round = options?.round ?? 1;
+  const activeSnapshots = (options?.snapshots ?? []).filter(
+    (s) =>
+      s.side === "defender" &&
+      (s.expiresAfterRound === null || s.expiresAfterRound >= round),
+  );
+  let forceBonus = 0;
+  for (const snap of activeSnapshots) {
+    forceBonus += snap.forceStatDeltas[stat] ?? 0;
+  }
+
+  let maxStat = 0;
+  for (const id of activeDefenderIds) {
+    const part = resolveCombatParticipant(state, id, context, {
+      combatSide: "defender",
+      ...(options?.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+    });
+    if (part === null || !part.alive || part.disabled) continue;
+
+    let val = 0;
+    if (part.kind === "operative") {
+      const charDef = findCharacterDef(context.campaign, part.operative.characterDefId ?? part.id);
+      if (charDef !== undefined) {
+        val = getEffectiveOperativeStat(part.operative, charDef, stat, {
+          combatSide: "defender",
+          ...(options?.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+        });
+        if (isProvince && charDef.traits !== undefined && charDef.traits.length > 0) {
+          const envDef =
+            part.operative.environId !== null
+              ? findEnvironDef(context.campaign, part.operative.environId)
+              : undefined;
+          const baseStat =
+            stat === "combat"
+              ? charDef.combat
+              : stat === "endurance"
+                ? charDef.endurance
+                : stat === "intelligence"
+                  ? charDef.intelligence
+                  : stat === "leadership"
+                    ? charDef.leadership
+                    : stat === "diplomacy"
+                      ? charDef.diplomacy
+                      : stat === "navigation"
+                        ? charDef.navigation
+                        : 0;
+          const deckNonEmpty = (state.actionDeck?.drawPile.length ?? 0) > 0 ||
+            Object.values(board.possessions).some((p) => p.zone === "deck");
+          const passiveTraits = evaluateOperativeTraits({
+            participants: [
+              {
+                id: part.id,
+                traits: charDef.traits,
+                activeModifiers: part.operative.activeModifiers,
+                baseStat,
+              },
+            ],
+            tier: "province",
+            trigger: "passive",
+            stat,
+            combatSide: "defender",
+            ...(options?.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+            role: part.role,
+            ...(envDef !== undefined ? { environType: envDef.environType } : {}),
+            possessionDeckNonempty: deckNonEmpty,
+          });
+          const combatTraits = evaluateOperativeTraits({
+            participants: [
+              {
+                id: part.id,
+                traits: charDef.traits,
+                activeModifiers: part.operative.activeModifiers,
+                baseStat,
+              },
+            ],
+            tier: "province",
+            trigger: "on_character_combat",
+            stat,
+            combatSide: "defender",
+            ...(options?.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+            role: part.role,
+            ...(envDef !== undefined ? { environType: envDef.environType } : {}),
+            possessionDeckNonempty: deckNonEmpty,
+          });
+          val += passiveTraits.delta + combatTraits.delta;
+        }
+      }
+      for (const snap of activeSnapshots) {
+        if (snap.ownerOperativeId === part.id) {
+          val += snap.ownerStatDeltas[stat] ?? 0;
+        }
+      }
+      val += forceBonus;
+    } else {
+      val =
+        stat === "combat"
+          ? part.combat
+          : stat === "endurance"
+            ? part.endurance
+            : stat === "leadership"
+              ? part.leadership
+              : stat === "diplomacy"
+                ? part.diplomacy
+                : 0;
+      val += forceBonus;
+    }
+
+    if (val > maxStat) maxStat = val;
+  }
+
+  return maxStat;
+}
+
+/**
+ * Exact BigInt effective creature combat calculation with `0n`-floored signed `growth.strength`,
+ * wound reduction, and 13-StatKey `strengthReducedByGroupStat`.
+ */
+export function computeEffectiveCreatureCombatBigInt(
+  creature: CreatureDef,
+  round: number,
+  woundsTaken: number,
+  activeDefenderIds: readonly EntityId[],
+  state: GameState,
+  context: RuleContext,
+  options?: {
+    readonly combatMode?: CombatMode;
+    readonly snapshots?: readonly CombatItemBonusSnapshot[];
+  },
+): bigint {
+  let combat = BigInt(creature.combat);
+
+  if (creature.growth !== undefined && round >= creature.growth.fromRound) {
+    const steps = BigInt(
+      Math.floor((round - creature.growth.fromRound) / Math.max(1, creature.growth.everyRounds)) + 1,
+    );
+    combat += steps * BigInt(creature.growth.strength);
+    if (combat < 0n) combat = 0n;
+  }
+
+  if (creature.woundsReduceStrength === true) {
+    const ignored = creature.woundsIgnoredForStrength ?? 0;
+    const effectiveWounds = BigInt(Math.max(0, woundsTaken - ignored));
+    const delta = BigInt(creature.strengthDeltaPerWound ?? -1);
+    combat += effectiveWounds * delta;
+    if (combat < 0n) combat = 0n;
+  }
+
+  if (creature.strengthReducedByGroupStat !== undefined) {
+    const maxStat = BigInt(
+      resolveCreatureMaxGroupStat(state, activeDefenderIds, creature.strengthReducedByGroupStat, context, {
+        ...options,
+        round,
+      }),
+    );
+    combat = combat > maxStat ? combat - maxStat : 0n;
+  }
+
+  return combat < 0n ? 0n : combat;
+}
+
+/**
+ * 4-case defeated-unique creature encounter resolution for Province:
+ * 1. Native creature eligible -> `{ kind: "creature", creatureId }`
+ * 2. Defeated unique + `security_drones` fallback + opponent controls planet -> `{ kind: "security_drones", creatureId }`
+ * 3. Defeated unique + no fallback -> `{ kind: "none", reason: "once_per_game_no_fallback" }`
+ * 4. Defeated unique + `security_drones` fallback + planet not controlled by opponent -> `{ kind: "none", reason: "fallback_control_ineligible" }`
+ */
+export function resolveProvinceCreatureEncounter(
+  state: GameState,
+  creatureId: CreatureId,
+  environId: EnvironId,
+  actingRole: Role,
+  context: RuleContext,
+  fallback?: { readonly kind: "security_drones"; readonly creatureId: CreatureId } | { readonly kind: "none" } | null,
+):
+  | { readonly kind: "creature"; readonly creatureId: CreatureId }
+  | { readonly kind: "security_drones"; readonly creatureId: CreatureId }
+  | { readonly kind: "none"; readonly reason: "once_per_game_no_fallback" | "fallback_control_ineligible" | "creature_not_found" } {
+  const board = requireBoard(state);
+  const creatureDef = findCreatureDef(context.campaign, creatureId);
+  if (creatureDef === undefined) {
+    return { kind: "none", reason: "creature_not_found" };
+  }
+  if (creatureDef.oncePerGame !== true || !board.oncePerGameCreaturesUsed.includes(creatureId)) {
+    return { kind: "creature", creatureId };
+  }
+  if (fallback === undefined || fallback === null || fallback.kind === "none") {
+    return { kind: "none", reason: "once_per_game_no_fallback" };
+  }
+  const fallbackDef = findCreatureDef(context.campaign, fallback.creatureId);
+  if (fallbackDef === undefined) {
+    return { kind: "none", reason: "once_per_game_no_fallback" };
+  }
+  const env = board.environs[environId];
+  const controller = env !== undefined ? getActualController(board, env.planetId) : "neither";
+  if (controller !== oppositeRole(actingRole)) {
+    return { kind: "none", reason: "fallback_control_ineligible" };
+  }
+  return { kind: "security_drones", creatureId: fallback.creatureId };
+}
+
+function buildCombatItemSnapshot(
+  possessionId: PossessionId,
+  mode: PossessionMode,
+  side: "attacker" | "defender",
+  ownerOperativeId: OperativeId,
+  combatMode: CombatMode,
+  round: number,
+): CombatItemBonusSnapshot {
+  const ownerStatDeltas: Partial<Record<StatKey, number>> = {};
+  const forceStatDeltas: Partial<Record<StatKey, number>> = {};
+  let residentsScale: CombatItemBonusSnapshot["residentsScale"] = null;
+  let negateCreatureSurprise = false;
+  let immuneToMentalCreatures = false;
+
+  for (const eff of mode.effects) {
+    if (eff.kind === "modify_stat") {
+      if (eff.combatSide !== undefined && eff.combatSide !== "any" && eff.combatSide !== side) {
+        continue;
+      }
+      if (
+        eff.combatModeFilter !== undefined &&
+        eff.combatModeFilter !== "any" &&
+        eff.combatModeFilter !== combatMode
+      ) {
+        continue;
+      }
+      if (eff.stat === "owner_choice") continue;
+      if (eff.appliesTo === "owner_force") {
+        forceStatDeltas[eff.stat] = (forceStatDeltas[eff.stat] ?? 0) + eff.delta;
+      } else {
+        ownerStatDeltas[eff.stat] = (ownerStatDeltas[eff.stat] ?? 0) + eff.delta;
+      }
+    } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {
+      residentsScale = {
+        numerator: eff.numerator,
+        denominator: eff.denominator,
+        rounding: eff.rounding,
+      };
+    } else if (eff.kind === "override_rule_flag") {
+      if (eff.flag === "negate_creature_surprise") negateCreatureSurprise = true;
+      if (eff.flag === "immune_to_mental_creatures") immuneToMentalCreatures = true;
+    }
+  }
+
+  const isSingleUse = mode.durability.kind === "single_use";
+  return {
+    possessionId,
+    modeId: mode.id,
+    side,
+    ownerOperativeId,
+    duration: isSingleUse ? "combat_round" : "combat",
+    expiresAfterRound: isSingleUse ? round : null,
+    ownerStatDeltas,
+    forceStatDeltas,
+    residentsScale,
+    negateCreatureSurprise,
+    immuneToMentalCreatures,
+  };
+}
+
+/**
+ * Shared validator & mode resolver for Operative Combat declared possessions (W3).
+ * Enforces:
+ * - Squad `opcombat.engage` rejects declared attacker items
+ * - No duplicate items, no undeclared mode keys, no unknown modes, no cross-side items
+ * - Omitted-key default: first eligible non-`single_use` mode, else first eligible `on_character_combat`/`passive` mode
+ * - `mode.when` & `activationWindows` & `usesPerPhase` & operability check via `canActivatePossessionMode`
+ * - Pre-disposal triggering-round bonus snapshot (`ownerStatDeltas`/`forceStatDeltas`)
+ */
+export function validateAndResolveCombatItemModes(
+  state: GameState,
+  params: {
+    readonly source: OperativeCombatFrame["source"];
+    readonly side: "attacker" | "defender";
+    readonly environId: EnvironId;
+    readonly participantIds: readonly EntityId[];
+    readonly combatMode: CombatMode;
+    readonly round: number;
+    readonly declaredItemIds: readonly PossessionId[];
+    readonly declaredItemModes?: Readonly<Record<string, string>>;
+    readonly alreadyActivatedItemIds?: readonly PossessionId[];
+  },
+  context: RuleContext,
+): ValidatedCombatItemsResult | { readonly ok: false; readonly reason: string } {
+  const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
+  const declaredItemModes = params.declaredItemModes ?? {};
+
+  if (params.source === "squad" && params.side === "attacker") {
+    if (params.declaredItemIds.length > 0 || Object.keys(declaredItemModes).length > 0) {
+      return { ok: false, reason: "Squad combat engagement cannot declare operative possessions." };
+    }
+    return { ok: true, resolvedModes: {}, snapshots: [] };
+  }
+
+  const seen = new Set<PossessionId>();
+  const participantSet = new Set<EntityId>(params.participantIds);
+  const alreadyActivated = new Set<PossessionId>(params.alreadyActivatedItemIds ?? []);
+
+  for (const posId of params.declaredItemIds) {
+    if (seen.has(posId)) {
+      return { ok: false, reason: `Duplicate declared combat possession "${posId}".` };
+    }
+    seen.add(posId);
+  }
+
+  for (const modeKey of Object.keys(declaredItemModes)) {
+    if (!seen.has(modeKey)) {
+      return { ok: false, reason: `Mode specified for undeclared possession "${modeKey}".` };
+    }
+  }
+
+  const currentPhaseRaw =
+    isProvince ? activationPhaseOf(state.phase) : state.phase === "mission" ? "mission" : state.phase === "movement" || state.phase === "military_combat" ? "movement" : "search";
+  const currentPhase: "movement" | "search" | "mission" =
+    currentPhaseRaw === "none" ? "search" : currentPhaseRaw;
+
+  const resolvedModes: Record<PossessionId, string> = {};
+  const snapshots: CombatItemBonusSnapshot[] = [];
+
+  for (const posId of params.declaredItemIds) {
+    const pos = board.possessions[posId];
+    if (pos === undefined || pos.ownerOperativeId === null) {
+      return { ok: false, reason: `Possession "${posId}" is not owned.` };
+    }
+    if (isProvince ? !isOperableOwnedPossession(pos) : pos.zone !== "owned") {
+      return { ok: false, reason: `Possession "${posId}" is not operable.` };
+    }
+    if (!participantSet.has(pos.ownerOperativeId)) {
+      return { ok: false, reason: `Owner of "${posId}" is not participating on this side.` };
+    }
+    const owner = board.operatives[pos.ownerOperativeId];
+    if (
+      owner === undefined ||
+      owner.disabledThisPhase ||
+      owner.lane === "eliminated" ||
+      owner.lane === "prisoner"
+    ) {
+      return { ok: false, reason: `Owner of "${posId}" is not active.` };
+    }
+    const def = findPossessionDef(context.campaign, posId);
+    if (def === undefined) {
+      return { ok: false, reason: `Possession definition "${posId}" not found.` };
+    }
+
+    const explicitModeId = declaredItemModes[posId];
+    const checkForMode = (mode: PossessionMode) => {
+      if (mode.trigger !== "on_character_combat" && mode.trigger !== "passive") {
+        return { ok: false as const, reason: `Mode "${mode.id}" is not a combat mode.` };
+      }
+      if (alreadyActivated.has(posId)) {
+        return { ok: true as const, mode };
+      }
+      return canActivatePossessionMode(state, posId, mode.id, {
+        trigger: mode.trigger,
+        activeTurnRole: state.activeTurnRole ?? owner.role,
+        currentPhase,
+        evalContext: {
+          ruleContext: context,
+          actorRole: owner.role,
+          actorOperativeId: owner.id,
+          environId: params.environId,
+          combatMode: params.combatMode,
+        },
+      });
+    };
+
+    let chosenMode: PossessionMode | undefined;
+    if (explicitModeId !== undefined) {
+      const found = def.modes.find((m) => m.id === explicitModeId);
+      if (found === undefined) {
+        return { ok: false, reason: `Unknown mode "${explicitModeId}" on possession "${posId}".` };
+      }
+      const check = checkForMode(found);
+      if (!check.ok) {
+        return { ok: false, reason: check.reason };
+      }
+      chosenMode = found;
+    } else {
+      const combatModes = def.modes.filter(
+        (m) => m.trigger === "on_character_combat" || m.trigger === "passive",
+      );
+      const nonSingleUse = combatModes.filter((m) => m.durability.kind !== "single_use");
+      const singleUse = combatModes.filter((m) => m.durability.kind === "single_use");
+      for (const cand of [...nonSingleUse, ...singleUse]) {
+        if (checkForMode(cand).ok) {
+          chosenMode = cand;
+          break;
+        }
+      }
+      if (chosenMode === undefined) {
+        return { ok: false, reason: `No eligible combat mode on possession "${posId}".` };
+      }
+    }
+
+    resolvedModes[posId] = chosenMode.id;
+    snapshots.push(
+      buildCombatItemSnapshot(
+        posId,
+        chosenMode,
+        params.side,
+        pos.ownerOperativeId,
+        params.combatMode,
+        params.round,
+      ),
+    );
+  }
+
+  return { ok: true, resolvedModes, snapshots };
+}
+
+/**
+ * Re-checks survival of participants at round end after round-scoped endurance bonuses expire.
+ */
+export function recheckFrozenEnduranceSurvival(
+  state: GameState,
+  participantIds: readonly EntityId[],
+  context: RuleContext,
+  activeEnduranceDeltaByParticipant?: Readonly<Record<EntityId, number>>,
+): { readonly state: GameState; readonly killedIds: readonly EntityId[] } {
+  let nextState = state;
+  const killedIds: EntityId[] = [];
+  const isProvince = requireBoard(state).province !== undefined;
+
+  for (const id of participantIds) {
+    const part = resolveCombatParticipant(nextState, id, context);
+    if (part === null || !part.alive) continue;
+    const bonusEndurance = activeEnduranceDeltaByParticipant?.[id] ?? 0;
+    const effectiveEndurance = part.endurance + bonusEndurance;
+    if (part.wounds >= effectiveEndurance) {
+      if (part.kind === "operative") {
+        const disposed = disposeOperativeEquipment(nextState, part.id, "killed", context);
+        nextState = disposed.state;
+        const b2 = requireBoard(nextState);
+        if (isProvince && b2.operatives[part.id]?.isSubstitute === true) {
+          nextState = retireProvinceSubstitute(nextState, part.id);
+        } else {
+          nextState = clearDanglingPrisonerGuards({
+            ...nextState,
+            board: {
+              ...b2,
+              operatives: {
+                ...b2.operatives,
+                [part.id]: {
+                  ...b2.operatives[part.id]!,
+                  lane: "eliminated",
+                  environId: null,
+                  detected: false,
+                  transportId: null,
+                  guardedById: null,
+                },
+              },
+            },
+          });
+        }
+      } else {
+        nextState = eliminateOrRemoveProvinceSovereign(nextState, part.id);
+      }
+      killedIds.push(id);
+    }
+  }
+
+  return { state: nextState, killedIds };
+}
+
+function eliminateOrRemoveProvinceSovereign(state: GameState, sovereignId: EntityId): GameState {
+  return updateProvinceSovereign(state, sovereignId, {
+    status: "removed",
+    activated: false,
+    activeRole: null,
+    controller: null,
+    capturedOrRemoved: true,
+    currentMilitaryUnitId: null,
+    orbitalStackKind: null,
+  });
+}
+
+/**
+ * Pure post-casualty decision selector for Operative Combat continuation vs disabled resolution vs completion.
+ */
+export function selectPostCasualtyOperativeCombatDecision(
+  state: GameState,
+  frame: Pick<OperativeCombatFrame, "source" | "attackerIds" | "defenderIds" | "attackerRole" | "defenderRole" | "round">,
+  context: RuleContext,
+  options?: { readonly attackersEliminated?: boolean; readonly maxRounds?: number },
+):
+  | { readonly kind: "complete"; readonly reason: "attackers_eliminated" | "defenders_eliminated" | "max_rounds" }
+  | { readonly kind: "resolve_disabled"; readonly targetId: OperativeId; readonly victorRole: Role }
+  | { readonly kind: "next_round" } {
+  const standingDefenders = frame.defenderIds.filter((id) => {
+    const part = resolveCombatParticipant(state, id, context);
+    return part !== null && part.alive;
+  });
+  if (options?.attackersEliminated === true) {
+    return { kind: "complete", reason: "attackers_eliminated" };
+  }
+  if (standingDefenders.length === 0) {
+    return { kind: "complete", reason: "defenders_eliminated" };
+  }
+  if (options?.maxRounds !== undefined && frame.round >= options.maxRounds) {
+    return { kind: "complete", reason: "max_rounds" };
+  }
+  if (standingDefenders.length === 1) {
+    const sole = resolveCombatParticipant(state, standingDefenders[0]!, context);
+    if (sole !== null && sole.kind === "operative" && sole.disabled) {
+      return {
+        kind: "resolve_disabled",
+        targetId: sole.id,
+        victorRole: frame.attackerRole ?? oppositeRole(frame.defenderRole),
+      };
+    }
+  }
+  if (frame.source === "operatives") {
+    const standingAttackers = frame.attackerIds.filter((id) => {
+      const part = resolveCombatParticipant(state, id, context);
+      return part !== null && part.alive;
+    });
+    if (standingAttackers.length === 0) {
+      return { kind: "complete", reason: "attackers_eliminated" };
+    }
+    if (standingAttackers.length === 1) {
+      const sole = resolveCombatParticipant(state, standingAttackers[0]!, context);
+      if (sole !== null && sole.kind === "operative" && sole.disabled) {
+        return {
+          kind: "resolve_disabled",
+          targetId: sole.id,
+          victorRole: frame.defenderRole,
+        };
+      }
+    }
+  }
+  return { kind: "next_round" };
+}
+
 /**
  * Computes effective creature combat & endurance accounting for growth, wounds,
  * and group stat reduction (declarative CreatureDef).
@@ -80,16 +949,37 @@ export function computeCreatureEffectiveStats(
   activeDefenderIds: readonly OperativeId[],
   state: GameState,
   context: RuleContext,
+  options?: {
+    readonly combatMode?: CombatMode;
+    readonly snapshots?: readonly CombatItemBonusSnapshot[];
+  },
 ): { readonly combat: number; readonly endurance: number } {
   const board = requireBoard(state);
-  let combat = creature.combat;
   let endurance = creature.endurance;
+  if (creature.growth !== undefined && round >= creature.growth.fromRound) {
+    const steps =
+      Math.floor((round - creature.growth.fromRound) / Math.max(1, creature.growth.everyRounds)) + 1;
+    endurance += steps * creature.growth.endurance;
+  }
 
+  if (board.province !== undefined || context.ruleset?.config?.tier === "province") {
+    const combatBig = computeEffectiveCreatureCombatBigInt(
+      creature,
+      round,
+      woundsTaken,
+      activeDefenderIds,
+      state,
+      context,
+      options,
+    );
+    return { combat: clampBigIntToSafeNumber(combatBig), endurance };
+  }
+
+  let combat = creature.combat;
   if (creature.growth !== undefined && round >= creature.growth.fromRound) {
     const steps =
       Math.floor((round - creature.growth.fromRound) / Math.max(1, creature.growth.everyRounds)) + 1;
     combat += steps * creature.growth.strength;
-    endurance += steps * creature.growth.endurance;
   }
 
   if (creature.woundsReduceStrength === true) {
@@ -115,6 +1005,43 @@ export function computeCreatureEffectiveStats(
   return { combat, endurance };
 }
 
+function resolveCanonicalResidentsScale(
+  snapshots: readonly CombatItemBonusSnapshot[],
+  declaredItemIds: readonly PossessionId[],
+  context: RuleContext,
+): { readonly numerator: number; readonly denominator: number; readonly rounding: "up" | "down" } | null {
+  const byId = new Map<PossessionId, CombatItemBonusSnapshot["residentsScale"]>();
+  for (const snap of snapshots) {
+    if (snap.residentsScale !== null) {
+      byId.set(snap.possessionId, snap.residentsScale);
+    }
+  }
+  const declaredSet = new Set<PossessionId>(declaredItemIds);
+  let winner: CombatItemBonusSnapshot["residentsScale"] = null;
+  for (const def of context.campaign.possessions.possessions) {
+    const fromSnap = byId.get(def.id);
+    if (fromSnap !== undefined && fromSnap !== null) {
+      winner = fromSnap;
+      continue;
+    }
+    if (byId.size === 0 && declaredSet.has(def.id)) {
+      for (const m of def.modes) {
+        if (m.trigger !== "on_character_combat" && m.trigger !== "passive") continue;
+        for (const eff of m.effects) {
+          if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {
+            winner = {
+              numerator: eff.numerator,
+              denominator: eff.denominator,
+              rounding: eff.rounding,
+            };
+          }
+        }
+      }
+    }
+  }
+  return winner;
+}
+
 /**
  * Shared pure Operative Combat Round profile (SS-TBL-OPC, SS-TBL-SQD, RUL-02, RUL-06, RUL-17).
  */
@@ -124,11 +1051,16 @@ export function buildOperativeCombatProfile(
   context: RuleContext,
 ): OperativeCombatProfileResult {
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined || context.ruleset?.config?.tier === "province";
   const source = (params["source"] as OperativeCombatFrame["source"] | undefined) ?? "operatives";
   const environId = params["environId"] as EnvironId;
   const attackerRole = (params["attackerRole"] as Role | null | undefined) ?? null;
   const attackerIds = (params["attackerIds"] as readonly string[] | undefined) ?? [];
-  const activeDefenderIds = (params["activeDefenderIds"] as readonly OperativeId[] | undefined) ?? [];
+  const rawActiveDefenderIds = (params["activeDefenderIds"] as readonly OperativeId[] | undefined) ?? [];
+  const allDefenderIds = (params["defenderIds"] as readonly OperativeId[] | undefined) ?? rawActiveDefenderIds;
+  const activeDefenderIds = isProvince
+    ? normalizeProvinceActiveDefenders(state, allDefenderIds, rawActiveDefenderIds, context)
+    : rawActiveDefenderIds;
   const mode = (params["mode"] as CombatMode | undefined) ?? (source === "squad" ? "firefight" : "hand_to_hand");
   const objective = (params["objective"] as CombatObjective | undefined) ?? "kill";
   const round = (params["round"] as number | undefined) ?? 1;
@@ -138,105 +1070,218 @@ export function buildOperativeCombatProfile(
   const creatureId = params["creatureId"] as CreatureId | undefined;
   const creatureWounds = (params["creatureWounds"] as number | undefined) ?? 0;
   const speciesId = params["speciesId"] as SpeciesId | undefined;
-
-  const attMods = operativeCombatPossessionModifier.evaluate(
-    state,
-    { combatSide: "attacker", combatMode: mode, declaredItemIds: attackerDeclaredItems },
-    context,
+  const rawSnapshots =
+    (params["combatItemSnapshots"] as readonly CombatItemBonusSnapshot[] | undefined) ?? [];
+  const activeSnapshots = rawSnapshots.filter(
+    (s) => s.expiresAfterRound === null || s.expiresAfterRound >= round,
   );
-  const defMods = operativeCombatPossessionModifier.evaluate(
-    state,
-    { combatSide: "defender", combatMode: mode, declaredItemIds: defenderDeclaredItems },
-    context,
-  );
+  const useSnapshots = isProvince && rawSnapshots.length > 0;
 
-  // 1. Attacker combat value
-  let attackerCombat = 0;
+  const attSnaps = activeSnapshots.filter((s) => s.side === "attacker");
+  const defSnaps = activeSnapshots.filter((s) => s.side === "defender");
+
+  const attMods = useSnapshots
+    ? null
+    : operativeCombatPossessionModifier.evaluate(
+        state,
+        { combatSide: "attacker", combatMode: mode, declaredItemIds: attackerDeclaredItems },
+        context,
+      );
+  const defMods = useSnapshots
+    ? null
+    : operativeCombatPossessionModifier.evaluate(
+        state,
+        { combatSide: "defender", combatMode: mode, declaredItemIds: defenderDeclaredItems },
+        context,
+      );
+
+  const sumSnapshotStat = (
+    snaps: readonly CombatItemBonusSnapshot[],
+    participantIds: readonly EntityId[],
+    stat: StatKey,
+  ): bigint => {
+    const activeOwnerSet = new Set<EntityId>();
+    for (const id of participantIds) {
+      const part = resolveCombatParticipant(state, id, context);
+      if (part !== null && part.alive && !part.disabled) {
+        activeOwnerSet.add(id);
+      }
+    }
+    let total = 0n;
+    for (const snap of snaps) {
+      if (activeOwnerSet.has(snap.ownerOperativeId)) {
+        total += BigInt(snap.ownerStatDeltas[stat] ?? 0);
+      }
+      total += BigInt(snap.forceStatDeltas[stat] ?? 0);
+    }
+    return total;
+  };
+
+  // 1. Attacker combat value (exact BigInt on Province)
+  let attackerCombatBig = 0n;
   let fixedColumn: number | undefined;
   let surpriseShift = 0;
   let attackStat: "combat" | "intelligence" = "combat";
 
-  if (source === "operatives") {
+  const attackerComponents = params["attackerComponents"] as readonly (number | bigint)[] | undefined;
+  const defenderComponents = params["defenderComponents"] as readonly (number | bigint)[] | undefined;
+
+  if (isProvince && attackerComponents !== undefined) {
+    for (const c of attackerComponents) {
+      attackerCombatBig += BigInt(c);
+    }
+  } else if (source === "operatives") {
     for (const id of attackerIds) {
-      const op = board.operatives[id];
-      const charDef = findCharacterDef(context.campaign, id);
-      if (op !== undefined && charDef !== undefined && !op.disabledThisPhase) {
-        attackerCombat += getEffectiveOperativeStat(op, charDef, "combat", {
-          combatSide: "attacker",
-          combatMode: mode,
-        });
+      const part = resolveCombatParticipant(state, id, context, {
+        combatSide: "attacker",
+        combatMode: mode,
+      });
+      if (part !== null && part.alive && !part.disabled) {
+        attackerCombatBig += BigInt(part.combat);
       }
     }
-    attackerCombat += Number(attMods["combatBonus"] ?? 0);
+    attackerCombatBig += useSnapshots
+      ? sumSnapshotStat(attSnaps, attackerIds, "combat")
+      : BigInt(Number(attMods?.["combatBonus"] ?? 0));
   } else if (source === "squad" && attackerRole !== null) {
-    const units = getUnitsInEnviron(board, environId, attackerRole);
-    let milStr = 0;
-    for (const u of units) {
-      const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
-      milStr += tmpl?.environCombat ?? 0;
+    const resolvedSquad = params["resolvedSquadProfile"] as { readonly combat: number } | undefined;
+    if (resolvedSquad !== undefined) {
+      attackerCombatBig = BigInt(resolvedSquad.combat);
+    } else {
+      const units = getUnitsInEnviron(board, environId, attackerRole);
+      const hasLeader = getOperativesInEnviron(board, environId, attackerRole, "military_stack").some((o) => {
+        const c = findCharacterDef(context.campaign, o.characterDefId ?? o.id);
+        return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
+      });
+      if (isProvince && context.ruleset.config.variantFlags.unitDependentSquadGeneration === true) {
+        const candidates: SquadGeneratorCandidate[] = [];
+        for (let idx = 0; idx < units.length; idx++) {
+          const u = units[idx]!;
+          const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+          if (tmpl === undefined) continue;
+          const eff = resolveEffectiveUnitTemplate(tmpl, "province");
+          candidates.push({
+            unitId: u.id,
+            environCombat: eff.environCombat,
+            spaceCombat: eff.spaceCombat,
+            ...(eff.unitClass !== undefined ? { unitClass: eff.unitClass } : {}),
+            status: u.status,
+            hasStackedLeader: hasLeader,
+            creationOrdinal: u.creationOrdinal ?? idx,
+          });
+        }
+        const eo03 = resolveUnitDependentSquadProfile(
+          {
+            source: "search",
+            candidates,
+            ...(context.ruleset.config.tableOverrides !== undefined
+              ? { tableOverrides: context.ruleset.config.tableOverrides }
+              : {}),
+          },
+          resolveVariants(context.ruleset.config),
+        );
+        attackerCombatBig = BigInt(eo03.skipped ? 0 : eo03.combat);
+      } else {
+        let milStr = 0;
+        for (const u of units) {
+          const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+          milStr += tmpl?.environCombat ?? 0;
+        }
+        attackerCombatBig = BigInt(
+          lookupSquadProfile(
+            Math.max(1, milStr),
+            hasLeader,
+            context.ruleset.config.tableOverrides,
+          ).combat,
+        );
+      }
     }
-    const hasLeader = getOperativesInEnviron(board, environId, attackerRole, "military_stack").some((o) => {
-      const c = findCharacterDef(context.campaign, o.id);
-      return c !== undefined && getEffectiveOperativeStat(o, c, "leadership") >= 1;
-    });
-    attackerCombat = lookupSquadProfile(
-      Math.max(1, milStr),
-      hasLeader,
-      context.ruleset.config.tableOverrides,
-    ).combat;
   } else if ((source === "creature" || source === "security_drones") && creatureId !== undefined) {
     const creature = findCreatureDef(context.campaign, creatureId);
     if (creature !== undefined) {
-      const stats = computeCreatureEffectiveStats(
-        creature,
-        round,
-        creatureWounds,
-        activeDefenderIds,
-        state,
-        context,
-      );
-      attackerCombat = stats.combat;
+      if (isProvince) {
+        attackerCombatBig = computeEffectiveCreatureCombatBigInt(
+          creature,
+          round,
+          creatureWounds,
+          activeDefenderIds,
+          state,
+          context,
+          { combatMode: mode, snapshots: activeSnapshots },
+        );
+      } else {
+        const stats = computeCreatureEffectiveStats(
+          creature,
+          round,
+          creatureWounds,
+          activeDefenderIds,
+          state,
+          context,
+        );
+        attackerCombatBig = BigInt(stats.combat);
+      }
       fixedColumn = creature.fixedColumn;
       attackStat = creature.attackStat;
-      if (round === 1 && creature.surpriseShift !== undefined && defMods["negateCreatureSurprise"] !== true) {
+      const negateSurprise = useSnapshots
+        ? defSnaps.some((s) => s.negateCreatureSurprise)
+        : defMods?.["negateCreatureSurprise"] === true;
+      if (round === 1 && creature.surpriseShift !== undefined && !negateSurprise) {
         surpriseShift = creature.surpriseShift;
       }
     }
   } else if (source === "hostile_residents" && speciesId !== undefined) {
     const species = findSpeciesDef(context.campaign, speciesId);
     if (species !== undefined) {
-      attackerCombat = species.combat;
-      const num = defMods["residentsScaleNumerator"] as number | null;
-      const den = defMods["residentsScaleDenominator"] as number | null;
-      if (num != null && den != null) {
-        const rounding = defMods["residentsScaleRounding"] === "up" ? "up" : "down";
-        attackerCombat = scaleResidentCombat(attackerCombat, num, den, rounding);
+      if (isProvince) {
+        const scale = resolveCanonicalResidentsScale(defSnaps, defenderDeclaredItems, context);
+        attackerCombatBig =
+          scale !== null
+            ? scaleResidentCombatBigInt(species.combat, scale.numerator, scale.denominator, scale.rounding)
+            : BigInt(species.combat);
+      } else {
+        let combat = species.combat;
+        const num = defMods?.["residentsScaleNumerator"] as number | null;
+        const den = defMods?.["residentsScaleDenominator"] as number | null;
+        if (num != null && den != null) {
+          const rounding = defMods?.["residentsScaleRounding"] === "up" ? "up" : "down";
+          combat = scaleResidentCombat(combat, num, den, rounding);
+        }
+        attackerCombatBig = BigInt(combat);
       }
     }
   }
 
   // 2. Active Defender combat (or intelligence for mental creatures)
-  let activeDefenderCombat = 0;
-  for (const id of activeDefenderIds) {
-    const op = board.operatives[id];
-    const charDef = findCharacterDef(context.campaign, id);
-    if (op !== undefined && charDef !== undefined && !op.disabledThisPhase) {
-      activeDefenderCombat += getEffectiveOperativeStat(op, charDef, attackStat, {
+  let activeDefenderCombatBig = 0n;
+  if (isProvince && defenderComponents !== undefined) {
+    for (const c of defenderComponents) {
+      activeDefenderCombatBig += BigInt(c);
+    }
+  } else {
+    for (const id of activeDefenderIds) {
+      const part = resolveCombatParticipant(state, id, context, {
         combatSide: "defender",
         combatMode: mode,
       });
+      if (part !== null && part.alive && !part.disabled) {
+        activeDefenderCombatBig += BigInt(attackStat === "intelligence" ? part.intelligence : part.combat);
+      }
+    }
+    if (useSnapshots) {
+      activeDefenderCombatBig += sumSnapshotStat(defSnaps, activeDefenderIds, attackStat);
+    } else if (attackStat === "combat") {
+      activeDefenderCombatBig += BigInt(Number(defMods?.["combatBonus"] ?? 0));
     }
   }
-  if (attackStat === "combat") {
-    activeDefenderCombat += Number(defMods["combatBonus"] ?? 0);
-  }
 
-  // 3. Column & Shifts
-  const diff = attackerCombat - activeDefenderCombat;
+  // 3. Column & Shifts (exact BigInt differential on Province)
+  const diffBig = attackerCombatBig - activeDefenderCombatBig;
   const baseColumn =
     fixedColumn !== undefined
       ? clampOpcColumn(fixedColumn)
-      : differentialToOperativeColumnIndex(diff);
+      : isProvince
+        ? differentialToOperativeColumnIndexBigInt(diffBig)
+        : differentialToOperativeColumnIndex(Number(diffBig));
   let shift = 0;
   if (objective === "capture") {
     shift -= 2;
@@ -247,8 +1292,12 @@ export function buildOperativeCombatProfile(
     shift += 1;
   }
   const finalColumn = clampOpcColumn(baseColumn + shift);
-  const attackerShieldReduction = Number(attMods["woundReductionBeforeFirefight"] ?? 0);
-  const defenderShieldReduction = Number(defMods["woundReductionBeforeFirefight"] ?? 0);
+  const attackerShieldReduction = useSnapshots
+    ? Number(sumSnapshotStat(attSnaps, attackerIds, "wound_reduction"))
+    : Number(attMods?.["woundReductionBeforeFirefight"] ?? 0);
+  const defenderShieldReduction = useSnapshots
+    ? Number(sumSnapshotStat(defSnaps, activeDefenderIds, "wound_reduction"))
+    : Number(defMods?.["woundReductionBeforeFirefight"] ?? 0);
 
   const sampleShield =
     defenderShieldReduction > 0
@@ -263,9 +1312,9 @@ export function buildOperativeCombatProfile(
   );
 
   return {
-    attackerCombat,
-    activeDefenderCombat,
-    diff,
+    attackerCombat: clampBigIntToSafeNumber(attackerCombatBig),
+    activeDefenderCombat: clampBigIntToSafeNumber(activeDefenderCombatBig),
+    diff: clampBigIntToSafeNumber(diffBig),
     baseColumn,
     finalColumn,
     finalColumnLabel: OPERATIVE_CRT_COLUMNS[finalColumn] ?? "0",
@@ -366,6 +1415,7 @@ function applyWoundsToOperatives(
   totalWounds: number,
   allocations: Readonly<Record<string, number>> | undefined,
   context: RuleContext,
+  enduranceDeltaByParticipant?: Readonly<Record<EntityId, number>>,
 ): { readonly state: GameState; readonly killedIds: readonly OperativeId[] } {
   if (totalWounds <= 0 || targetIds.length === 0) {
     return { state, killedIds: [] };
@@ -373,9 +1423,10 @@ function applyWoundsToOperatives(
   let nextState = state;
   const killedIds: OperativeId[] = [];
   let remaining = totalWounds;
+  const isProvince = requireBoard(state).province !== undefined;
 
   // Apply explicit allocations first if provided, otherwise distribute deterministically
-  const sortedTargets = [...targetIds].sort(compareOrdinal);
+  const sortedTargets = isProvince ? [...targetIds] : [...targetIds].sort(compareOrdinal);
   const woundMap = new Map<OperativeId, number>();
   if (allocations !== undefined) {
     for (const id of sortedTargets) {
@@ -398,49 +1449,76 @@ function applyWoundsToOperatives(
   for (const [id, added] of woundMap.entries()) {
     const curBoard = requireBoard(nextState);
     const op = curBoard.operatives[id];
-    const charDef = findCharacterDef(context.campaign, id);
-    if (op === undefined || op.lane === "eliminated") continue;
-    const nextWounds = op.wounds + added;
-    const endurance = charDef !== undefined ? getEffectiveEndurance(op, charDef) : 99;
-    if (nextWounds >= endurance) {
-      const disposed = disposeOperativeEquipment(nextState, id, "killed", context);
-      nextState = disposed.state;
-      const b2 = requireBoard(nextState);
-      nextState = clearDanglingPrisonerGuards({
-        ...nextState,
-        board: {
-          ...b2,
-          operatives: {
-            ...b2.operatives,
-            [id]: {
-              ...b2.operatives[id]!,
-              wounds: nextWounds,
-              lane: "eliminated",
-              environId: null,
-              detected: false,
-              transportId: null,
-              guardedById: null,
+    if (op !== undefined) {
+      if (op.lane === "eliminated") continue;
+      const charDef = findCharacterDef(context.campaign, op.characterDefId ?? id);
+      const nextWounds = op.wounds + added;
+      const baseEndurance = charDef !== undefined ? getEffectiveEndurance(op, charDef) : 99;
+      const endurance = baseEndurance + (enduranceDeltaByParticipant?.[id] ?? 0);
+      if (nextWounds >= endurance) {
+        const disposed = disposeOperativeEquipment(nextState, id, "killed", context);
+        nextState = disposed.state;
+        const b2 = requireBoard(nextState);
+        if (isProvince && b2.operatives[id]?.isSubstitute === true) {
+          nextState = retireProvinceSubstitute(nextState, id);
+        } else {
+          nextState = clearDanglingPrisonerGuards({
+            ...nextState,
+            board: {
+              ...b2,
+              operatives: {
+                ...b2.operatives,
+                [id]: {
+                  ...b2.operatives[id]!,
+                  wounds: nextWounds,
+                  lane: "eliminated",
+                  environId: null,
+                  detected: false,
+                  transportId: null,
+                  guardedById: null,
+                },
+              },
+            },
+          });
+        }
+        killedIds.push(id);
+      } else {
+        nextState = {
+          ...nextState,
+          board: {
+            ...curBoard,
+            operatives: {
+              ...curBoard.operatives,
+              [id]: { ...op, wounds: nextWounds },
             },
           },
-        },
-      });
-      killedIds.push(id);
-    } else {
-      nextState = {
-        ...nextState,
-        board: {
-          ...curBoard,
-          operatives: {
-            ...curBoard.operatives,
-            [id]: { ...op, wounds: nextWounds },
-          },
-        },
-      };
+        };
+      }
+      continue;
+    }
+
+    // Province summoned sovereign participant
+    if (isProvince) {
+      const pBoard = curBoard as ProvinceBoard;
+      const sov = pBoard.province.sovereigns[id];
+      const sovDef = findSovereignDef(context, id);
+      if (sov !== undefined && sovDef !== undefined) {
+        const nextWounds = (sov.wounds ?? 0) + added;
+        const endurance = (sovDef.endurance ?? 1) + (enduranceDeltaByParticipant?.[id] ?? 0);
+        if (nextWounds >= endurance) {
+          nextState = eliminateOrRemoveProvinceSovereign(nextState, id);
+          killedIds.push(id);
+        } else {
+          nextState = updateProvinceSovereign(nextState, id, { wounds: nextWounds });
+        }
+      }
     }
   }
 
   return { state: nextState, killedIds };
 }
+
+const MAX_ENCOUNTER_ROUNDS = 200;
 
 /**
  * Resumable `OperativeCombatFrame` handler (SS-TBL-OPC, SS-TBL-SQD, ERR-03, ERR-17, RUL-02, RUL-06, RUL-16, RUL-17).
@@ -462,16 +1540,22 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     (frame.modifiers["declaredDefenderItemIds"] as readonly PossessionId[] | undefined) ?? [];
   const declaredAttackerItems =
     (frame.modifiers["declaredAttackerItemIds"] as readonly PossessionId[] | undefined) ?? [];
+  const isProvince = board.province !== undefined;
 
   // Helper to finish combat cleanly (rolls per_combat breakdowns per RUL-16 & expires combat modifiers per R2-P2-1)
   const finishCombat = (
     curState: GameState,
     payload: Readonly<Record<string, unknown>>,
+    overrideDeclaredModes?: Readonly<Record<string, string>>,
   ): { readonly state: GameState; readonly step: ReturnType<FrameHandler<"operative_combat">>["step"] } => {
+    const resolvedModes =
+      overrideDeclaredModes ??
+      (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined);
     const bd = rollPerCombatBreakdowns(
       curState,
       [...declaredAttackerItems, ...declaredDefenderItems],
       context,
+      resolvedModes,
     );
     const exp = expireModifiersForPhase(bd.state, ["combat_round", "combat"], {
       ruleContext: context,
@@ -493,14 +1577,21 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     };
   };
 
+  if (isProvince && frame.round > MAX_ENCOUNTER_ROUNDS) return finishCombat(state, { round: frame.round });
+
+  const responseResolved = isProvince ? frame.itemResponseResolvedThisRound :
+    frame.modifiers[`itemRespondDoneRound_${frame.round}`];
+  const markResponseResolved = (): OperativeCombatFrame => isProvince
+    ? { ...frame, itemResponseResolvedThisRound: true }
+    : { ...frame, modifiers: { ...frame.modifiers, [`itemRespondDoneRound_${frame.round}`]: true } };
+
   // Stage 1: Engage (mode & objective lock, creature attackWhen/non_combat/onEncounter)
   if (frame.returnStage === "engage") {
     // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
-    const roundRespondKey = `itemRespondDoneRound_${frame.round}`;
     if (
       frame.round > 1 &&
       frame.defenderRole === "insurgent" &&
-      frame.modifiers[roundRespondKey] !== true
+      responseResolved !== true
     ) {
       const triggerKey = "combat:round_gt_1";
       if (input.kind === "action" && input.action.kind === "item.respond") {
@@ -544,12 +1635,15 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
           }
           const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
-          const currentPhase: "movement" | "search" | "mission" =
-            state.phase === "mission"
+          const currentPhaseRaw = isProvince
+            ? activationPhaseOf(state.phase)
+            : state.phase === "mission"
               ? "mission"
               : state.phase === "movement" || state.phase === "military_combat"
                 ? "movement"
                 : "search";
+          const currentPhase: "movement" | "search" | "mission" =
+            currentPhaseRaw === "none" ? "search" : currentPhaseRaw;
           const checkCtx = {
             trigger: modeDef.trigger,
             activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
@@ -574,10 +1668,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           state: nextState,
           step: {
             kind: "continue",
-            frame: {
-              ...frame,
-              modifiers: { ...frame.modifiers, [roundRespondKey]: true },
-            },
+            frame: markResponseResolved(),
           },
         };
       }
@@ -631,13 +1722,36 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           return finishCombat(nextState, { skipped: "attack_when_false" });
         }
         if (creatureDef.onEncounter !== undefined && creatureDef.onEncounter.length > 0) {
+          const groupId = frame.modifiers["groupId"];
           const enc = executeEffects(creatureDef.onEncounter, nextState, {
             ruleContext: context,
             actorRole: frame.defenderRole,
             environId: frame.environId,
+            ...(typeof groupId === "string" ? { groupId } : {}),
             ...(frame.defenderIds[0] !== undefined ? { actorOperativeId: frame.defenderIds[0] } : {}),
           });
           nextState = enc.state;
+          for (const effect of enc.sideEffects) {
+            if (effect.kind !== "bonus_draws_delta") continue;
+            const targetGroupId = effect.groupId ?? (typeof groupId === "string" ? groupId : null);
+            if (!targetGroupId) continue;
+            const curBoard = requireBoard(nextState);
+            const group = curBoard.missionGroups[targetGroupId];
+            if (!group) continue;
+            nextState = {
+              ...nextState,
+              board: {
+                ...curBoard,
+                missionGroups: {
+                  ...curBoard.missionGroups,
+                  [group.id]: {
+                    ...group,
+                    bonusDrawDelta: accumulateGroupBonusDrawDelta(group.bonusDrawDelta, effect.delta),
+                  },
+                },
+              },
+            };
+          }
         }
         if (creatureDef.combatMode === "non_combat") {
           return finishCombat(nextState, { nonCombatResolved: true, creatureId: creatureDef.id });
@@ -711,6 +1825,44 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         (payload["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
       const existingModes =
         (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+
+      if (isProvince) {
+        const validated = validateAndResolveCombatItemModes(
+          state,
+          {
+            source: frame.source,
+            side: "attacker",
+            environId: frame.environId,
+            participantIds: frame.attackerIds,
+            combatMode: mode,
+            round: frame.round,
+            declaredItemIds: rawAttDeclared,
+            declaredItemModes: attModes,
+            alreadyActivatedItemIds:
+              (frame.modifiers["activatedItemIds"] as readonly PossessionId[] | undefined) ?? [],
+          },
+          context,
+        );
+        if (!validated.ok) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        const existingSnaps =
+          (frame.modifiers["combatItemSnapshots"] as readonly CombatItemBonusSnapshot[] | undefined) ?? [];
+        const lockedFrame: OperativeCombatFrame = {
+          ...frame,
+          weaponMode: mode,
+          objective,
+          modifiers: {
+            ...frame.modifiers,
+            declaredAttackerItemIds: [...new Set([...declaredAttackerItems, ...rawAttDeclared])],
+            declaredItemModes: { ...existingModes, ...validated.resolvedModes },
+            combatItemSnapshots: [...existingSnaps, ...validated.snapshots],
+          },
+          returnStage: "posture",
+        };
+        return { state, step: { kind: "continue", frame: lockedFrame } };
+      }
+
       // RC2-P2-6: Reject duplicate item IDs and verify owner is a participating attacker operative
       const seenAttItems = new Set<PossessionId>();
       const attSet = new Set<string>(frame.attackerIds);
@@ -750,6 +1902,10 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
   // Stage 2: Posture (active/inactive lanes, 3-way break-off, ERR-17 sole disabled check)
   if (frame.returnStage === "posture") {
     const livingDefenders = frame.defenderIds.filter((id) => {
+      if (isProvince) {
+        const part = resolveCombatParticipant(state, id, context);
+        return part !== null && part.alive;
+      }
       const op = board.operatives[id];
       return op !== undefined && op.lane !== "eliminated" && op.lane !== "prisoner";
     });
@@ -832,11 +1988,10 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     }
 
     // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
-    const roundRespondKey = `itemRespondDoneRound_${frame.round}`;
     if (
       frame.round > 1 &&
       frame.defenderRole === "insurgent" &&
-      frame.modifiers[roundRespondKey] !== true
+      responseResolved !== true
     ) {
       const triggerKey = "combat:round_gt_1";
       if (input.kind === "action" && input.action.kind === "item.respond") {
@@ -880,12 +2035,15 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
           }
           const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
-          const currentPhase: "movement" | "search" | "mission" =
-            state.phase === "mission"
+          const currentPhaseRaw = isProvince
+            ? activationPhaseOf(state.phase)
+            : state.phase === "mission"
               ? "mission"
               : state.phase === "movement" || state.phase === "military_combat"
                 ? "movement"
                 : "search";
+          const currentPhase: "movement" | "search" | "mission" =
+            currentPhaseRaw === "none" ? "search" : currentPhaseRaw;
           const checkCtx = {
             trigger: modeDef.trigger,
             activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
@@ -910,10 +2068,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           state: nextState,
           step: {
             kind: "continue",
-            frame: {
-              ...frame,
-              modifiers: { ...frame.modifiers, [roundRespondKey]: true },
-            },
+            frame: markResponseResolved(),
           },
         };
       }
@@ -973,6 +2128,48 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         (payload["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
       const existingModes =
         (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+
+      if (isProvince) {
+        const validated = validateAndResolveCombatItemModes(
+          state,
+          {
+            source: frame.source,
+            side: "defender",
+            environId: frame.environId,
+            participantIds: livingDefenders,
+            combatMode: frame.weaponMode ?? "hand_to_hand",
+            round: frame.round,
+            declaredItemIds: rawDefDeclared,
+            declaredItemModes: defModes,
+            alreadyActivatedItemIds:
+              (frame.modifiers["activatedItemIds"] as readonly PossessionId[] | undefined) ?? [],
+          },
+          context,
+        );
+        if (!validated.ok) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        const activeIds = [...normalizeProvinceActiveDefenders(state, livingDefenders, requestedActive, context)];
+        const activeSet = new Set<string>(activeIds);
+        const inactiveIds = livingDefenders.filter((id) => !activeSet.has(id));
+        const existingSnaps =
+          (frame.modifiers["combatItemSnapshots"] as readonly CombatItemBonusSnapshot[] | undefined) ?? [];
+
+        const nextFrame: OperativeCombatFrame = {
+          ...frame,
+          activeDefenderIds: activeIds,
+          inactiveDefenderIds: inactiveIds,
+          posture: { ...frame.posture, breakOffAttempt },
+          modifiers: {
+            ...frame.modifiers,
+            declaredDefenderItemIds: [...new Set([...declaredDefenderItems, ...rawDefDeclared])],
+            declaredItemModes: { ...existingModes, ...validated.resolvedModes },
+            combatItemSnapshots: [...existingSnaps, ...validated.snapshots],
+          },
+          returnStage: "resolve_round",
+        };
+        return { state, step: { kind: "continue", frame: nextFrame } };
+      }
 
       // RC2-P2-6: Reject duplicate item IDs and verify owner is a living defender
       const seenDefItems = new Set<PossessionId>();
@@ -1034,29 +2231,37 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       frame.attackerRole ??
       oppositeRole(frame.defenderRole);
     const choice = (input.action.payload["choice"] as "capture" | "kill" | undefined) ?? "capture";
+    const resolvedDisabledAttacker =
+      targetId !== undefined &&
+      frame.source === "operatives" &&
+      frame.attackerIds.includes(targetId);
     let nextState = state;
     if (targetId !== undefined) {
       if (choice === "kill") {
         const disposed = disposeOperativeEquipment(nextState, targetId, "killed", context);
         nextState = disposed.state;
         const b2 = requireBoard(nextState);
-        nextState = clearDanglingPrisonerGuards({
-          ...nextState,
-          board: {
-            ...b2,
-            operatives: {
-              ...b2.operatives,
-              [targetId]: {
-                ...b2.operatives[targetId]!,
-                lane: "eliminated",
-                environId: null,
-                detected: false,
-                transportId: null,
-                guardedById: null,
+        if (isProvince && b2.operatives[targetId]?.isSubstitute === true) {
+          nextState = retireProvinceSubstitute(nextState, targetId);
+        } else {
+          nextState = clearDanglingPrisonerGuards({
+            ...nextState,
+            board: {
+              ...b2,
+              operatives: {
+                ...b2.operatives,
+                [targetId]: {
+                  ...b2.operatives[targetId]!,
+                  lane: "eliminated",
+                  environId: null,
+                  detected: false,
+                  transportId: null,
+                  guardedById: null,
+                },
               },
             },
-          },
-        });
+          });
+        }
       } else {
         const captor = victorRole;
         const disposed = disposeOperativeEquipment(nextState, targetId, "captured", context, { captorRole: captor });
@@ -1080,6 +2285,18 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           },
         });
       }
+      // Disabled sole attacker kill OR capture neutralizes all attackers -> negate same-combat captures!
+      if (resolvedDisabledAttacker && frame.combatCaptiveIds.length > 0) {
+        const confiscatedByCaptive =
+          (frame.modifiers["confiscatedByCaptive"] as Readonly<Record<string, readonly PossessionId[]>> | undefined) ??
+          {};
+        nextState = negateCombatCaptures(
+          nextState,
+          frame.combatCaptiveIds,
+          frame.environId,
+          confiscatedByCaptive,
+        );
+      }
     }
     return finishCombat(nextState, { resolvedDisabled: choice, targetId });
   }
@@ -1096,10 +2313,21 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     let attackerAbsorbedWounds = 0;
     const declaredModeByItem =
       (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+    const existingSnapshots =
+      (frame.modifiers["combatItemSnapshots"] as readonly CombatItemBonusSnapshot[] | undefined) ?? [];
+    const previouslyActivated = new Set<PossessionId>(
+      (frame.modifiers["activatedItemIds"] as readonly PossessionId[] | undefined) ?? [],
+    );
+    const nextActivatedIds: PossessionId[] = [...previouslyActivated];
+    const currentPhaseRaw = isProvince ? activationPhaseOf(state.phase) : "search";
+    const activationPhase: "movement" | "search" | "mission" =
+      currentPhaseRaw === "none" ? "search" : currentPhaseRaw;
+
     for (const posId of [...declaredAttackerItems, ...declaredDefenderItems]) {
       const pos = requireBoard(nextState).possessions[posId];
-      if (pos === undefined || pos.zone !== "owned" || pos.ownerOperativeId === null) continue;
-      if (pos.declaredInContext === frame.frameId) continue;
+      if (pos === undefined || pos.ownerOperativeId === null) continue;
+      if (isProvince ? !isOperableOwnedPossession(pos) : pos.zone !== "owned") continue;
+      if (pos.declaredInContext === frame.frameId || previouslyActivated.has(posId)) continue;
       const def = context.campaign.possessions.possessions.find((p) => p.id === posId);
       if (def === undefined) continue;
       const requestedModeId = declaredModeByItem[posId];
@@ -1108,7 +2336,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       const candidateModes =
         requestedModeId !== undefined
           ? def.modes.filter((m) => m.id === requestedModeId)
-          : def.modes.filter((m) => m.trigger === "on_character_combat");
+          : def.modes.filter((m) => m.trigger === "on_character_combat" || (isProvince && m.trigger === "passive"));
       const nonSacrificeModes = candidateModes.filter((m) => m.durability.kind !== "single_use");
       const modesToTry =
         requestedModeId !== undefined
@@ -1119,9 +2347,9 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       const ownerRole = requireBoard(nextState).operatives[pos.ownerOperativeId]?.role ?? frame.defenderRole;
       for (const combatModeDef of modesToTry) {
         const checkCtx = {
-          trigger: "on_character_combat" as const,
+          trigger: combatModeDef.trigger,
           activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
-          currentPhase: "search" as const,
+          currentPhase: activationPhase,
           evalContext: {
             ruleContext: context,
             actorRole: ownerRole,
@@ -1129,13 +2357,19 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             combatMode: mode,
           },
         };
-        if (!canActivatePossessionMode(nextState, posId, combatModeDef.id, checkCtx).ok) {
+        if (
+          !canActivatePossessionMode(nextState, posId, combatModeDef.id, checkCtx, {
+            ...(isProvince ? { skipWhenRecheck: true } : {}),
+          }).ok
+        ) {
           continue;
         }
         const act = activatePossessionMode(nextState, posId, combatModeDef.id, checkCtx, {
           contextTag: frame.frameId,
+          ...(isProvince ? { skipPersistingStatModifiers: true, skipWhenRecheck: true } : {}),
         });
         nextState = act.state;
+        nextActivatedIds.push(posId);
         for (const se of act.sideEffects) {
           if (se.kind === "absorb_wounds") {
             if (ownerRole === frame.defenderRole) {
@@ -1150,6 +2384,20 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       }
     }
 
+    const activeRoundSnapshots = existingSnapshots.filter(
+      (s) => s.expiresAfterRound === null || s.expiresAfterRound >= frame.round,
+    );
+
+    // W3 Post-posture mental-creature immunity check (0 break-off rolls, 0 combat rolls!)
+    if (
+      isProvince &&
+      (frame.source === "creature" || frame.source === "security_drones") &&
+      creatureDef?.attackStat === "intelligence" &&
+      activeRoundSnapshots.some((s) => s.side === "defender" && s.immuneToMentalCreatures)
+    ) {
+      return finishCombat(nextState, { skipped: "immune_to_mental_creatures" }, declaredModeByItem);
+    }
+
     // Check Break-Off before rolling round (RUL-06)
     const preProfile = buildOperativeCombatProfile(
       nextState,
@@ -1158,6 +2406,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         environId: frame.environId,
         attackerRole: frame.attackerRole,
         attackerIds: frame.attackerIds,
+        defenderIds: frame.defenderIds,
         activeDefenderIds: frame.activeDefenderIds,
         mode,
         objective,
@@ -1165,6 +2414,10 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         failedActiveBreakOff: false,
         attackerDeclaredItemIds: declaredAttackerItems,
         defenderDeclaredItemIds: declaredDefenderItems,
+        combatItemSnapshots: activeRoundSnapshots,
+        ...(frame.modifiers["resolvedSquadProfile"] !== undefined
+          ? { resolvedSquadProfile: frame.modifiers["resolvedSquadProfile"] }
+          : {}),
         creatureId,
         creatureWounds,
         speciesId,
@@ -1184,7 +2437,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
 
     if (breakOffAllowed && breakOffAttempt !== "none") {
       const breakMod = creatureDef?.breakOffModifier ?? 0;
-      const roll = rollDie(nextState.rng, 6, "dice");
+      const roll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: roll.next };
       const inactiveSucceeded = roll.value <= preProfile.breakInactiveThreshold + breakMod;
       const activeSucceeded = roll.value <= preProfile.breakActiveThreshold + breakMod;
@@ -1214,7 +2467,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       nextState = ev.state;
 
       if (remainingActive.length === 0 && remainingInactive.length === 0) {
-        return finishCombat(nextState, { brokenOff: true, round: frame.round });
+        return finishCombat(nextState, { brokenOff: true, round: frame.round }, declaredModeByItem);
       }
     }
 
@@ -1226,6 +2479,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         environId: frame.environId,
         attackerRole: frame.attackerRole,
         attackerIds: frame.attackerIds,
+        defenderIds: frame.defenderIds,
         activeDefenderIds: remainingActive,
         mode,
         objective,
@@ -1233,6 +2487,10 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         failedActiveBreakOff,
         attackerDeclaredItemIds: declaredAttackerItems,
         defenderDeclaredItemIds: declaredDefenderItems,
+        combatItemSnapshots: activeRoundSnapshots,
+        ...(frame.modifiers["resolvedSquadProfile"] !== undefined
+          ? { resolvedSquadProfile: frame.modifiers["resolvedSquadProfile"] }
+          : {}),
         creatureId,
         creatureWounds,
         speciesId,
@@ -1240,13 +2498,23 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       context,
     );
 
+    const frameWithActivated: OperativeCombatFrame = isProvince
+      ? {
+          ...frame,
+          modifiers: {
+            ...frame.modifiers,
+            activatedItemIds: nextActivatedIds,
+          },
+        }
+      : frame;
+
     // Roll Attacker die (or 2 dice for creatures with attackDicePerRound === 2)
     const attackDiceCount = creatureDef?.attackDicePerRound ?? 1;
     let totalDefWounds = creatureDef?.autoWoundsPerRound ?? 0;
     let totalCaptures = 0;
     let lastAttRoll = 1;
     for (let d = 0; d < attackDiceCount; d += 1) {
-      const attRoll = rollDie(nextState.rng, 6, "dice");
+      const attRoll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: attRoll.next };
       lastAttRoll = attRoll.value;
       const cell = lookupOperativeCrtCell(
@@ -1265,7 +2533,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     let totalAttWounds = 0;
     let lastDefRoll: number | undefined;
     if (creatureDef?.defendersCanFightBack !== false) {
-      const defRoll = rollDie(nextState.rng, 6, "dice");
+      const defRoll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: defRoll.next };
       lastDefRoll = defRoll.value;
       const cell = lookupOperativeCrtCell(
@@ -1300,12 +2568,12 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         },
       };
       const waitingFrame: OperativeCombatFrame = {
-        ...frame,
+        ...frameWithActivated,
         activeDefenderIds: remainingActive,
         inactiveDefenderIds: remainingInactive,
         rolls: { attacker: lastAttRoll, ...(lastDefRoll !== undefined ? { defender: lastDefRoll } : {}) },
         modifiers: {
-          ...frame.modifiers,
+          ...frameWithActivated.modifiers,
           pendingRoundOutcome: {
             totalDefWounds,
             totalAttWounds,
@@ -1317,15 +2585,31 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         },
         returnStage: "allocate_wounds",
       };
+      const rolledEv = appendDomainEvent(promptAlloc.state, "opcombat.rolled", frame.attackerRole, "public", {
+        environId: frame.environId,
+        round: frame.round,
+        mode: frame.weaponMode,
+        objective: frame.objective ?? "kill",
+        attackerRole: frame.attackerRole,
+        defenderRole: frame.defenderRole,
+        source: frame.source,
+        creatureId: creatureDef?.id ?? null,
+        column: profile.finalColumnLabel,
+        attackerRoll: lastAttRoll,
+        defenderRoll: lastDefRoll ?? null,
+        defenderWounds: totalDefWounds,
+        attackerWounds: totalAttWounds,
+        captures: totalCaptures,
+      });
       return {
-        state: promptAlloc.state,
+        state: rolledEv.state,
         step: { kind: "await", frame: waitingFrame, decision: { mode: "single", prompt } },
       };
     }
 
     return finalizeCombatRound(
       nextState,
-      frame,
+      frameWithActivated,
       remainingActive,
       remainingInactive,
       totalDefWounds,
@@ -1386,6 +2670,32 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
   return finishCombat(state, { completed: true });
 };
 
+function buildEnduranceDeltaMap(
+  snapshots: readonly CombatItemBonusSnapshot[],
+  side: "attacker" | "defender",
+  participantIds: readonly EntityId[],
+  round: number,
+): Readonly<Record<EntityId, number>> {
+  const result: Record<EntityId, number> = {};
+  const active = snapshots.filter(
+    (s) => s.side === side && (s.expiresAfterRound === null || s.expiresAfterRound >= round),
+  );
+  let forceDelta = 0;
+  for (const s of active) {
+    forceDelta += s.forceStatDeltas.endurance ?? 0;
+    const ownerDelta = s.ownerStatDeltas.endurance ?? 0;
+    if (ownerDelta !== 0) {
+      result[s.ownerOperativeId] = (result[s.ownerOperativeId] ?? 0) + ownerDelta;
+    }
+  }
+  if (forceDelta !== 0) {
+    for (const id of participantIds) {
+      result[id] = (result[id] ?? 0) + forceDelta;
+    }
+  }
+  return result;
+}
+
 function finalizeCombatRound(
   initialState: GameState,
   frame: OperativeCombatFrame,
@@ -1408,7 +2718,16 @@ function finalizeCombatRound(
   ) => { readonly state: GameState; readonly step: ReturnType<FrameHandler<"operative_combat">>["step"] },
 ): { readonly state: GameState; readonly step: ReturnType<FrameHandler<"operative_combat">>["step"] } {
   let nextState = initialState;
+  const isProvince = requireBoard(nextState).province !== undefined;
   const objective = frame.objective ?? "kill";
+  const allSnapshots =
+    (frame.modifiers["combatItemSnapshots"] as readonly CombatItemBonusSnapshot[] | undefined) ?? [];
+  const defEnduranceDelta = isProvince
+    ? buildEnduranceDeltaMap(allSnapshots, "defender", remainingActive, frame.round)
+    : undefined;
+  const attEnduranceDelta = isProvince
+    ? buildEnduranceDeltaMap(allSnapshots, "attacker", frame.attackerIds, frame.round)
+    : undefined;
 
   // Apply wounds to Defenders FIRST (before capture selection)
   const defWoundRes = applyWoundsToOperatives(
@@ -1417,6 +2736,7 @@ function finalizeCombatRound(
     totalDefWounds,
     defenderAllocations,
     context,
+    defEnduranceDelta,
   );
   nextState = defWoundRes.state;
 
@@ -1428,6 +2748,10 @@ function finalizeCombatRound(
   if (frame.source === "operatives") {
     // R2-P2-8: Only living attackers can absorb wounds
     const currentLivingAtt = frame.attackerIds.filter((id) => {
+      if (isProvince) {
+        const part = resolveCombatParticipant(nextState, id, context);
+        return part !== null && part.alive;
+      }
       const o = requireBoard(nextState).operatives[id];
       return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
     });
@@ -1437,9 +2761,14 @@ function finalizeCombatRound(
       totalAttWounds,
       undefined,
       context,
+      attEnduranceDelta,
     );
     nextState = attWoundRes.state;
     const livingAttAfter = currentLivingAtt.filter((id) => {
+      if (isProvince) {
+        const part = resolveCombatParticipant(nextState, id, context);
+        return part !== null && part.alive;
+      }
       const o = requireBoard(nextState).operatives[id];
       return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
     });
@@ -1447,7 +2776,7 @@ function finalizeCombatRound(
     attackersEliminated = livingAttAfter.length === 0;
   } else if (frame.source === "creature" || frame.source === "security_drones") {
     if (creatureDef?.selfWoundColumn !== undefined) {
-      const selfRoll = rollDie(nextState.rng, 6, "dice");
+      const selfRoll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: selfRoll.next };
       totalAttWounds += lookupOperativeCrtCell(
         creatureDef.selfWoundColumn,
@@ -1470,23 +2799,59 @@ function finalizeCombatRound(
   } else if (frame.source === "squad" && frame.attackerRole !== null) {
     // Squad endurance check (military units are immune to Squad losses)
     // R2-P2-9: Pass real leader flag to lookupSquadProfile!
-    const curBoard = requireBoard(nextState);
-    const units = getUnitsInEnviron(curBoard, frame.environId, frame.attackerRole);
-    let milStr = 0;
-    for (const u of units) {
-      milStr += findUnitTemplateDef(context.campaign, u.templateId)?.environCombat ?? 0;
+    const resolvedSquad = frame.modifiers["resolvedSquadProfile"] as { readonly endurance: number } | undefined;
+    let squadEndurance: number;
+    if (resolvedSquad !== undefined) {
+      squadEndurance = resolvedSquad.endurance;
+    } else {
+      const curBoard = requireBoard(nextState);
+      const units = getUnitsInEnviron(curBoard, frame.environId, frame.attackerRole);
+      const hasLeader =
+        frame.modifiers["hasLeaderBonus"] === true ||
+        getOperativesInEnviron(curBoard, frame.environId, frame.attackerRole, "military_stack").some((o) => {
+          const c = findCharacterDef(context.campaign, o.characterDefId ?? o.id);
+          return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
+        });
+      if (isProvince && context.ruleset.config.variantFlags.unitDependentSquadGeneration === true) {
+        const candidates: SquadGeneratorCandidate[] = [];
+        for (let idx = 0; idx < units.length; idx++) {
+          const u = units[idx]!;
+          const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+          if (tmpl === undefined) continue;
+          const eff = resolveEffectiveUnitTemplate(tmpl, "province");
+          candidates.push({
+            unitId: u.id,
+            environCombat: eff.environCombat,
+            spaceCombat: eff.spaceCombat,
+            ...(eff.unitClass !== undefined ? { unitClass: eff.unitClass } : {}),
+            status: u.status,
+            hasStackedLeader: hasLeader,
+            creationOrdinal: u.creationOrdinal ?? idx,
+          });
+        }
+        const eo03 = resolveUnitDependentSquadProfile(
+          {
+            source: "search",
+            candidates,
+            ...(context.ruleset.config.tableOverrides !== undefined
+              ? { tableOverrides: context.ruleset.config.tableOverrides }
+              : {}),
+          },
+          resolveVariants(context.ruleset.config),
+        );
+        squadEndurance = eo03.skipped ? 0 : eo03.endurance;
+      } else {
+        let milStr = 0;
+        for (const u of units) {
+          milStr += findUnitTemplateDef(context.campaign, u.templateId)?.environCombat ?? 0;
+        }
+        squadEndurance = lookupSquadProfile(
+          Math.max(1, milStr),
+          hasLeader,
+          context.ruleset.config.tableOverrides,
+        ).endurance;
+      }
     }
-    const hasLeader =
-      frame.modifiers["hasLeaderBonus"] === true ||
-      getOperativesInEnviron(curBoard, frame.environId, frame.attackerRole, "military_stack").some((o) => {
-        const c = findCharacterDef(context.campaign, o.id);
-        return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
-      });
-    const squadEndurance = lookupSquadProfile(
-      Math.max(1, milStr),
-      hasLeader,
-      context.ruleset.config.tableOverrides,
-    ).endurance;
     nextCreatureWounds += totalAttWounds;
     attackersEliminated = nextCreatureWounds >= squadEndurance;
   } else if (frame.source === "hostile_residents" && speciesDef !== undefined) {
@@ -1503,16 +2868,27 @@ function finalizeCombatRound(
 
   if (objective === "capture" && totalCaptures > 0 && !attackersEliminated) {
     const survivingActive = remainingActive.filter((id) => {
+      if (isProvince) {
+        const part = resolveCombatParticipant(nextState, id, context);
+        return part !== null && part.alive;
+      }
       const o = requireBoard(nextState).operatives[id];
       return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
     });
     const pool = [...survivingActive];
     const captor = frame.attackerRole ?? oppositeRole(frame.defenderRole);
     for (let c = 0; c < totalCaptures && pool.length > 0; c += 1) {
-      const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+      const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: draw.next };
       const [picked] = pool.splice(draw.value, 1);
       if (picked === undefined) break;
+
+      // Summoned sovereigns are permanently removed on capture (never placed in prisoner lane)
+      if (isProvince && requireBoard(nextState).operatives[picked] === undefined) {
+        nextState = eliminateOrRemoveProvinceSovereign(nextState, picked);
+        continue;
+      }
+
       // Record owned possessions before capture disposal so same-combat negation can restore them (R2-P3)
       const ownedBefore = Object.values(requireBoard(nextState).possessions)
         .filter((p) => p.zone === "owned" && p.ownerOperativeId === picked)
@@ -1569,7 +2945,7 @@ function finalizeCombatRound(
         const group = board.missionGroups[effect.groupId];
         if (!group) continue;
         nextState = { ...nextState, board: { ...board, missionGroups: { ...board.missionGroups,
-          [group.id]: { ...group, bonusDrawDelta: (group.bonusDrawDelta ?? 0) + effect.delta },
+          [group.id]: { ...group, bonusDrawDelta: accumulateGroupBonusDrawDelta(group.bonusDrawDelta, effect.delta) },
         } } };
       }
     }
@@ -1583,8 +2959,40 @@ function finalizeCombatRound(
   });
   nextState = roundExp.state;
 
+  // W3: Expire single_use snapshots at end of round & recheck endurance survival
+  const survivingSnapshots = isProvince
+    ? allSnapshots.filter((s) => s.expiresAfterRound === null || s.expiresAfterRound > frame.round)
+    : allSnapshots;
+  if (isProvince && survivingSnapshots.length < allSnapshots.length) {
+    const nextDefEndurance = buildEnduranceDeltaMap(survivingSnapshots, "defender", remainingActive, frame.round + 1);
+    const recheckDef = recheckFrozenEnduranceSurvival(nextState, remainingActive, context, nextDefEndurance);
+    nextState = recheckDef.state;
+    if (frame.source === "operatives") {
+      const nextAttEndurance = buildEnduranceDeltaMap(survivingSnapshots, "attacker", survivingAttackerIds, frame.round + 1);
+      const recheckAtt = recheckFrozenEnduranceSurvival(nextState, survivingAttackerIds, context, nextAttEndurance);
+      nextState = recheckAtt.state;
+      survivingAttackerIds = survivingAttackerIds.filter((id) => {
+        const part = resolveCombatParticipant(nextState, id, context);
+        return part !== null && part.alive;
+      });
+      if (survivingAttackerIds.length === 0) {
+        attackersEliminated = true;
+        if (newCaptives.length > 0) {
+          nextState = negateCombatCaptures(nextState, newCaptives, frame.environId, nextConfiscated);
+        }
+      }
+    }
+  }
+
   const roundEv = appendDomainEvent(nextState, "opcombat.round_resolved", frame.attackerRole, "public", {
+    environId: frame.environId,
     round: frame.round,
+    mode: frame.weaponMode,
+    objective,
+    attackerRole: frame.attackerRole,
+    defenderRole: frame.defenderRole,
+    source: frame.source,
+    creatureId: creatureDef?.id ?? null,
     column: columnLabel,
     attackerRoll: lastAttRoll,
     defenderRoll: lastDefRoll ?? null,
@@ -1597,10 +3005,15 @@ function finalizeCombatRound(
 
   // Check combat termination
   const stillStandingDefenders = [...remainingActive, ...remainingInactive].filter((id) => {
+    if (isProvince) {
+      const part = resolveCombatParticipant(nextState, id, context);
+      return part !== null && part.alive;
+    }
     const o = requireBoard(nextState).operatives[id];
     return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
   });
-  const hitMaxRounds = creatureDef?.maxRounds !== undefined && frame.round >= creatureDef.maxRounds;
+  const hitMaxRounds = (creatureDef?.maxRounds !== undefined && frame.round >= creatureDef.maxRounds) ||
+    (isProvince && frame.round >= MAX_ENCOUNTER_ROUNDS);
 
   if (attackersEliminated || stillStandingDefenders.length === 0 || hitMaxRounds) {
     return finishCombat(nextState, {
@@ -1620,8 +3033,10 @@ function finalizeCombatRound(
     activeDefenderIds: stillStandingDefenders,
     inactiveDefenderIds: [],
     round: frame.round + 1,
+    ...(isProvince && { itemResponseResolvedThisRound: false }),
     modifiers: {
       ...restModifiers,
+      ...(isProvince ? { combatItemSnapshots: survivingSnapshots } : {}),
       creatureWounds: nextCreatureWounds,
       confiscatedByCaptive: nextConfiscated,
     },

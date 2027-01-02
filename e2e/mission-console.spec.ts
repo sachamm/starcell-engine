@@ -1,19 +1,20 @@
 import { expect, test, type Page } from "@playwright/test";
+import { assertNoRejection, commitButton, decisionSurface } from "./helpers.js";
 
 async function plan(page: Page, seed: string, first: "D" | "S" = "D") {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/?mode=live&role=insurgent&scenario=scn_spark&seed=" + seed);
   await page.getByLabel("Playback Speed").selectOption("Instant");
-  const drawer = page.getByTestId("decision-drawer");
+  const drawer = decisionSurface(page);
   const open = async () => {
     await page.locator("footer.sp-action-bar button.sp-btn-primary").click();
     await expect(drawer).toBeVisible();
   };
-  const confirm = drawer.locator(".sp-orders-commit button");
+  const confirm = commitButton(drawer);
   const submit = async () => {
     await confirm.click();
     await expect(drawer).toBeHidden();
-    await expect(page.getByTestId("aria-live-region")).not.toContainText(/rejected/i);
+    await assertNoRejection(page);
   };
   await page.getByTestId("deployment-confirm-btn").click();
   await page.getByRole("button", { name: "Confirm Movement Start" }).click();
@@ -33,13 +34,14 @@ async function plan(page: Page, seed: string, first: "D" | "S" = "D") {
   await expect(progress.locator('[aria-current="step"]')).toHaveText("Team");
   await options.getByRole("button", { name: /Envoy Solis only/ }).click();
   const review = drawer.getByLabel("Order forecast");
-  await expect(review).toContainText("Estimated draws");
-  if (first === "D") await expect(review).toContainText("3 of 30 cards in the full deck show D here.");
+  await expect(review).toContainText(first === "D"
+    ? "Mission D (4 bonus draws) · ≥ 1 D · 56% (327/580)"
+    : "Mission S (0 bonus draws) · ≥ 1 S · 43% (88/203)");
   await options.getByRole("button", { name: /Add Another Mission Group/ }).click();
   await (first === "D" ? sabotage : diplomacy).click();
   await drawer.getByTestId("team-available").locator("button[data-member]").first().click();
-  await expect(review).toContainText(first === "D" ? "Estimated draws · Sabotage" : "Estimated draws · Diplomacy");
-  await expect(review).not.toContainText(first === "D" ? "Diplomacy" : "Sabotage");
+  await expect(review).toContainText(first === "D" ? "Mission S" : "Mission D");
+  await expect(review).not.toContainText(first === "D" ? "Mission D" : "Mission S");
   await options.getByRole("button", { name: /All Remaining/ }).click();
   await expect(progress).toContainText("2 groups ready");
   await expect(progress.locator('[aria-current="step"]')).toHaveText("Review");
@@ -57,13 +59,17 @@ test("ordinary cards show progress and effects, then bonus priority can be chang
     await expect(panel).toContainText(`${count} of 3 drawn`);
     if (count === 0) {
       await expect(options).toHaveCount(0);
+      await expect(panel.getByTestId("action-card-ready")).toContainText("Ready to flip card 1 of 3");
       const team = panel.locator('[data-mission="D"]');
       await team.locator("summary").click();
-      await expect(team).toContainText("3 of 30 cards in the full deck");
+      await expect(team).toContainText("3 of 30 cards show D here.");
       await expect(team).toContainText("Shift loyalty 2");
+    } else {
+      await expect(panel.getByTestId("action-card-reveal")).toContainText(/Card #\d+ \/ 30/);
     }
     await expect(confirm).toHaveText("Draw Action Card");
     await submit();
+    await expect(page.getByTestId("resolution-card")).toBeVisible();
   }
   await open();
   const order = panel.getByTestId("bonus-order");
@@ -76,11 +82,16 @@ test("ordinary cards show progress and effects, then bonus priority can be chang
   await expect(confirm).toHaveText("Resolve Sabotage");
   await drawer.getByRole("button", { name: "Back", exact: true }).click();
   await expect(next).toHaveAttribute("data-mission", "D");
-  await order.getByRole("button", { name: "Resolve Sabotage next" }).press("Enter");
+  await order.getByRole("button", { name: "Move Diplomacy down" }).press("Enter");
+  await expect(next).toHaveAttribute("data-mission", "S");
+  await order.getByLabel("Move Diplomacy to position").selectOption("1");
+  await expect(next).toHaveAttribute("data-mission", "D");
+  await order.getByRole("button", { name: "Move Sabotage up" }).press("Enter");
   await expect(next).toHaveAttribute("data-mission", "S");
   await expect(next.getByRole("status", { name: "Sabotage up next" })).toBeFocused();
   await submit();
   await open();
+  await expect(panel.getByTestId("bonus-batch-reveal")).toContainText(/Sabotage bonus draw/i);
   await expect(next).toHaveAttribute("data-mission", "D");
   await expect(order.locator("[data-mission]")).toHaveCount(1);
   await expect(confirm).toHaveText("Resolve Diplomacy");

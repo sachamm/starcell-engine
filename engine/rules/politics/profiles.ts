@@ -1,10 +1,9 @@
 import type { PlanetId } from "../../core/ids.js";
 import type { ProfileProviderFn } from "../contracts.js";
-import { computeInsurgentVp } from "../victory.js";
+import { computeInsurgentVp, getEffectiveVpThreshold } from "../victory.js";
 import { computeRebellionEnvironFp } from "./rebellion-spawn.js";
 import {
   evaluatePlanetControl,
-  findScenarioDef,
   getOnMapUnitsInEnviron,
   requireBoard,
 } from "./state-helpers.js";
@@ -18,10 +17,9 @@ export const politicsProfileProvider: ProfileProviderFn = (state, params, contex
   const planetId = params["planetId"] as PlanetId | undefined;
 
   if (planetId === undefined) {
-    const scenario = findScenarioDef(context.campaign, state.scenarioId);
     return Object.freeze({
       insurgentVp: computeInsurgentVp(state, context),
-      vpThreshold: scenario.victorySchedule.vpThreshold,
+      vpThreshold: getEffectiveVpThreshold(state, context),
       turn: state.turn,
       turnLimit: board.turnLimit,
     });

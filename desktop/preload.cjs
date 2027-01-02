@@ -8,7 +8,10 @@ contextBridge.exposeInMainWorld("starcellDesktop", Object.freeze({
   toggleFullscreen: () => ipcRenderer.invoke("starcell:toggleFullscreen"),
   quit: () => ipcRenderer.invoke("starcell:quit"),
   listSaveSlots: () => ipcRenderer.invoke("starcell:listSaveSlots"),
-  readSaveSlot: (slotId) => ipcRenderer.invoke("starcell:readSaveSlot", slotId),
-  writeSaveSlot: (slotId, payload) => ipcRenderer.invoke("starcell:writeSaveSlot", slotId, payload),
-  deleteSaveSlot: (slotId) => ipcRenderer.invoke("starcell:deleteSaveSlot", slotId),
+  readDesktopSlot: slotId => ipcRenderer.invoke("starcell:readDesktopSlot", slotId),
+  readDesktopSlots: () => ipcRenderer.invoke("starcell:readDesktopSlots"),
+  writeDesktopSlot: (slotId, origin, envelope, expectedToken, options) =>
+    ipcRenderer.invoke("starcell:writeDesktopSlot", slotId, origin, envelope, expectedToken, options),
+  deleteDesktopSlot: (slotId, deletedThroughGen, deletedAtIso, expectedToken, options) =>
+    ipcRenderer.invoke("starcell:deleteDesktopSlot", slotId, deletedThroughGen, deletedAtIso, expectedToken, options),
 }));

@@ -3,10 +3,12 @@ import { compareOrdinal } from "../canonical.js";
 import type { RevealGrant } from "../events.js";
 import type { EnvironId, OperativeId, PossessionId, Role, UnitTemplateId } from "../ids.js";
 import type { StarSystemBoardState } from "../state.js";
-import { isUnitVisibleToViewer } from "./military.js";
+import { isUnitVisibleToViewer, type AliasFn } from "./military.js";
 import type { ObservedOperative } from "./types.js";
 
 export interface OperativeProjectionOptions {
+  readonly aliasFn?: AliasFn;
+  readonly operativeIds?: ReadonlySet<OperativeId>;
   readonly possessionCountsVisible?: boolean;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly keepMobileRevealed?: boolean;
@@ -28,6 +30,7 @@ export function projectEnvironOperatives(
   viewerRole: Role,
   options: OperativeProjectionOptions = {},
 ): ObservedOperative[] {
+  const province = board.province !== undefined;
   const countsVisible = options.possessionCountsVisible === true;
 
   // Build sorted possession index by owner operative ID.
@@ -42,19 +45,20 @@ export function projectEnvironOperatives(
       }
     }
   }
-  for (const list of possessionsByOwner.values()) {
+  if (!province) for (const list of possessionsByOwner.values()) {
     list.sort(compareOrdinal);
   }
 
   const operatives = Object.values(board.operatives)
     .filter(
       (op) =>
-        op.environId === environId &&
+        (options.operativeIds?.has(op.id) ?? (op.environId === environId)) &&
         op.lane !== "eliminated" &&
         op.lane !== "reserve" &&
         op.lane !== "in_transit",
     )
-    .sort((a, b) => compareOrdinal(a.id, b.id));
+    .sort(province ? (a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)
+      : (a, b) => compareOrdinal(a.id, b.id));
 
   const militaryOpts = {
     ...(options.unitTemplatesById !== undefined
@@ -82,8 +86,21 @@ export function projectEnvironOperatives(
       }
     }
 
+    const transport = op.transportId === null ? undefined : board.transports[op.transportId];
+    const usage = province && isOwn ? owned.flatMap(id => {
+      const counts = board.possessions[id]?.usedThisPhaseCount;
+      return counts && Object.keys(counts).length ? [[id, { ...counts }] as const] : [];
+    }) : [];
     return {
-      id: op.id,
+      id: options.aliasFn?.(op.id, "operative") ?? op.id,
+      ...(province && {
+        ...(op.characterDefId !== undefined && { characterDefId: op.characterDefId }),
+        ...(op.isSubstitute !== undefined && { isSubstitute: op.isSubstitute }),
+        ...(transport?.pendingNonRepairableReturnAtCheckpoint !== undefined && {
+          transportPendingNonRepairableReturnAtCheckpoint: transport.pendingNonRepairableReturnAtCheckpoint,
+        }),
+        ...(usage.length > 0 && { possessionModeUsesThisPhase: Object.fromEntries(usage) }),
+      }),
       role: op.role,
       environId: op.environId,
       lane: op.lane,
@@ -93,8 +110,15 @@ export function projectEnvironOperatives(
       disabledThisPhase: op.disabledThisPhase,
       ...(isOwn ? {
         statModifiers: op.activeModifiers.map(({ stat, delta, combatSide, combatModeFilter, sourceId,
+          missionCodeFilter, searcherKinds, includeBoostableTraits, appliesTo,
           duration, expiresAtTurn, expiresAtPhase }) => ({
           stat, delta,
+          ...(province && {
+            ...(missionCodeFilter && { missionCodeFilter: [...missionCodeFilter] }),
+            ...(searcherKinds && { searcherKinds: [...searcherKinds] }),
+            ...(includeBoostableTraits !== undefined && { includeBoostableTraits }),
+            ...(appliesTo !== undefined && { appliesTo }),
+          }),
           ownedPossessionId: owned.includes(sourceId) ? sourceId : null,
           ...(duration && duration !== "passive" ? { duration } : {}),
           ...(expiresAtTurn !== undefined ? { expiresAtTurn } : {}),
@@ -105,9 +129,9 @@ export function projectEnvironOperatives(
       } : {}),
       ownedPossessionIds: isOwn ? [...owned] : null,
       possessionCount: isOwn ? owned.length : countsVisible ? owned.length : null,
-      transportId: op.transportId,
+      transportId: op.transportId === null ? null : options.aliasFn?.(op.transportId, "transport") ?? op.transportId,
       ...(op.transportId && board.transports[op.transportId]?.damaged && { transportDamaged: true }),
-      guardedById,
+      guardedById: guardedById === null ? null : options.aliasFn?.(guardedById, board.units[guardedById] ? "unit" : "operative") ?? guardedById,
     };
   });
 }

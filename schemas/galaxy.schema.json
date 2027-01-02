@@ -149,6 +149,27 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/Planet" }
+        },
+        "offMapEntryRoutes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "routeId",
+              "externalSystemId",
+              "entrySystemId",
+              "entryJumpDistance"
+            ],
+            "properties": {
+              "routeId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+              "externalSystemId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+              "entrySystemId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+              "entryJumpDistance": { "type": "integer", "minimum": 1 },
+              "entryHazardModifier": { "type": "integer", "minimum": 0 },
+              "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
+            }
+          }
         }
       }
     },
@@ -237,7 +258,9 @@
         "combatModifier": { "type": "integer" },
         "advancedRecruitmentEligible": { "type": "boolean" },
         "isHqEligible": { "type": "boolean" },
-        "localPopulaceProfileId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        "localPopulaceProfileId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "resourceStarred": { "type": "boolean" },
+        "starFaringPopulationId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
       }
     },
     "SpeciesProfile": {

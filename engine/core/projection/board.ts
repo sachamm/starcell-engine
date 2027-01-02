@@ -13,7 +13,7 @@ import {
   type MilitaryPresenceCategory,
 } from "../planet-control.js";
 import type { PlanetState, StarSystemBoardState, UnitState } from "../state.js";
-import { projectEnvironMilitary } from "./military.js";
+import { projectEnvironMilitary, projectMilitaryEntries, type AliasFn } from "./military.js";
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
 import type { ObservedEnviron, ObservedPlanet } from "./types.js";
@@ -21,6 +21,7 @@ import type { ObservedEnviron, ObservedPlanet } from "./types.js";
 export { evaluatePlanetActualController, type MilitaryPresenceCategory };
 
 export interface BoardProjectionOptions {
+  readonly aliasFn?: AliasFn;
   readonly ruleset?: RulesetConfig;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly keepMobileRevealed?: boolean;
@@ -70,10 +71,12 @@ export function projectPlanets(
   viewerRole: Role,
   options: BoardProjectionOptions = {},
 ): ObservedPlanet[] {
-  const planets = Object.values(board.planets).sort((a, b) => compareOrdinal(a.id, b.id));
+  const isProvince = board.province !== undefined;
+  const planets = Object.values(board.planets);
+  if (!isProvince) planets.sort((a, b) => compareOrdinal(a.id, b.id));
 
   return planets.map((planet) => {
-    const sortedEnvironIds = [...planet.environIds].sort(compareOrdinal);
+    const sortedEnvironIds = isProvince ? planet.environIds : [...planet.environIds].sort(compareOrdinal);
     const environs: ObservedEnviron[] = [];
 
     for (const environId of sortedEnvironIds) {
@@ -90,30 +93,9 @@ export function projectPlanets(
       environs.push({
         id: env.id,
         planetId: env.planetId,
-        military: projectEnvironMilitary(board, env.id, viewerRole, {
-          ...(options.unitTemplatesById !== undefined
-            ? { unitTemplatesById: options.unitTemplatesById }
-            : {}),
-          ...(options.keepMobileRevealed !== undefined
-            ? { keepMobileRevealed: options.keepMobileRevealed }
-            : {}),
-          ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
-          ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
-        }),
-        operatives: projectEnvironOperatives(board, env.id, viewerRole, {
-          ...(options.possessionCountsVisible !== undefined
-            ? { possessionCountsVisible: options.possessionCountsVisible }
-            : {}),
-          ...(options.unitTemplatesById !== undefined
-            ? { unitTemplatesById: options.unitTemplatesById }
-            : {}),
-          ...(options.keepMobileRevealed !== undefined
-            ? { keepMobileRevealed: options.keepMobileRevealed }
-            : {}),
-          ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
-          ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
-        }),
-        missionGroups: projectEnvironMissionGroups(board, env.id, viewerRole),
+        military: projectEnvironMilitary(board, env.id, viewerRole, { ...options, isProvince }),
+        operatives: projectEnvironOperatives(board, env.id, viewerRole, options),
+        missionGroups: projectEnvironMissionGroups(board, env.id, viewerRole, options),
         hasInsurgentCamp: env.hasInsurgentCamp,
         ...(env.hasInsurgentCamp && env.campUsableTurn != null && { campUsableTurn: env.campUsableTurn }),
         reactionStatus,
@@ -133,6 +115,13 @@ export function projectPlanets(
       pdbStatus: planet.pdbStatus,
       popularSurgeEnvironId: planet.popularSurgeEnvironId,
       environs,
+      ...(isProvince && {
+        orbitMilitary: projectMilitaryEntries(
+          Object.values(board.units).filter(unit => unit.status === "in_orbit" &&
+            unit.planetId === planet.id && unit.orbitalStackKind !== "interception"),
+          planet.id, viewerRole, { ...options, isProvince },
+        ),
+      }),
     };
   });
 }

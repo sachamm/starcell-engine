@@ -141,6 +141,16 @@
             "kind": { "const": "environ_coup_rating" },
             "coefficient": { "type": "integer", "enum": [1, -1] }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": { "const": "evasion_plus_transport_offense" }
+          }
         }
       ]
     },
@@ -444,6 +454,26 @@
           "properties": {
             "kind": { "const": "not" },
             "condition": { "$ref": "#/$defs/Condition" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": { "const": "sovereign_eligible" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": { "const": "friendly_prisoner_in_orbit" }
           }
         }
       ]

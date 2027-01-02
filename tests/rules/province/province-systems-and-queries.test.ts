@@ -8,6 +8,10 @@ import {
   createInitialProvinceClock,
   deployProvinceReinforcement,
   evaluateDominoCascade,
+  evaluateVictoryConditionAst,
+  evaluateProvincePredicate,
+  recurringProvinceFp,
+  type VictorySnapshot,
   expireUnspentForcePoints,
   getProvincePhaseRailLabels,
   isSovereignEligibleForPreActivationAssassination,
@@ -27,6 +31,9 @@ import {
   type SovereignRuntimeState,
 } from "../../../engine/rules/province/index.js";
 import {
+  binomialAtLeastK,
+  hypergeometricAtLeastK,
+  canRecruitSubstitute,
   previewDeterminedAssault,
   previewDominoCascade,
   previewHqDisclosure,
@@ -64,7 +71,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.ok(seen.includes("control_checkpoint_recheck"));
     assert.ok(seen.includes("control_checkpoint_victory"));
     assert.ok(seen.includes("control_checkpoint_cooldown"));
-    assert.equal(clock.playerTurnOrdinal, 2);
+    assert.equal(clock.playerTurnOrdinal, 3);
   });
 
   it("enforces 1-for-1 mover-selected landing blockade and Determined Assault constraints & doubled losses", () => {
@@ -73,7 +80,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       targetEnvironId: "e1",
       landingUnitIds: ["u1", "u2", "u3"],
       opposingOrbitalBlockerCount: 2,
-      moverSelectedBlockedUnitIds: ["u1", "u3"],
+      landingPriorityOrder: ["u2", "u1", "u3"],
     });
     assert.equal(blockade.ok, true);
     if (blockade.ok) {
@@ -139,11 +146,11 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       insurgentHasLeader: true,
     });
     assert.equal(daProfile.baseColumnKey, "1-1");
-    assert.equal(daProfile.finalColumnKey, "3-1");
+    assert.equal(daProfile.finalColumnKey, "1-3");
     const daRes = resolveDeterminedAssaultRoll(daProfile, 3, 2);
     assert.equal(daRes.doubledAttackerLoss, daRes.rawAttackerLoss * 2);
     assert.equal(daRes.doubledDefenderLoss, daRes.rawDefenderLoss * 2);
-    assert.ok(daRes.doubledAttackerLoss > 0 && daRes.doubledDefenderLoss > 0);
+    assert.ok(daRes.doubledAttackerLoss > 0 && daRes.doubledDefenderLoss === 0);
   });
 
   it("enforces Province FP expiry and Tier 2 HQ destruction deployment boundary", () => {
@@ -270,7 +277,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     // End-of-Hegemony checkpoint expires BOTH public and private Province FP before victory eval & on returned HQ
     let victoryPrivateBalance = -1;
     const cp = resolveEndOfHegemonyCheckpoint(state, {
-      hqCheckpoint: { destinationSite: null, rollArrivalDetected: () => false },
+      hqCheckpoint: { destinationSite: null, rollArrivalOutcome: () => ({ kind: "undetected" }) },
       evaluateVictory: (s) => {
         victoryPrivateBalance = s.hq.insurgentPrivateBalance;
         return s.economy.forcePointsByRole.insurgent;
@@ -308,7 +315,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.equal(fam1.shifts.length, 1);
     assert.equal(fam1.shifts[0]?.targetPlanetId, "p_colony");
     assert.equal(fam1.shifts[0]?.afterLoyalty, -2);
-    assert.equal(fam1.delayedSecondaryTriggers.length, 1);
+    assert.equal(fam1.delayedSecondaryTriggers.length, 0);
     assert.ok(fam1.skipped.some((s) => s.planetId === "p_homeworld" && s.reason === "population_homeworld_exception"));
     assert.ok(fam1.skipped.some((s) => s.planetId === "p_capital" && s.reason === "provincial_capital_protected"));
 
@@ -321,7 +328,11 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       ],
       populationHomeworlds: { pop_a: ["p_source"] },
     };
-    const secondaryRes = evaluateDominoCascade(fam1.delayedSecondaryTriggers[0]!, secondaryContext);
+    const conversion = evaluateDominoCascade({
+      family: "insurgent_control_acquired", sourcePlanetId: "p_source", direction: "toward_insurgent",
+    }, secondaryContext);
+    assert.equal(conversion.delayedSecondaryTriggers.length, 1);
+    const secondaryRes = evaluateDominoCascade(conversion.delayedSecondaryTriggers[0]!, secondaryContext);
     assert.equal(secondaryRes.triggered, true);
     assert.ok(
       secondaryRes.shifts.some(
@@ -388,11 +399,12 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       planetSovereignId: "sov_1",
       homePlanetIds: ["p1", "p2"],
       royalAffiliationIds: ["sov_1"],
+      baseLeadership: 1, missionCode: "E",
     });
-    assert.equal(hw.diplomacyBonus, 2);
+    assert.equal(hw.missionDrawDelta, 2);
     assert.equal(hw.leadershipBonus, 1);
 
-    // Repair checks: navigation for transport, intelligence for possession, elite +1 bonus, caps
+    // Repair checks: navigation for transport, intelligence for possession, no elite bonus, caps
     const repShip = resolvePossessionRepair({
       isStartOfMissionPhase: true,
       itemId: "tr_1",
@@ -410,8 +422,8 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.equal(repShip.ok, true);
     if (repShip.ok) {
       assert.equal(repShip.checkStat, "navigation");
-      assert.equal(repShip.targetNumber, 4);
-      assert.equal(repShip.repaired, true);
+      assert.equal(repShip.targetNumber, 3);
+      assert.equal(repShip.repaired, false);
     }
     assert.equal(
       resolvePossessionRepair({
@@ -440,16 +452,16 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       pilotOwnsTransport: true,
       pilotNavigation: 3,
       transportDamaged: false,
-      passengerCapacity: 2,
+      passengerCapacity: 3,
       passengerIds: ["op_2"],
-      prisonerPresentInOrbitOrPlanet: true,
+      friendlyPrisonerInOrbit: true, maneuver: 3, transportOffense: 1, mishapDie: 5,
       missionSucceeded: false,
     });
     assert.equal(rescueFail.ok, true);
     if (rescueFail.ok) {
       assert.equal(rescueFail.drawMode, "bonus_only");
-      assert.equal(rescueFail.bonusDraws, 3);
-      assert.deepEqual(rescueFail.failureSteps, ["detection", "combat", "retreat"]);
+      assert.equal(rescueFail.bonusDraws, 7);
+      assert.equal(rescueFail.mishap, "destroyed_captured");
     }
     assert.equal(
       resolveOrbitalPrisonerRescue({
@@ -460,9 +472,9 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
         pilotOwnsTransport: true,
         pilotNavigation: 3,
         transportDamaged: false,
-        passengerCapacity: 2,
+        passengerCapacity: 3,
         passengerIds: ["op_2"],
-        prisonerPresentInOrbitOrPlanet: true,
+        friendlyPrisonerInOrbit: true, maneuver: 3, transportOffense: 1, mishapDie: 5,
         missionSucceeded: true,
       }).ok,
       false,
@@ -475,7 +487,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.equal(validateTier2DecisionRole("hq.sweep", "hegemony").ok, true);
     assert.equal(validateTier2DecisionRole("hq.sweep", "insurgent").ok, false);
     assert.equal(validateTier2DecisionRole("province.orbitalRescue", "insurgent").ok, true);
-    assert.equal(validateTier2DecisionRole("province.orbitalRescue", "hegemony").ok, false);
+    assert.equal(validateTier2DecisionRole("province.orbitalRescue", "hegemony").ok, true);
 
     assert.equal(TIER2_QUERY_NAMES.length, 11);
 
@@ -493,8 +505,8 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     if (q1.kind === "exact") {
       assert.deepEqual(q1.value.path, ["s1", "s2"]);
       assert.equal(q1.value.totalDifficulty, 2);
-      assert.deepEqual(q1.value.arrivalProbability, { numerator: 2, denominator: 3 }); // 4/6
-      assert.deepEqual(q1.value.minorDriftProbability, { numerator: 1, denominator: 3 }); // 2/6
+      assert.deepEqual(q1.value.arrivalProbability, { numerator: 1, denominator: 1 });
+      assert.deepEqual(q1.value.minorDriftProbability, { numerator: 0, denominator: 1 });
       assert.deepEqual(q1.value.deepDriftProbability, { numerator: 0, denominator: 1 });
     }
     // Pre-review P2 regression: identical unknown endpoints must NOT return an exact preview
@@ -534,7 +546,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       assert.deepEqual(q3.value.defenderLossRange, [2, 5]);
     }
 
-    const q4 = previewRakingFire({ firerStrength: 4, targetStrength: 2 });
+    const q4 = previewRakingFire({ pdbLevel: 1, targetStrength: 2 });
     assert.equal(q4.kind, "exact");
     if (q4.kind === "exact") {
       assert.equal(q4.value.finalColumnKey, "2-1");
@@ -566,9 +578,9 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     if (q6.kind === "exact") {
       assert.equal(q6.value.eligible, true);
       assert.equal(q6.value.baseColumnKey, "1-1");
-      assert.equal(q6.value.finalColumnKey, "3-1");
-      assert.deepEqual(q6.value.doubledAttackerLossRange, [0, 6]);
-      assert.deepEqual(q6.value.doubledDefenderLossRange, [4, 10]);
+      assert.equal(q6.value.finalColumnKey, "1-3");
+      assert.deepEqual(q6.value.doubledAttackerLossRange, [6, 10]);
+      assert.deepEqual(q6.value.doubledDefenderLossRange, [0, 4]);
     }
 
     const q7 = previewDominoCascade({
@@ -599,8 +611,8 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.equal(q8.kind, "exact");
     if (q8.kind === "exact") {
       assert.equal(q8.value.checkStat, "intelligence");
-      assert.equal(q8.value.targetNumber, 4);
-      assert.deepEqual(q8.value.successProbability, { numerator: 2, denominator: 3 });
+      assert.equal(q8.value.targetNumber, 3);
+      assert.deepEqual(q8.value.successProbability, { numerator: 1, denominator: 2 });
     }
 
     const q9 = previewHqRelocation({
@@ -665,8 +677,10 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       viewerRole: "insurgent",
       hqMode: "relocatable_extension",
       wasPreviouslyRevealed: true,
-      departureDetected: false,
-      arrivalDetected: false,
+      departureOutcome: { kind: "undetected" },
+      arrivalOutcome: { kind: "undetected" },
+      kind: "relocation",
+      courierOutcome: "undamaged",
       destinationRecheckPassed: true,
     });
     assert.equal(q10.kind, "exact");
@@ -688,5 +702,97 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       assert.equal(q11.value.effectiveHiding, 5);
       assert.equal(q11.value.effectiveSearchValue, 10);
     }
+  });
+});
+
+describe("Province victory, income and exact odds", () => {
+  const snapshot: VictorySnapshot = {
+    clock: { ...createInitialProvinceClock(), phase: "control_checkpoint_victory", gameTurn: 2, turnSlot: 2 },
+    planets: ["p1", "p2", "p3"].map(planetId => ({
+      planetId, actualController: "insurgent", loyalty: -2, controlState: "insurgent_controlled",
+    })),
+    units: ["on_map", "in_orbit", "in_drift", "loaded_cargo", "in_transit", "withheld",
+      "off_map_reserve", "pool", "eliminated"].map(status => ({ role: "insurgent", status })),
+    operatives: [],
+  };
+
+  it("executes instant_insurgent_all_planets only when the entire active map is held", () => {
+    const id = "instant_insurgent_all_planets";
+    const ast = {
+      instantPredicates: [{ id, winner: "insurgent", evaluationWindow: "immediate",
+        condition: { kind: "all_planets_controlled", role: "insurgent" } }],
+      terminalPrecedence: [id],
+    } as const;
+    const outcome = evaluateVictoryConditionAst(snapshot, ast, "immediate");
+    assert.equal(outcome?.winningPredicateId, id);
+    assert.equal(outcome?.winner, "insurgent");
+    assert.equal(evaluateVictoryConditionAst({ ...snapshot, planets: [] }, ast, "immediate"), null);
+    assert.equal(evaluateVictoryConditionAst({ ...snapshot, planets: [
+      ...snapshot.planets, { ...snapshot.planets[0]!, planetId: "p4", actualController: "neither" },
+    ] }, ast, "immediate"), null);
+    assert.ok(evaluateProvincePredicate(snapshot, { kind: "active_military_unit_count", role: "insurgent", op: "eq", count: 7 }));
+    assert.equal(evaluateProvincePredicate(snapshot, {
+      kind: "multi_named_planets_plus_others_controlled", role: "insurgent", planetIds: ["p1", "p2"], otherCount: 2,
+    }), false);
+  });
+
+  it("preserves signed cancellation and respects precedence and the deadline", () => {
+    const ast = {
+      instantPredicates: [{ id: "other", evaluationWindow: "end_of_hegemony_player_turn", winner: "hegemony",
+        condition: { kind: "any_planet_controlled", role: "insurgent" } }],
+      terminalPrecedence: ["deadline", "other"],
+      endOfGameScoring: {
+        id: "deadline", evaluationWindow: "end_of_game_turn", turnDeadline: 2, tieBreaker: "hegemony",
+        deadlineScoreThreshold: { role: "insurgent", minScore: 2 },
+        schedules: [Number.MAX_SAFE_INTEGER, 2, -Number.MAX_SAFE_INTEGER].map(weight => ({
+          scoringRole: "insurgent", metric: "named_planet_subset_controlled",
+          subject: { kind: "named_planet_ids", planetIds: ["p1"] }, weight,
+        } as const)),
+      },
+    } as const;
+    assert.equal(evaluateVictoryConditionAst(snapshot, ast, "immediate"), null);
+    assert.equal(evaluateVictoryConditionAst(snapshot, ast, "end_of_game_turn")?.finalVp.insurgent, 2);
+    assert.equal(evaluateVictoryConditionAst(snapshot, ast, "end_of_game_turn")?.winner, "insurgent");
+    assert.equal(evaluateVictoryConditionAst({ ...snapshot, clock: { ...snapshot.clock, gameTurn: 1 } },
+      ast, "end_of_game_turn")?.winner, "hegemony");
+  });
+
+  it("computes exact reduced odds including oversized 36-row tails", () => {
+    const odds = binomialAtLeastK(11, 5, 1);
+    assert.equal(odds.exactNumerator, "106213226945862305");
+    assert.equal(odds.exactDenominator, "131621703842267136");
+    assert.deepEqual(hypergeometricAtLeastK(4, 2, 2, 1), { numerator: 5, denominator: 6 });
+  });
+
+  it("uses system quotas without a star-faring population and protects central seats", () => {
+    const planets = ["a", "b", "c", "d"].map(planetId => ({
+      planetId, systemId: "s", isCentralSeat: planetId === "d", loyalty: 0 as const,
+      controlState: "hegemony_controlled" as const, isProvincialCapital: false, starFaringPopulations: [],
+    }));
+    const context = { planets, populationHomeworlds: {} };
+    const trigger = { sourcePlanetId: "a", direction: "toward_insurgent" } as const;
+    assert.equal(evaluateDominoCascade({ ...trigger, family: "diplomacy_or_coup_shift_gte_2", shiftMagnitude: 2 }, context).shifts.length, 1);
+    assert.deepEqual(evaluateDominoCascade({ ...trigger, family: "rebellion_start_or_stop" }, context)
+      .shifts.map(x => x.targetPlanetId), ["b", "c"]);
+    assert.equal(evaluateDominoCascade({ ...trigger, family: "insurgent_control_acquired" },
+      { ...context, selections: [] }).shifts.length, 0);
+  });
+
+  it("suppresses destination confirmation for a destroyed courier", () => {
+    const disclosure = previewHqDisclosure({ kind: "relocation", viewerRole: "insurgent",
+      hqMode: "relocatable_extension", wasPreviouslyRevealed: true, destinationRecheckPassed: true,
+      departureOutcome: { kind: "undetected" }, arrivalOutcome: { kind: "destroyed" }, courierOutcome: "destroyed_at_arrival" });
+    assert.equal(disclosure.kind, "exact");
+    assert.equal(disclosure.value.emitsArrivalSighting, true);
+    assert.equal(disclosure.value.appendsImmutableConfirmation, false);
+    assert.equal(disclosure.value.resultingHqRevealed, true);
+    assert.equal(disclosure.value.silentClearBeforeVictory, false);
+  });
+
+  it("uses the omitted-burst fallback and counts prisoners toward living caps", () => {
+    assert.equal(recurringProvinceFp({ mode: "scenario_schedule", hegemony: { turn1: 0, perTurnAfterTurn1: 1 },
+      insurgent: { turn1: 0, perTurnAfterTurn1: 4, allowedEntrySystemIds: [] } }, "insurgent", 3), 4);
+    assert.equal(canRecruitSubstitute({ role: "insurgent", totalEliminated: 1, retiredSubstituteCount: 0,
+      operatives: [{ role: "insurgent", lane: "prisoner" }], caps: { maxTotalOperatives: 1, maxConcurrentSubstitutes: 1 } }), false);
   });
 });

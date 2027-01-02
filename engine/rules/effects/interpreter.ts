@@ -1,3 +1,8 @@
+import { createDominoTrigger, enqueueDominoTrigger } from "../province/domino.js";
+import { resolveVariants } from "../variants/resolver.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
+import { creditProvinceForcePoints, debitProvinceForcePoints, getAuthoritativeForcePoints } from "../province/economy.js";
+import { byCreation, dispatchProvinceAbort, pruneDanglingRevealGrants, eligibleSubstitutes, selectSubversionSpawnTemplate } from "./helpers.js";
 import type { Effect, StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type { DomainEvent } from "../../core/events.js";
@@ -13,13 +18,17 @@ import type {
   TransportId,
   UnitId,
 } from "../../core/ids.js";
-import { nextInt, rollDie } from "../../core/rng.js";
-import type { ActiveStatModifier, GameState, UnitState } from "../../core/state.js";
+import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
+import type { ActiveStatModifier, GameState, OperativeState, UnitState } from "../../core/state.js";
 import { canOperativeHoldPossession } from "../possessions/disposal.js";
+import { returnToProvincePool, withEconomy } from "../province/economy.js";
+import type { ProvinceBoard } from "../province/types.js";
+import { computeEnvironStackingUsage } from "../queries/stacking.js";
 import { isLoyaltyLocked, oppositeRole, shiftLoyaltyValue } from "../queries/tables.js";
 import { evaluateCondition } from "./conditions.js";
 import {
   addRevealGrant,
+  allocateCreationOrdinal,
   allocateId,
   appendDomainEvent,
   applyEnvironDetectionContagion,
@@ -251,9 +260,23 @@ function killOperativeById(
           },
         },
       },
-    }),
+    }, ctx.ruleContext),
   );
 
+  if (board.province && op.isSubstitute) {
+    const b = requireBoard(nextState);
+    const operatives = { ...b.operatives };
+    delete operatives[operativeId];
+    const counts = b.retiredSubstituteCountByRole ?? { insurgent: 0, hegemony: 0 };
+    const known = nextState.lastKnownByRole;
+    nextState = { ...nextState, board: { ...b, operatives,
+      retiredSubstituteCountByRole: { ...counts, [op.role]: counts[op.role] + 1 } },
+      ...(nextState.revealGrants && { revealGrants: nextState.revealGrants.filter(g => g.targetEntityId !== operativeId) }),
+      ...(known && { lastKnownByRole: {
+        insurgent: known.insurgent.filter(k => k.entityId !== operativeId),
+        hegemony: known.hegemony.filter(k => k.entityId !== operativeId),
+      } }) };
+  }
   const ev = appendDomainEvent(nextState, "operative.killed", ctx.actorRole, "public", {
     operativeId,
     role: op.role,
@@ -333,7 +356,7 @@ function captureOperativeById(
           },
         },
       },
-    }),
+    }, ctx.ruleContext),
   );
 
   const ev = appendDomainEvent(nextState, "operative.captured", captorRole, "public", {
@@ -345,6 +368,14 @@ function captureOperativeById(
   return { state: ev.state, events: [ev.event] };
 }
 
+function enqueueLoyaltyDomino(state: GameState, ctx: EffectEvalContext, planetId: PlanetId, delta: number): GameState {
+  if (!state.board?.province || Math.abs(delta) < 2 || (ctx.missionCode !== "D" && ctx.missionCode !== "C")) return state;
+  const alloc = allocateId(state, "frame", "domino");
+  const board = requireBoard(alloc.state) as ProvinceBoard;
+  const trigger = createDominoTrigger(board, ctx.ruleContext, alloc.id, 1, ctx.actorRole, planetId);
+  return { ...alloc.state, board: enqueueDominoTrigger(board, ctx.ruleContext, trigger) };
+}
+
 function executeSingleEffect(
   effect: Effect,
   state: GameState,
@@ -354,6 +385,8 @@ function executeSingleEffect(
   const board = requireBoard(state);
   const { campaign } = ctx.ruleContext;
   const enemyRole = oppositeRole(ctx.actorRole);
+  const compareTargets = board.province ? (a: string, b: string) =>
+    byCreation(board.operatives[a] ?? board.units[a] ?? {}, board.operatives[b] ?? board.units[b] ?? {}) : compareOrdinal;
   const planetId: PlanetId | undefined =
     ctx.planetId ?? (ctx.environId !== undefined ? findPlanetIdForEnviron(board, ctx.environId) : undefined);
 
@@ -402,7 +435,7 @@ function executeSingleEffect(
       let nextState = state;
       if (selected === undefined) {
         if (effect.chooser === "random" && feasible.length > 1) {
-          const draw = nextInt(state.rng, 0, feasible.length - 1, "dice");
+          const draw = nextIntRouted(state.rng, 0, feasible.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...state, rng: draw.next };
           selected = feasible[draw.value]!;
         } else {
@@ -413,7 +446,7 @@ function executeSingleEffect(
     }
 
     case "roll_table": {
-      const roll = rollDie(state.rng, 6, "dice");
+      const roll = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       let nextState: GameState = { ...state, rng: roll.next };
       const ev = appendDomainEvent(nextState, "effect.roll_table", ctx.actorRole, "public", {
         die: roll.value,
@@ -464,6 +497,7 @@ function executeSingleEffect(
         },
       };
       nextState = enforceCampRemovalForPlanet(nextState, planetId);
+      nextState = enqueueLoyaltyDomino(nextState, ctx, planetId, nextLoyalty - planet.loyalty);
       const ev = appendDomainEvent(nextState, "planet.loyalty_shifted", ctx.actorRole, "public", {
         planetId,
         from: planet.loyalty,
@@ -493,6 +527,7 @@ function executeSingleEffect(
         },
       };
       nextState = enforceCampRemovalForPlanet(nextState, planetId);
+      nextState = enqueueLoyaltyDomino(nextState, ctx, planetId, effect.level - planet.loyalty);
       const ev = appendDomainEvent(nextState, "planet.loyalty_set", ctx.actorRole, "public", {
         planetId,
         from: planet.loyalty,
@@ -521,7 +556,7 @@ function executeSingleEffect(
         kind: "rebellion_spawn",
         frameId: frameAlloc.id,
         planetId,
-        remainingPlacementEnvironIds: [...planet.environIds].sort(compareOrdinal),
+        remainingPlacementEnvironIds: board.province ? [...planet.environIds] : [...planet.environIds].sort(compareOrdinal),
         withheldUnitIds: [],
         placedCombatEnvironIds: [],
       };
@@ -672,7 +707,7 @@ function executeSingleEffect(
       for (const envId of targetEnvIds) {
         for (const u of getUnitsInEnviron(board, envId, enemyRole)) {
           if (effect.staticMilitiaOnly === true) {
-            const tmpl = findUnitTemplateDef(campaign, u.templateId);
+            const tmpl = findUnitTemplateDef(campaign, u.templateId, ctx.ruleContext.ruleset.config.tier);
             if (tmpl === undefined || tmpl.mobile || tmpl.environCombat !== 1) {
               continue;
             }
@@ -696,7 +731,7 @@ function executeSingleEffect(
         // R-P1-2: Issue temporary reveal grants for concealed enemy units before emitting missions.chooseTarget
         const hasConcealedTarget = candidates.some((u) => {
           if (u.role === chooserRole || u.revealed) return false;
-          const tmpl = findUnitTemplateDef(campaign, u.templateId);
+          const tmpl = findUnitTemplateDef(campaign, u.templateId, ctx.ruleContext.ruleset.config.tier);
           return tmpl === undefined || tmpl.hiddenStrength === true;
         });
         if (hasConcealedTarget) {
@@ -712,6 +747,8 @@ function executeSingleEffect(
               }).state;
             }
           }
+          // Province target choices disclose through the scoped grants alone.
+          if (board.province) nextState = { ...nextState, board: { ...requireBoard(nextState), units: board.units } };
         }
         return {
           state: nextState,
@@ -721,7 +758,7 @@ function executeSingleEffect(
               chooserRole,
               targetKind: "unit",
               requiredCount: effect.maxUnits,
-              eligibleTargetIds: candidates.map((c) => c.id).sort(compareOrdinal),
+              eligibleTargetIds: candidates.map((c) => c.id).sort(compareTargets),
               ...(revealScopeId !== undefined ? { revealScopeId } : {}),
             },
           ],
@@ -739,7 +776,7 @@ function executeSingleEffect(
       } else if (effect.chooser === "random") {
         const pool = [...candidates];
         while (selectedIds.length < effect.maxUnits && pool.length > 0) {
-          const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...nextState, rng: draw.next };
           const [picked] = pool.splice(draw.value, 1);
           if (picked !== undefined) selectedIds.push(picked.id);
@@ -752,26 +789,38 @@ function executeSingleEffect(
         }
       }
 
-      const nextUnits = { ...requireBoard(nextState).units };
+      const currentBoard = requireBoard(nextState);
       const events: DomainEvent[] = [];
-      for (const id of selectedIds) {
-        const u = nextUnits[id];
-        if (u === undefined) continue;
-        // RUL-19: Eliminated concealed units are revealed in the elimination event
-        nextUnits[id] = {
-          ...u,
-          status: "eliminated",
-          environId: null,
-          revealed: true,
-        };
+      if (currentBoard.province !== undefined) {
+        let nextProvinceBoard = currentBoard as ProvinceBoard;
+        for (const id of selectedIds) {
+          nextProvinceBoard = returnToProvincePool(nextProvinceBoard, id, campaign);
+        }
+        nextState = clearDanglingPrisonerGuards(pruneDanglingRevealGrants({
+          ...nextState,
+          board: nextProvinceBoard,
+        }));
+      } else {
+        const nextUnits = { ...currentBoard.units };
+        for (const id of selectedIds) {
+          const u = nextUnits[id];
+          if (u === undefined) continue;
+          // RUL-19: Eliminated concealed units are revealed in the elimination event
+          nextUnits[id] = {
+            ...u,
+            status: "eliminated",
+            environId: null,
+            revealed: true,
+          };
+        }
+        nextState = clearDanglingPrisonerGuards({
+          ...nextState,
+          board: {
+            ...currentBoard,
+            units: nextUnits,
+          },
+        });
       }
-      nextState = clearDanglingPrisonerGuards({
-        ...nextState,
-        board: {
-          ...requireBoard(nextState),
-          units: nextUnits,
-        },
-      });
       for (const id of selectedIds) {
         const u = board.units[id]!;
         const ev = appendDomainEvent(nextState, "unit.eliminated", ctx.actorRole, "public", {
@@ -805,8 +854,10 @@ function executeSingleEffect(
 
       effect.removeOptions.forEach((opt, idx) => {
         const matching = enemyUnits.filter((u) => {
-          const tmpl = findUnitTemplateDef(campaign, u.templateId);
-          return tmpl !== undefined && tmpl.category === opt.unitCategory;
+          const tmpl = findUnitTemplateDef(campaign, u.templateId, ctx.ruleContext.ruleset.config.tier);
+          if (!tmpl || tmpl.category !== opt.unitCategory) return false;
+          const cls = tmpl.unitClass;
+          return !board.province || (cls !== "elite" && cls !== "specialist_ambush" && cls !== "space");
         });
         if (matching.length >= opt.count) {
           feasibleOptions.push({ index: idx, matchingUnits: matching, count: opt.count });
@@ -820,7 +871,7 @@ function executeSingleEffect(
       // R-P2-7: Emit choose_target_prompt when >1 candidate choice exists for subvert_enemy_units
       const allCandidateUnitIds = [
         ...new Set(feasibleOptions.flatMap((o) => o.matchingUnits.map((u) => u.id))),
-      ].sort(compareOrdinal);
+      ].sort(compareTargets);
       const hasMultipleSubvertChoices =
         feasibleOptions.length > 1 ||
         feasibleOptions[0]!.matchingUnits.length > feasibleOptions[0]!.count;
@@ -836,7 +887,7 @@ function executeSingleEffect(
         const hasConcealed = feasibleOptions.some((o) =>
           o.matchingUnits.some((u) => {
             if (u.role === chooserRole || u.revealed) return false;
-            const tmpl = findUnitTemplateDef(campaign, u.templateId);
+            const tmpl = findUnitTemplateDef(campaign, u.templateId, ctx.ruleContext.ruleset.config.tier);
             return tmpl === undefined || tmpl.hiddenStrength === true;
           }),
         );
@@ -854,6 +905,8 @@ function executeSingleEffect(
               }).state;
             }
           }
+          // Province target choices disclose through the scoped grants alone.
+          if (board.province) nextState = { ...nextState, board: { ...requireBoard(nextState), units: board.units } };
         }
         return {
           state: nextState,
@@ -865,7 +918,7 @@ function executeSingleEffect(
               eligibleTargetIds: allCandidateUnitIds,
               subvertOptions: feasibleOptions.map(({ count, matchingUnits }) => ({
                 count,
-                unitIds: matchingUnits.map((u) => u.id).sort(compareOrdinal),
+                unitIds: matchingUnits.map((u) => u.id).sort(compareTargets),
               })),
               ...(revealScopeId !== undefined ? { revealScopeId } : {}),
             },
@@ -895,15 +948,21 @@ function executeSingleEffect(
       }
 
       let nextState = state;
-      const nextUnits = { ...board.units };
       const events: DomainEvent[] = [];
 
-      for (const u of chosenUnits) {
-        nextUnits[u.id] = { ...u, status: "eliminated", environId: null, revealed: true };
-      }
-
       // Find a matching insurgent unit template for spawn
-      const spawnTemplate = campaign.units.find(
+      const effective = board.province ? campaign.units.map(t => {
+        const unit = resolveEffectiveUnitTemplate(t, "province");
+        // Earlier province catalogs used ground for a local garrison.
+        return unit.category === "insurgent_garrison" && unit.unitClass === "ground"
+          ? { ...unit, unitClass: "garrison" as const } : unit;
+      }) : [];
+      const pool = (board as ProvinceBoard).province?.economy.poolRemainingByTemplate ?? {};
+      const spawnTemplate = board.province ? (
+        selectSubversionSpawnTemplate(effective, ctx.actorRole, effect.spawnUnitCategory, envDef.environType, pool) ??
+        selectSubversionSpawnTemplate(effective, ctx.actorRole, effect.spawnUnitCategory, envDef.environType,
+          Object.fromEntries(effective.map(t => [t.id, 1])))
+      ) : campaign.units.find(
         (t) =>
           t.role === ctx.actorRole &&
           t.category === effect.spawnUnitCategory &&
@@ -913,49 +972,133 @@ function executeSingleEffect(
       let spawnedUnitId: UnitId | null = null;
       let spawnedStatus: "on_map" | "withheld" = "on_map";
 
-      if (spawnTemplate !== undefined) {
-        const currentFriendlyCount = getUnitsInEnviron(board, ctx.environId, ctx.actorRole).length;
-        // onOverStack: "withhold"
-        spawnedStatus = currentFriendlyCount >= envDef.size ? "withheld" : "on_map";
-
-        // Reuse a pool unit if available, else allocate a new unit respecting pool limit
-        const poolUnit = Object.values(nextUnits).find(
-          (u) => u.status === "pool" && u.templateId === spawnTemplate.id && u.role === ctx.actorRole,
-        );
-        if (poolUnit !== undefined) {
-          spawnedUnitId = poolUnit.id;
-          nextUnits[poolUnit.id] = {
-            ...poolUnit,
-            status: spawnedStatus,
-            environId: spawnedStatus === "on_map" ? ctx.environId : null,
-            originEnvironId: ctx.environId,
-            revealed: true,
-          };
-        } else {
-          const alloc = allocateId(nextState, "entity", "u_subvert");
-          nextState = alloc.state;
-          spawnedUnitId = alloc.id;
-          nextUnits[alloc.id] = {
-            id: alloc.id,
-            templateId: spawnTemplate.id,
-            role: ctx.actorRole,
-            environId: spawnedStatus === "on_map" ? ctx.environId : null,
-            status: spawnedStatus,
-            originEnvironId: ctx.environId,
-            movedThisSegment: false,
-            reactedThisSegment: false,
-            revealed: true,
-          };
+      if (board.province !== undefined) {
+        const creationOrdinal = allocateCreationOrdinal(board);
+        let provinceBoard = board as ProvinceBoard;
+        for (const u of chosenUnits) {
+          provinceBoard = returnToProvincePool(provinceBoard, u.id, campaign);
         }
-      }
+        nextState = pruneDanglingRevealGrants({ ...nextState, board: provinceBoard });
 
-      nextState = clearDanglingPrisonerGuards({
-        ...nextState,
-        board: {
-          ...requireBoard(nextState),
-          units: nextUnits,
-        },
-      });
+        if (spawnTemplate !== undefined) {
+          const economy = provinceBoard.province.economy;
+          const availablePool =
+            economy.poolRemainingByTemplate[spawnTemplate.id] ??
+            economy.unitPoolRemaining?.[spawnTemplate.id] ??
+            0;
+          if (availablePool <= 0) {
+            spawnedStatus = "withheld";
+            const withheldEv = appendDomainEvent(
+              nextState,
+              "economy.subversionReplacementWithheld",
+              ctx.actorRole,
+              "public",
+              {
+                environId: ctx.environId,
+                unitTemplateId: spawnTemplate.id,
+                reason: "pool_exhausted",
+              },
+            );
+            nextState = withheldEv.state;
+            events.push(withheldEv.event);
+          } else {
+            const stackingUnits = Object.values(provinceBoard.units).map((u) => {
+              const unitClass = findUnitTemplateDef(campaign, u.templateId, ctx.ruleContext.ruleset.config.tier)?.unitClass;
+              return unitClass !== undefined ? { ...u, unitClass } : u;
+            });
+            const currentFriendlyUsage = computeEnvironStackingUsage(
+              stackingUnits,
+              ctx.environId,
+              ctx.actorRole,
+            );
+            // onOverStack: "withhold"
+            spawnedStatus = currentFriendlyUsage >= envDef.size ? "withheld" : "on_map";
+
+            const alloc = allocateId(nextState, "entity", "u_subvert");
+            nextState = alloc.state;
+            spawnedUnitId = alloc.id;
+            const allocBoard = requireBoard(nextState) as ProvinceBoard;
+            const nextUnits = {
+              ...allocBoard.units,
+              [alloc.id]: {
+                id: alloc.id,
+                templateId: spawnTemplate.id,
+                role: ctx.actorRole,
+                environId: spawnedStatus === "on_map" ? ctx.environId : null,
+                status: spawnedStatus,
+                originEnvironId: ctx.environId,
+                environAffinity: envDef.environType,
+                creationOrdinal,
+                movedThisSegment: false,
+                reactedThisSegment: false,
+                revealed: true,
+              },
+            };
+            const updatedBoard = withEconomy(
+              { ...allocBoard, units: nextUnits },
+              {
+                poolRemainingByTemplate: {
+                  ...allocBoard.province.economy.poolRemainingByTemplate,
+                  [spawnTemplate.id]: availablePool - 1,
+                },
+              },
+            );
+            nextState = { ...nextState, board: updatedBoard };
+          }
+        }
+
+        nextState = clearDanglingPrisonerGuards(nextState);
+      } else {
+        const nextUnits = { ...board.units };
+
+        for (const u of chosenUnits) {
+          nextUnits[u.id] = { ...u, status: "eliminated", environId: null, revealed: true };
+        }
+
+        if (spawnTemplate !== undefined) {
+          const currentFriendlyCount = getUnitsInEnviron(board, ctx.environId, ctx.actorRole).length;
+          // onOverStack: "withhold"
+          spawnedStatus = currentFriendlyCount >= envDef.size ? "withheld" : "on_map";
+
+          // Reuse a pool unit if available, else allocate a new unit respecting pool limit
+          const poolUnit = Object.values(nextUnits).find(
+            (u) => u.status === "pool" && u.templateId === spawnTemplate.id && u.role === ctx.actorRole,
+          );
+          if (poolUnit !== undefined) {
+            spawnedUnitId = poolUnit.id;
+            nextUnits[poolUnit.id] = {
+              ...poolUnit,
+              status: spawnedStatus,
+              environId: spawnedStatus === "on_map" ? ctx.environId : null,
+              originEnvironId: ctx.environId,
+              revealed: true,
+            };
+          } else {
+            const alloc = allocateId(nextState, "entity", "u_subvert");
+            nextState = alloc.state;
+            spawnedUnitId = alloc.id;
+            nextUnits[alloc.id] = {
+              id: alloc.id,
+              templateId: spawnTemplate.id,
+              role: ctx.actorRole,
+              environId: spawnedStatus === "on_map" ? ctx.environId : null,
+              status: spawnedStatus,
+              originEnvironId: ctx.environId,
+              movedThisSegment: false,
+              reactedThisSegment: false,
+              revealed: true,
+            };
+          }
+        }
+
+        nextState = clearDanglingPrisonerGuards({
+          ...nextState,
+          board: {
+            ...requireBoard(nextState),
+            units: nextUnits,
+          },
+        });
+      }
 
       const ev = appendDomainEvent(nextState, "units.subverted", ctx.actorRole, "public", {
         environId: ctx.environId,
@@ -1098,21 +1241,29 @@ function executeSingleEffect(
       if (ctx.environId === undefined) return { state, sideEffects: [], pendingFrames: [], events: [] };
       const reserves = Object.values(board.operatives)
         .filter((o) => o.role === ctx.actorRole && o.lane === "reserve")
-        .sort((a, b) => compareOrdinal(a.id, b.id));
-      if (reserves.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
-
+        .sort((a, b) => board.province ? byCreation(a, b) : compareOrdinal(a.id, b.id));
       let nextState = state;
       const events: DomainEvent[] = [];
       const pool = [...reserves];
-
-      for (let i = 0; i < effect.count && pool.length > 0; i += 1) {
-        const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+      for (let i = 0; i < effect.count; i++) {
+        const substitutes = eligibleSubstitutes(nextState, ctx);
+        const size = pool.length + substitutes.length;
+        if (!size) break;
+        const draw = nextIntRouted(nextState.rng, 0, size - 1, { legacyStream: "dice", v3Domain: "combat" });
         nextState = { ...nextState, rng: draw.next };
-        const [picked] = pool.splice(draw.value, 1);
-        if (picked === undefined) break;
-
+        const template = substitutes[draw.value - pool.length];
+        let picked = pool[draw.value];
+        if (template) {
+          const alloc = allocateId(nextState, "entity", "sub_" + template.id);
+          nextState = alloc.state;
+          picked = { id: alloc.id, role: ctx.actorRole, characterDefId: template.id, isSubstitute: true,
+            creationOrdinal: allocateCreationOrdinal(requireBoard(nextState)), lane: "reserve", environId: null,
+            wounds: 0, detected: false, actedThisTurn: false, disabledThisPhase: false, movedThisSegment: false,
+            guardedById: null, transportId: null, activeModifiers: [] };
+        } else pool.splice(draw.value, 1);
+        if (!picked) break;
         const curBoard = requireBoard(nextState);
-        const charDef = findCharacterDef(campaign, picked.id);
+        const charDef = template ?? findCharacterDef(campaign, picked.id);
         let grantedTransportId: TransportId | null = null;
         const nextTransports = { ...curBoard.transports };
 
@@ -1195,7 +1346,7 @@ function executeSingleEffect(
       const pool = [...deckItems];
 
       for (let i = 0; i < effect.count && pool.length > 0; i += 1) {
-        const draw = nextInt(nextState.rng, 0, pool.length - 1, "deck");
+        const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "deck", v3Domain: "action_deck" });
         nextState = { ...nextState, rng: draw.next };
         const [picked] = pool.splice(draw.value, 1);
         if (picked === undefined) break;
@@ -1221,7 +1372,7 @@ function executeSingleEffect(
             kind: "reward_assign_prompt",
             chooserRole: ctx.actorRole,
             possessionId: picked.id,
-            eligibleOperativeIds: [...eligibleHolders].sort(compareOrdinal),
+            eligibleOperativeIds: [...eligibleHolders].sort(compareTargets),
           });
           // Explicit empty remainingEffects marks this leaf as already drawn so resumption
           // executes strictly the enclosing effect tail (never re-drawing this possession).
@@ -1284,7 +1435,7 @@ function executeSingleEffect(
       } else if (effect.chooser === "random") {
         const pool = [...owned];
         while (chosenIds.length < effect.count && pool.length > 0) {
-          const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...nextState, rng: draw.next };
           const [picked] = pool.splice(draw.value, 1);
           if (picked !== undefined) chosenIds.push(picked.id);
@@ -1464,7 +1615,7 @@ function executeSingleEffect(
               chooserRole: ctx.actorRole,
               targetKind: "prisoner",
               requiredCount: effect.maxCount,
-              eligibleTargetIds: prisoners.map((p) => p.id).sort(compareOrdinal),
+              eligibleTargetIds: prisoners.map((p) => p.id).sort(compareTargets),
             },
           ],
           pendingFrames: [],
@@ -1514,6 +1665,31 @@ function executeSingleEffect(
     case "kill_operatives": {
       let candidates: OperativeId[] = [];
       if (effect.scope === "designated_target") {
+        if (board.province && ctx.missionCode === "A") {
+          const province = (board as ProvinceBoard).province;
+          const targets = Object.values(province.sovereigns ?? {}).filter(s => {
+            if (s.assassinated || s.capturedOrRemoved) return false;
+            if (!s.activated) return s.homeEnvironId === ctx.environId;
+            return s.activeRole === enemyRole && s.location?.kind === "environ" &&
+              s.location.environId === ctx.environId && (s.detected ||
+                resolveVariants(ctx.ruleContext.ruleset.config).active["VAR-EO-10"]);
+          });
+          const id = ctx.designatedTargetId ?? ctx.choices?.chosenOperativeIds?.[0] ??
+            (ctx.groupId && board.missionGroups[ctx.groupId]?.targetOperativeId);
+          if (!id && targets.length && ctx.deferPlayerChoices) {
+            const prompt = { kind: "choose_target_prompt", chooserRole: ctx.actorRole,
+              targetKind: "operative", provinceTargetKind: "sovereign_assassination", eligibleTargetIds: targets.map(t => t.sovereignId), canPass: false } as const;
+            return { state, events: [], pendingFrames: [], sideEffects: [prompt] };
+          }
+          const target = targets.find(t => t.sovereignId === id);
+          if (target) {
+            const next = { ...state, board: { ...board, province: { ...province, sovereigns: { ...province.sovereigns,
+              [target.sovereignId]: { ...target, activated: false, activeRole: null, assassinated: true, status: "assassinated" as const },
+            } } } };
+            const ev = appendDomainEvent(next, "sovereign.assassinated", ctx.actorRole, "public", { sovereignId: target.sovereignId });
+            return { state: ev.state, events: [ev.event], pendingFrames: [], sideEffects: [] };
+          }
+        }
         if (ctx.designatedTargetId !== undefined) {
           candidates = [ctx.designatedTargetId];
         }
@@ -1543,7 +1719,8 @@ function executeSingleEffect(
               chooserRole,
               targetKind: "operative",
               requiredCount: effect.count,
-              eligibleTargetIds: [...candidates].sort(compareOrdinal),
+              ...(board.province && { targetEffect: "eliminate" }),
+              eligibleTargetIds: [...candidates].sort(compareTargets),
             },
           ],
           pendingFrames: [],
@@ -1560,9 +1737,9 @@ function executeSingleEffect(
         toKill = [...ctx.choices.chosenOperativeIds];
         consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random") {
-        const pool = [...candidates].sort(compareOrdinal);
+        const pool = [...candidates].sort(compareTargets);
         while (toKill.length < effect.count && pool.length > 0) {
-          const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...nextState, rng: draw.next };
           const [picked] = pool.splice(draw.value, 1);
           if (picked !== undefined) toKill.push(picked);
@@ -1639,7 +1816,7 @@ function executeSingleEffect(
             }
           }
         }
-        candidates = [...idSet].sort(compareOrdinal);
+        candidates = [...idSet].sort(compareTargets);
       }
 
       if (candidates.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
@@ -1659,7 +1836,8 @@ function executeSingleEffect(
               kind: "choose_target_prompt",
               chooserRole,
               targetKind: "operative",
-              eligibleTargetIds: [...candidates].sort(compareOrdinal),
+              ...(board.province && { targetEffect: "wound", requiredCount: 1 }),
+              eligibleTargetIds: [...candidates].sort(compareTargets),
             },
           ],
           pendingFrames: [],
@@ -1673,7 +1851,7 @@ function executeSingleEffect(
         targetId = ctx.choices.chosenOperativeIds[0];
         consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random" && candidates.length > 1) {
-        const draw = nextInt(nextState.rng, 0, candidates.length - 1, "dice");
+        const draw = nextIntRouted(nextState.rng, 0, candidates.length - 1, { legacyStream: "dice", v3Domain: "combat" });
         nextState = { ...nextState, rng: draw.next };
         targetId = candidates[draw.value]!;
       } else {
@@ -1739,14 +1917,15 @@ function executeSingleEffect(
     }
 
     case "capture_mission_group": {
-      if (ctx.groupId === undefined || ctx.environId === undefined) {
+      const orbital = board.province && ctx.missionCode === "J" && ctx.planetId !== undefined;
+      if (ctx.groupId === undefined || (ctx.environId === undefined && !orbital)) {
         return { state, sideEffects: [], pendingFrames: [], events: [] };
       }
       const group = board.missionGroups[ctx.groupId];
       if (group === undefined || group.isCamp) {
         return { state, sideEffects: [], pendingFrames: [], events: [] };
       }
-      if (effect.requireEnemyPresenceInEnviron) {
+      if (effect.requireEnemyPresenceInEnviron && ctx.environId !== undefined) {
         const hasEnemyMil = getUnitsInEnviron(board, ctx.environId, enemyRole).length > 0;
         const hasEnemyOps = getOperativesInEnviron(board, ctx.environId, enemyRole).some(
           (o) => o.lane === "military_stack" || o.lane === "mission_stack",
@@ -1786,7 +1965,7 @@ function executeSingleEffect(
           candidates.push(op.id);
         }
       }
-      candidates.sort(compareOrdinal);
+      candidates.sort(compareTargets);
       if (candidates.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
       const targetId =
@@ -1960,6 +2139,16 @@ function executeSingleEffect(
           }
         }
       }
+      if (board.province) {
+        let result: EffectExecutionResult = { state, sideEffects: [], events: [], pendingFrames: [] };
+        for (const group of Object.values(board.missionGroups).filter(g => abortedIds.includes(g.id)).sort(byCreation)) {
+          const aborted = dispatchProvinceAbort(result.state, group, ctx, ctx.eventTags !== undefined);
+          result = { ...aborted, events: [...result.events, ...aborted.events],
+            sideEffects: [...result.sideEffects, ...aborted.sideEffects],
+            pendingFrames: [...result.pendingFrames, ...aborted.pendingFrames] };
+        }
+        return result;
+      }
       if (abortedIds.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
       const nextState: GameState = {
         ...state,
@@ -2080,6 +2269,12 @@ function executeSingleEffect(
       }
 
       const alloc = allocateId(state, "entity", "mod");
+      const missionCodeFilter = board.province !== undefined && effect.missionCodeFilter !== undefined
+        ? [...new Set(effect.missionCodeFilter)].sort(compareOrdinal)
+        : effect.missionCodeFilter;
+      const searcherKinds = board.province !== undefined && effect.searcherKinds !== undefined
+        ? (["military", "operative"] as const).filter(k => effect.searcherKinds!.includes(k))
+        : effect.searcherKinds;
       const modifier: ActiveStatModifier = {
         id: alloc.id,
         sourceId: ctx.sourceId ?? alloc.id,
@@ -2091,8 +2286,8 @@ function executeSingleEffect(
           : {}),
         ...(effect.combatSide !== undefined ? { combatSide: effect.combatSide } : {}),
         ...(effect.combatModeFilter !== undefined ? { combatModeFilter: effect.combatModeFilter } : {}),
-        ...(effect.searcherKinds !== undefined ? { searcherKinds: effect.searcherKinds } : {}),
-        ...(effect.missionCodeFilter !== undefined ? { missionCodeFilter: effect.missionCodeFilter } : {}),
+        ...(searcherKinds !== undefined ? { searcherKinds } : {}),
+        ...(missionCodeFilter !== undefined ? { missionCodeFilter } : {}),
         appliesTo: effect.appliesTo,
         ...(effect.stage !== undefined ? { stage: effect.stage } : {}),
         ...(effect.includeBoostableTraits !== undefined
@@ -2159,7 +2354,8 @@ function executeSingleEffect(
           break;
         }
       }
-      const sovereignId = planetDef?.sovereignId ?? null;
+      const sovereignId = (board.province && campaign.sovereigns?.find(s =>
+        s.homePlanetId === planetId && s.homeEnvironId === ctx.environId)?.id) ?? planetDef?.sovereignId ?? null;
       const sovereignDef =
         sovereignId !== null
           ? campaign.sovereigns?.find((s) => s.id === sovereignId) ??
@@ -2236,7 +2432,8 @@ function executeSingleEffect(
           controlledOrRebelliousCount += 1;
         }
       }
-      if (controlledOrRebelliousCount < sovConfig.activationThreshold) {
+      if (board.province ? !evaluateCondition({ kind: "sovereign_eligible" }, state, ctx)
+        : controlledOrRebelliousCount < sovConfig.activationThreshold) {
         return {
           state,
           sideEffects: [
@@ -2263,6 +2460,7 @@ function executeSingleEffect(
         board: {
           ...board,
           activatedSovereignIds: nextActivatedSovereigns,
+          ...(board.province && { province: activateSovereign(board as ProvinceBoard, sovereignId, ctx.actorRole) }),
           ...(afterLoyalty !== beforeLoyalty
             ? {
                 planets: {
@@ -2317,6 +2515,17 @@ function executeSingleEffect(
         typeof configuredCap === "number" && Number.isFinite(configuredCap) && configuredCap >= 0
           ? configuredCap
           : defaultCap;
+      if (board.province && effect.currency === "force_points") {
+        const province = (board as ProvinceBoard).province;
+        const before = getAuthoritativeForcePoints(province, targetRole);
+        const updated = adjustProvinceForcePoints(province, targetRole, effect.delta, cap);
+        const after = getAuthoritativeForcePoints(updated, targetRole);
+        const ev = appendDomainEvent({ ...state, board: { ...board, province: updated } },
+          "resource.public_adjustment", ctx.actorRole, "public", { role: targetRole, currency: effect.currency, delta: effect.delta });
+        return { state: ev.state, events: [ev.event], pendingFrames: [], sideEffects: [
+          { kind: "adjust_resource", role: targetRole, currency: effect.currency, delta: effect.delta, before, after, cap },
+        ] };
+      }
       const balances =
         effect.currency === "force_points"
           ? (board.forcePointsByRole ?? { insurgent: 0, hegemony: 0 })
@@ -2529,7 +2738,7 @@ export function expireModifiersForPhase(
     },
   };
 
-  for (const id of killedIds.sort(compareOrdinal)) {
+  for (const id of killedIds.sort(board.province ? (a, b) => byCreation(board.operatives[a]!, board.operatives[b]!) : compareOrdinal)) {
     const killed = killOperativeById(nextState, id, ctx);
     nextState = killed.state;
     events.push(...killed.events);
@@ -2539,3 +2748,19 @@ export function expireModifiersForPhase(
 }
 
 export { resolveChooserRole };
+
+function activateSovereign(board: ProvinceBoard, id: EntityId, role: OperativeState["role"]) {
+  const { province } = board;
+  const sovereign = province.sovereigns[id];
+  return sovereign ? { ...province, sovereigns: { ...province.sovereigns,
+    [id]: { ...sovereign, activated: true, status: "summoned" as const, controller: role, activeRole: role,
+      ...(sovereign.homeEnvironId && { location: { kind: "environ" as const, environId: sovereign.homeEnvironId } }) } } } : province;
+}
+
+export function adjustProvinceForcePoints(province: ProvinceBoard["province"], role: OperativeState["role"],
+  delta: number, cap: number) {
+  if (delta >= 0) return creditProvinceForcePoints(province, role, delta, cap);
+  const debit = debitProvinceForcePoints(province, role, Math.min(-delta, getAuthoritativeForcePoints(province, role)));
+  if (!debit.ok) throw new RangeError(debit.message);
+  return debit.state;
+}

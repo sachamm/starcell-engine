@@ -23,6 +23,25 @@
     "strategicAssignments": {
       "type": "array",
       "items": { "$ref": "#/$defs/StrategicAssignment" }
+    },
+    "expandedDiceRows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "urban",
+          "special",
+          "wild"
+        ],
+        "properties": {
+          "urban": { "$ref": "#/$defs/ActionCardSection" },
+          "special": { "$ref": "#/$defs/ActionCardSection" },
+          "wild": { "$ref": "#/$defs/ActionCardSection" }
+        }
+      },
+      "minItems": 6,
+      "maxItems": 6
     }
   },
   "$defs": {

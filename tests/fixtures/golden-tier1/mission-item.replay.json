@@ -1,0 +1,47 @@
+{
+  "header": {
+    "formatVersion": 1,
+    "stateSchemaVersion": 1,
+    "commandSchemaVersion": 1,
+    "rulesVersion": "0.1.0",
+    "rulesFingerprint": "02619a185b10e2959dc2e063b28d563a228a6da5f6101b2b82ee9cf743452ee0",
+    "campaignId": "minimal-sandbox",
+    "campaignVersion": "0.1.0",
+    "campaignFingerprint": "9c18bb3bb50ca1ed5f5d6c8b8b80c1bcd562d89618320678495433e6c195ba8a",
+    "scenarioId": "scn_spark",
+    "setup": {},
+    "rng": {
+      "algorithm": "xoshiro128ss-v1",
+      "initializationVersion": 1,
+      "seed": "dd56de4137951d9c92681b03416ec15f"
+    }
+  },
+  "actions": [
+    {
+      "revision": 1,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_item_respond_combat_1",
+      "gameAction": {
+        "kind": "item.respond",
+        "payload": {
+          "possessionId": "valuables_cache",
+          "modeId": "mode_cache_transport"
+        }
+      },
+      "action": {
+        "type": "item.respond",
+        "promptId": "prm_item_respond_combat_1",
+        "data": {
+          "possessionId": "valuables_cache",
+          "modeId": "mode_cache_transport"
+        }
+      }
+    }
+  ],
+  "stateHashesByRevision": {
+    "0": "86e5041ade91fb05b22a24879172b419ca720baa34cdfb3b9d1dfd09df910637",
+    "1": "0127ac9cc3bfd6a2f4ae3e656d91000131e8a06b72574fc04fab991d5541639f"
+  }
+}

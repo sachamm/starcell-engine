@@ -6,6 +6,7 @@ import type {
   OpaqueSaveBlob,
   PresentationBeat,
   PublicCatalog,
+  RetainedPlaybackWindow,
   Role,
   RoleView,
   SeatClient,
@@ -16,6 +17,7 @@ import type {
   ViewVersion,
   VisiblePrompt,
 } from "../../core/client.js";
+import type { ObservedStateV2 } from "../../core/observation.js";
 import type { ObservedPlanet } from "../../core/projection/types.js";
 import { ALL_DECISION_KINDS } from "../../core/decisions.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
@@ -767,6 +769,9 @@ export class FixtureSeatClient<R extends Role>
         available: false,
         checkpointRevision: null,
         blockedReason: "no_reversible_checkpoint",
+        phaseRewindAvailable: false,
+        phaseRewindTargetPhase: null,
+        phaseRewindBlockedReason: "no_reversible_checkpoint",
       },
       eventCursor: 0,
     };
@@ -796,6 +801,21 @@ export class FixtureSeatClient<R extends Role>
       observed: cloneJson(this.#observed),
       catalog: cloneJson(this.#catalog),
     };
+  }
+
+  async focusHubTab(kind: DecisionKind): Promise<boolean> {
+    const prompts = this.#observed.visiblePrompts ?? [];
+    const prompt = prompts.find((p) => p.role === this.role);
+    const available = prompt?.context["availableKinds"];
+    if (!prompt || !Array.isArray(available) || !available.includes(kind)) return false;
+    this.#observed = {
+      ...this.#observed,
+      visiblePrompts: prompts.map((p) => p === prompt ? { ...p, kind } : p),
+      pendingDecisions: this.#observed.pendingDecisions.map((p) =>
+        p.role === this.role && p.promptId === prompt.promptId ? { ...p, kind } : p,
+      ),
+    };
+    return true;
   }
 
   async submit(cmd: DecisionSubmission<R>): Promise<SeatResult<R>> {
@@ -881,6 +901,9 @@ export class FixtureSeatClient<R extends Role>
         available: true,
         checkpointRevision: this.#undoCheckpoint.revision,
         blockedReason: null,
+        phaseRewindAvailable: false,
+        phaseRewindTargetPhase: null,
+        phaseRewindBlockedReason: "no_reversible_checkpoint",
       },
     };
 
@@ -936,6 +959,9 @@ export class FixtureSeatClient<R extends Role>
         available: false,
         checkpointRevision: null,
         blockedReason: "no_reversible_checkpoint",
+        phaseRewindAvailable: false,
+        phaseRewindTargetPhase: null,
+        phaseRewindBlockedReason: "no_reversible_checkpoint",
       }
     );
   }
@@ -985,6 +1011,9 @@ export class FixtureSeatClient<R extends Role>
         available: false,
         checkpointRevision: null,
         blockedReason: "no_reversible_checkpoint",
+        phaseRewindAvailable: false,
+        phaseRewindTargetPhase: null,
+        phaseRewindBlockedReason: "no_reversible_checkpoint",
       },
     };
 
@@ -1016,6 +1045,80 @@ export class FixtureSeatClient<R extends Role>
       view: update.view,
       observed: update.observed,
       beats,
+    };
+  }
+
+  async rewindPhase(expected: ViewVersion<R>): Promise<SeatResult<R>> {
+    if (expected.role !== this.role) {
+      return { ok: false, code: "UNEXPECTED_ROLE", message: "No pending decision for role." };
+    }
+    if (expected.revision !== this.#viewRevision) {
+      return { ok: false, code: "STALE_REVISION", message: "State revision does not match expected revision." };
+    }
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: "No reversible phase checkpoint available.",
+    };
+  }
+
+  async getRetainedPlaybackWindow(): Promise<RetainedPlaybackWindow> {
+    const obs = this.#observed;
+    const baseObservation: ObservedStateV2 = {
+      viewerRole: obs.viewerRole,
+      campaignId: obs.campaignId,
+      scenarioId: obs.scenarioId,
+      tier: this.#catalog.ruleset.tier,
+      obsSeq: 0,
+      turn: obs.turn,
+      phase: obs.phase,
+      activeTurnRole: obs.turnContext?.activeTurnRole ?? obs.viewerRole,
+      turnLimit: obs.turnContext?.turnLimit ?? this.#catalog.turnLimit,
+      intelObjective: cloneJson(
+        obs.turnContext?.intelObjective ?? { insurgent: false, hegemony: false },
+      ),
+      planets: (obs.planets ?? []).map((planet) => ({
+        id: planet.id,
+        controlState: planet.controlState,
+        actualController: planet.actualController,
+        loyalty: planet.loyalty,
+        coupMarker: planet.coupMarker,
+        pdbLevel: planet.pdbLevel,
+        pdbStatus: planet.pdbStatus,
+        popularSurgeEnvironId: planet.popularSurgeEnvironId,
+        environs: planet.environs.map((env) => ({
+          id: env.id,
+          planetId: env.planetId,
+          military: env.military.map((entry, idx) =>
+            entry.kind === "concealed_stack"
+              ? {
+                  ...cloneJson(entry),
+                  handle: `vh_s_${env.id}_${idx}`,
+                  firstObservedSeq: 0,
+                }
+              : cloneJson(entry),
+          ),
+          operatives: cloneJson(env.operatives),
+          missionGroups: cloneJson(env.missionGroups),
+          hasInsurgentCamp: env.hasInsurgentCamp,
+          reactionStatus: env.reactionStatus,
+        })),
+      })),
+      deckSummary: obs.deckSummary !== undefined ? cloneJson(obs.deckSummary) : null,
+      waitingOn: obs.pendingDecisions
+        .filter((d) => d.role !== this.role)
+        .map((d) => ({ role: d.role, waiting: true as const })),
+      hasActiveDecision: (obs.visiblePrompts ?? []).some((p) => p.role === this.role),
+      hq: { mode: "disabled" },
+      terminalOutcome: obs.terminalOutcome !== undefined ? cloneJson(obs.terminalOutcome) : null,
+    };
+    return {
+      replayFloorObsSeq: 0,
+      replayFloorTurn: obs.turn,
+      latestObsSeq: 0,
+      baseObservation,
+      v2Deltas: [],
+      timelineCursorMap: [],
     };
   }
 

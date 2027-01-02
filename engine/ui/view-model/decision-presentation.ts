@@ -1,4 +1,5 @@
 import type { DecisionKind } from "../../core/client.js";
+import type { RulesetConfig, RulesTier } from "../../core/config.js";
 import { ALL_DECISION_KINDS } from "../../core/decisions.js";
 import type { PreviewKind } from "../../rules/queries/types.js";
 
@@ -327,7 +328,7 @@ export const DECISION_PRESENTATION = {
   "missions.bankOrContinue": {
     surface: "slideover",
     inlineItemPanel: false,
-    previews: ["previewContinueMission", "previewMissionSummary"],
+    previews: ["previewContinueMission", "previewMissionSummary", "previewDominoCascade"],
     passLabel: "Continue Drawing (Push Your Luck)",
     consequenceKeys: ["bank_loyalty_unlock", "defer_abort_risk"],
     fixtureId: "fixture_missions_bankOrContinue",
@@ -345,7 +346,7 @@ export const DECISION_PRESENTATION = {
   "missions.chooseTarget": {
     surface: "slideover",
     inlineItemPanel: false,
-    previews: ["previewMissionSummary"],
+    previews: ["previewMissionSummary", "previewDominoCascade"],
     passLabel: null,
     consequenceKeys: ["mission_target_selection"],
     fixtureId: "fixture_missions_chooseTarget",
@@ -354,7 +355,7 @@ export const DECISION_PRESENTATION = {
   "rebellion.purchase": {
     surface: "map",
     inlineItemPanel: false,
-    previews: ["previewRebellion"],
+    previews: ["previewRebellion", "previewDominoCascade"],
     passLabel: null,
     consequenceKeys: ["rebellion_fp_spawn", "withhold_overflow_units"],
     fixtureId: "fixture_rebellion_purchase",
@@ -391,7 +392,7 @@ export const DECISION_PRESENTATION = {
   "province.upgradePdb": {
     surface: "map",
     inlineItemPanel: false,
-    previews: ["previewControlChange", "explainPlanetControl"],
+    previews: ["previewControlChange", "explainPlanetControl", "previewHqDisclosure"],
     passLabel: "Skip Base Upgrade",
     consequenceKeys: ["province_pdb_upgrade", "hq_disclosure_check"],
     fixtureId: "fixture_province_upgradePdb",
@@ -401,7 +402,7 @@ export const DECISION_PRESENTATION = {
     surface: "map",
     inlineItemPanel: false,
     previews: ["previewControlChange"],
-    passLabel: "Finish Reinforcement Deployment",
+    passLabel: null,
     consequenceKeys: ["reinforcement_placement", "stacking_limit"],
     fixtureId: "fixture_province_deployReinforcements",
     slice: "U2",
@@ -417,8 +418,8 @@ export const DECISION_PRESENTATION = {
   },
   "space.hyperjump": {
     surface: "map",
-    inlineItemPanel: false,
-    previews: ["previewHyperjump", "previewOrbitalInterception"],
+    inlineItemPanel: true,
+    previews: ["previewHyperjump", "previewOrbitalInterception", "previewItemUse"],
     passLabel: "Cancel Hyperjump",
     consequenceKeys: ["hyperjump_nav_check", "drift_risk"],
     fixtureId: "fixture_space_hyperjump",
@@ -473,7 +474,7 @@ export const DECISION_PRESENTATION = {
     surface: "slideover",
     inlineItemPanel: false,
     previews: ["previewSpaceCombat"],
-    passLabel: null,
+    passLabel: "Keep Default Posture",
     consequenceKeys: ["space_combat_posture"],
     fixtureId: "fixture_space_combatPosture",
     slice: "U3",
@@ -491,7 +492,7 @@ export const DECISION_PRESENTATION = {
     surface: "slideover",
     inlineItemPanel: false,
     previews: ["previewSpaceCombat"],
-    passLabel: "Decline Detachment Attack",
+    passLabel: null,
     consequenceKeys: ["fleet_detachment_attack"],
     fixtureId: "fixture_space_fleetDetachAttack",
     slice: "U3",
@@ -580,7 +581,7 @@ export const DECISION_PRESENTATION = {
   "province.summonSovereign": {
     surface: "slideover",
     inlineItemPanel: false,
-    previews: ["previewDominoCascade", "explainPlanetControl"],
+    previews: ["explainPlanetControl"],
     passLabel: "Skip Sovereign Summon",
     consequenceKeys: ["sovereign_activation", "no_rebellion_or_domino"],
     fixtureId: "fixture_province_summonSovereign",
@@ -589,7 +590,7 @@ export const DECISION_PRESENTATION = {
   "province.orbitalRescue": {
     surface: "slideover",
     inlineItemPanel: true,
-    previews: ["previewDetectionOdds", "previewItemUse"],
+    previews: ["previewMissionSummary", "previewItemUse"],
     passLabel: "Skip Orbital Rescue",
     consequenceKeys: ["orbital_rescue_extraction"],
     fixtureId: "fixture_province_orbitalRescue",
@@ -598,7 +599,7 @@ export const DECISION_PRESENTATION = {
   "hq.setupSelect": {
     surface: "map",
     inlineItemPanel: false,
-    previews: ["previewHqDisclosure"],
+    previews: ["explainPlanetControl"],
     passLabel: null,
     consequenceKeys: ["secret_hq_initial_placement"],
     fixtureId: "fixture_hq_setupSelect",
@@ -743,7 +744,7 @@ export const DECISION_PRESENTATION = {
   "galactic.questionPrisoner": {
     surface: "slideover",
     inlineItemPanel: false,
-    previews: ["previewHqDisclosure"],
+    previews: ["explainPlanetControl"],
     passLabel: "Skip Questioning",
     consequenceKeys: ["prisoner_interrogation_intel", "blocks_prisoner_healing"],
     fixtureId: "fixture_galactic_questionPrisoner",
@@ -987,17 +988,17 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "province.purchaseUnits": {
     title: "Purchase Province Units",
     commitLabel: "Confirm Unit Purchase",
-    description: "Spend Force Points to recruit eligible units into the province force deployment queue.",
+    description: "Spend Force Points to purchase eligible units into the deployment pool (or skip).",
   },
   "province.upgradePdb": {
-    title: "Upgrade Planetary Defense Base",
+    title: "Upgrade or Restore Defense Base",
     commitLabel: "Confirm Base Upgrade",
-    description: "Spend Force Points to upgrade or restore a Planetary Defense Base on an eligible world.",
+    description: "Spend Force Points to upgrade, restore, or reduce a Planetary Defense Base (raising a Fixed-HQ planet's base discloses HQ).",
   },
   "province.deployReinforcements": {
     title: "Deploy Province Reinforcements",
     commitLabel: "Deploy Reinforcements",
-    description: "Place available province reinforcements onto eligible planets and environs.",
+    description: "Place all available province reinforcements onto eligible planets and environs (mandatory; exempt from fixed-HQ self-disclosure).",
   },
   "space.move": {
     title: "Move Orbital & Space Forces",
@@ -1017,7 +1018,7 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "space.interceptEntryExit": {
     title: "Orbital Entry/Exit Interception",
     commitLabel: "Intercept Moving Force",
-    description: "Commit eligible orbital units to intercept enemy forces entering or departing orbit.",
+    description: "Commit eligible orbital units to intercept enemy forces entering or departing orbit (excludes interceptor detection).",
   },
   "space.interceptStationary": {
     title: "Stationary Orbital Interception",
@@ -1027,7 +1028,7 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "space.declareBattle": {
     title: "Declare Optional Space Battle",
     commitLabel: "Declare Space Battle",
-    description: "Choose whether to initiate optional space combat (mutually exclusive with PDB attack).",
+    description: "Choose whether to initiate optional space combat. Step 3 (fleet battle) and Step 4 (PDB attack) are mutually exclusive unless VAR-EO-08 unified orbital battle is active.",
   },
   "space.nameLeader": {
     title: "Name Space Combat Leader",
@@ -1037,22 +1038,22 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "space.combatPosture": {
     title: "Choose Space Combat Posture",
     commitLabel: "Commit Space Posture",
-    description: "Select tactical combat posture for the current round of orbital engagement.",
+    description: "Optionally adjust tactical combat posture for the current round of orbital engagement.",
   },
   "space.allocateLosses": {
     title: "Allocate Space Combat Losses",
     commitLabel: "Apply Space Losses",
-    description: "Select orbital units to absorb rolled space combat losses; carrier destruction exposes cargo.",
+    description: "Select orbital units to absorb rolled space combat losses; carrier destruction destroys embarked cargo.",
   },
   "space.fleetDetachAttack": {
     title: "Fleet Detachment Attack",
     commitLabel: "Commit Detachment Attack",
-    description: "Assign a space detachment to engage an opposing transport or withdraw from pursuit.",
+    description: "Mandatory break-off resolution: assign a space detachment to engage the opposing transport.",
   },
   "space.rakeFire": {
     title: "Orbital Raking Fire",
     commitLabel: "Fire Raking Volley",
-    description: "Execute one-sided raking fire with eligible orbital vessels prior to standard engagement.",
+    description: "Execute one-sided raking fire from an eligible Planetary Defense Base or orbital firer prior to standard engagement.",
   },
   "space.reorganizeOrbit": {
     title: "Reorganize Orbital Forces",
@@ -1062,12 +1063,12 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "space.loadTransport": {
     title: "Load Orbital Transport",
     commitLabel: "Load Ground Units",
-    description: "Embark ground military units onto orbital carriers within transport capacity limits.",
+    description: "Embark ground military units from a co-located Environ onto orbital carriers within transport capacity limits.",
   },
   "space.unloadTransport": {
     title: "Unload Orbital Transport",
     commitLabel: "Unload Ground Units",
-    description: "Disembark ground units from orbital carriers in preparation for surface deployment.",
+    description: "Disembark ground units from orbital carriers into a co-located Environ.",
   },
   "space.transferCharacters": {
     title: "Transfer Space Characters",
@@ -1082,12 +1083,12 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "landing.blockadeSelect": {
     title: "Select Landing Blockade Targets",
     commitLabel: "Confirm Blockade Selection",
-    description: "Choose which landing units are blocked 1-for-1 by opposing orbital ships.",
+    description: "Choose landing priority order (`landingPriorityOrder`) for units blocked 1-for-1 by opposing orbital ships.",
   },
   "landing.determinedAssault": {
     title: "Declare Determined Assault",
     commitLabel: "Commit Assault Declaration",
-    description: "Optionally declare Determined Assault (+2 column shift, 2x losses both sides; excludes PDB targets).",
+    description: "Optionally declare Determined Assault (-2 column shift, 2× losses both sides; excludes PDB targets).",
   },
   "province.repairPossession": {
     title: "Start-of-Mission Repair Check",
@@ -1097,12 +1098,12 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "province.summonSovereign": {
     title: "Summon Regional Sovereign",
     commitLabel: "Activate Sovereign",
-    description: "Attempt to activate a regional Sovereign for political shift without triggering rebellion or domino.",
+    description: "Optional local purchase via post-success grant to activate a regional Sovereign without triggering rebellion or domino.",
   },
   "province.orbitalRescue": {
     title: "Execute Orbital Rescue",
     commitLabel: "Launch Orbital Rescue",
-    description: "Extract endangered operatives from a planet using an eligible piloted transport.",
+    description: "Mission J: extract and free 1 guarded prisoner (either role) from orbit using an eligible piloted transport.",
   },
   "hq.setupSelect": {
     title: "Select Secret Hidden HQ",
@@ -1212,12 +1213,51 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   },
 };
 
+export interface DecisionCopyOptions {
+  readonly tier?: RulesTier;
+  readonly variantFlags?: Partial<RulesetConfig["variantFlags"]>;
+}
+
 export function getDecisionPresentation(kind: DecisionKind): DecisionPresentation {
   return DECISION_PRESENTATION[kind];
 }
 
-export function getDecisionCopy(kind: DecisionKind): DecisionCopy {
-  return DECISION_COPY[kind];
+export function getDecisionCopy(kind: DecisionKind, options?: DecisionCopyOptions): DecisionCopy {
+  const base = DECISION_COPY[kind];
+  if (kind === "ops.begin_movement" && options?.tier === "province") {
+    return {
+      ...base,
+      description:
+        "Optionally lower a Planetary Defense Base level and place reinforcements (base upgrades and restorations are purchased with Force Points during Reinforcements & FP).",
+    };
+  }
+  if (kind === "space.declareBattle" && options?.variantFlags?.unifiedOrbitalBattlesAndPdbParticipation === true) {
+    return {
+      ...base,
+      title: "Declare Unified Orbital Battle",
+      commitLabel: "Declare Unified Orbital Battle",
+      description:
+        "VAR-EO-08 Unified Orbital Battle is active: declare a combined orbital engagement uniting fleet and Planetary Defense Base combat.",
+    };
+  }
+  return base;
+}
+
+export function getContextualPassLabel(
+  kind: DecisionKind,
+  context?: Readonly<Record<string, unknown>>,
+  options?: DecisionCopyOptions,
+): string | null {
+  if (kind === "space.declareBattle") {
+    const targetKind = context?.["targetKind"];
+    if (targetKind === "pdb") return "Decline PDB Attack";
+    if (targetKind === "fleet") return "Decline Fleet Battle";
+    if (targetKind === "unified" || options?.variantFlags?.unifiedOrbitalBattlesAndPdbParticipation === true) {
+      return "Decline Unified Orbital Battle";
+    }
+    return "Decline Space Battle";
+  }
+  return DECISION_PRESENTATION[kind].passLabel;
 }
 
 export function listDecisionPresentationsBySlice(slice: DecisionSlice): readonly DecisionKind[] {

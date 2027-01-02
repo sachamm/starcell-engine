@@ -1,3 +1,6 @@
+import { lookupMilitaryCrtCell } from "./queries/tables/military-crt.js";
+import { lookupOperativeCrtCell, lookupBreakOffThresholds } from "./tables/operative-crt.js";
+import { lookupSquadProfile } from "./queries/tables/squad.js";
 import { canonicalStringify, deepCloneJson } from "../core/canonical.js";
 import type {
   CompiledRuleset,
@@ -235,6 +238,10 @@ export function compileRuleset(
       `Unsupported rules baseline "${String(config.baseline)}".`,
     );
   }
+  if (config.tier === "province") {
+    const issue = provinceConfigDiagnostics(config)[0];
+    if (issue) throw new RulesCompilationError(issue.code, issue.message);
+  }
   if (config.tier === "star_system") {
     if (config.variantFlags.actionResolutionMode === "dice_table") {
       throw new RulesCompilationError(
@@ -257,7 +264,6 @@ export function compileRuleset(
     }
     const UNWIRED_VARIANT_FLAGS = [
       "persistInspectedMobileVisibility",
-      "alternateControlConversion",
       "rebellionPropagationEligibility",
       "restrictEmergencyCrossProvinceMove",
       "disableExposedHqInstantDefeat",
@@ -333,6 +339,12 @@ export function compileRuleset(
   const hqMode: HqMode = resolvedVariants.hqMode;
   const capabilities = buildTierCapabilities(config, hqMode);
   const normalizedConfig = deepCloneJson(config);
+  // Province handlers consume effective flags directly, including profile defaults and aliases.
+  if (config.tier === "province") {
+    for (const [key, enabled] of Object.entries(resolvedVariants.flags)) {
+      if (enabled) Object.assign(normalizedConfig.variantFlags, { [key]: true });
+    }
+  }
   const variantsSummary = Object.freeze({
     profile: resolvedVariants.profile,
     tier: resolvedVariants.tier,
@@ -346,7 +358,7 @@ export function compileRuleset(
   });
 
   const fingerprint = computeCanonicalFingerprint({
-    config: normalizedConfig,
+    config: fingerprintConfig(normalizedConfig),
     capabilities,
     hqMode,
     activeVariants: variantsSummary.activeIds,
@@ -359,4 +371,78 @@ export function compileRuleset(
     variants: variantsSummary,
     fingerprint,
   });
+}
+
+
+// Keep the legacy payload unchanged when additive settings merely spell out defaults.
+function fingerprintConfig(config: RulesetConfig): RulesetConfig {
+  if (config.tier === "province") return config;
+  const result = { ...config, corrections: { ...config.corrections } };
+  if (result.allowStationaryOrbitalInterception === false) delete result.allowStationaryOrbitalInterception;
+  if (result.purchaseDeploymentMode === "tier_source_specific") delete result.purchaseDeploymentMode;
+  const standard = result.corrections.clarificationProfile !== "strict_baseline";
+  const defaults: Partial<RulesetConfig["corrections"]> = {
+    clarificationProfile: "standard",
+    enforceSingleOrbitalRescuePerOrbit: standard,
+    damagedShipCanDescendOrbitToEnviron: standard,
+    driftAllowsMaintenanceActions: standard,
+    orbitalLandingBlocking: standard,
+    orbitalReactionBlockingAndRaking: standard,
+    uncontrolledPdbAttackAllowed: standard,
+    pdbSuppressionMode: standard ? "temporary_suppress" : "immediate_down",
+    allowDirectDescentFromInterplanetary: true,
+    capitalLossLocksPdbPosture: config.tier === "galactic",
+    cargoCapacityPolicy: "one_non_mobile_per_mobile",
+  };
+  for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {
+    if (result.corrections[key] === defaults[key]) Reflect.deleteProperty(result.corrections, key);
+  }
+  return result;
+}
+
+export function provinceConfigDiagnostics(config: RulesetConfig) {
+  const errors: { code: string; message: string }[] = [];
+  const add = (code: string, message: string) => errors.push({ code, message });
+  for (const key of ["provincialEvents", "galacticAtrocity"] as const) {
+    if (config.capabilities?.[key]) add("UNSUPPORTED_CAPABILITY", key + " cannot be enabled in province.");
+  }
+  if (config.visibility.undetectedOperativeVisibility === "hidden_from_opponent")
+    add("UNSUPPORTED_VISIBILITY_MODE", "Province cannot use hidden_from_opponent.");
+  if (!config.visibility.missionAssignmentsVisible)
+    add("UNSUPPORTED_MISSION_VISIBILITY", "Province requires missionAssignmentsVisible.");
+  const tables = config.tableOverrides;
+  for (let col = 0; col <= 10; col++) {
+    if (col < 10) {
+      const { active, inactive } = lookupBreakOffThresholds(col, tables);
+      if (active > inactive)
+        add("INVALID_BREAK_OFF", "operativeBreakOff active must be <= inactive at column " + col);
+    }
+    for (let die = 1; die <= 6; die++) {
+      try {
+        lookupMilitaryCrtCell(col, die, tables, "province_strict");
+      } catch (e) {
+        add("INVALID_MILITARY_CRT", "militaryCrt " + col + "/" + die + ": " + String(e));
+      }
+      if (col === 10) continue;
+      try {
+        const cell = lookupOperativeCrtCell(col, die, tables);
+        if (Math.max(cell.attackerWounds, cell.defenderWounds) > 10)
+          add("INVALID_OPERATIVE_CRT", "operativeCrt wounds exceed 10 at " + col + "/" + die);
+      } catch (e) {
+        add("INVALID_OPERATIVE_CRT", String(e));
+      }
+    }
+  }
+  for (const strength of [1, 2, 3, 5, 8, 12]) {
+    const squad = lookupSquadProfile(strength, false, tables);
+    if (
+      squad.endurance > 62 ||
+      squad.endurance < 0 ||
+      !Number.isSafeInteger(squad.combat) ||
+      squad.combat < 0 ||
+      BigInt(squad.combat) + 2n > BigInt(Number.MAX_SAFE_INTEGER)
+    )
+      add("INVALID_SQUAD", "Unsafe squad combat or endurance + 2 exceeds 64 at " + squad.tierKey);
+  }
+  return errors;
 }

@@ -1,4 +1,5 @@
 import type {
+  DecisionKind,
   DecisionSubmission,
   EventLogEntry,
   OpaqueSaveBlob,
@@ -48,6 +49,10 @@ export class LocalSeatClient<R extends Role> implements SeatClient<R> {
     return this.#host.submitDecision(this.#role, cmd);
   }
 
+  async focusHubTab(kind: DecisionKind): Promise<boolean> {
+    return this.#host.focusHubTab(this.#role, kind);
+  }
+
   async getEvents(afterSeq: number): Promise<readonly EventLogEntry[]> {
     return this.#host.getEventsForRole(this.#role, afterSeq);
   }
@@ -58,6 +63,14 @@ export class LocalSeatClient<R extends Role> implements SeatClient<R> {
 
   async undo(expected: ViewVersion<R>): Promise<SeatResult<R>> {
     return this.#host.undoForRole(this.#role, expected);
+  }
+
+  async rewindPhase(expected: ViewVersion<R>): Promise<SeatResult<R>> {
+    return this.#host.rewindPhaseForRole(this.#role, expected);
+  }
+
+  async getRetainedPlaybackWindow() {
+    return this.#host.getRetainedPlaybackWindowForRole(this.#role);
   }
 
   subscribe(listener: (update: ViewUpdate<R>) => void): () => void {

@@ -42,9 +42,11 @@ import {
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
 import { projectPromptContext, projectPrompts, type PromptProjectionOptions } from "./prompts.js";
+import type { ProvinceProjectionInput } from "./province.js";
 import type { ObservedState, ObservedTerminalOutcome } from "./types.js";
 
 export interface ProjectionOptions {
+  readonly aliasFn?: import("./military.js").AliasFn;
   readonly arrivalCatalog?: PromptProjectionOptions["arrivalCatalog"];
   readonly ruleset?: RulesetConfig;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
@@ -69,7 +71,10 @@ export function projectStateForSide(
   viewerRole: Role,
   options: ProjectionOptions = {},
 ): ObservedState {
-  const canSeeSecretBase = viewerRole === "insurgent" || state.secretBase.revealed;
+  const province = state.board?.province as ProvinceProjectionInput | undefined;
+  const hideLiveHq = viewerRole === "hegemony" && province?.hq?.mode === "relocatable_extension";
+  const secretBase = hideLiveHq ? { ...state.secretBase, revealed: false } : state.secretBase;
+  const canSeeSecretBase = viewerRole === "insurgent" || secretBase.revealed;
   const promptOpts: PromptProjectionOptions = {
     ...(options.arrivalCatalog ? { arrivalCatalog: options.arrivalCatalog } : {}),
     ...(options.barrierCommittedRoles !== undefined
@@ -112,7 +117,7 @@ export function projectStateForSide(
     eventCursor,
     state.turn,
     state.board,
-    state.secretBase,
+    secretBase,
     options.unitTemplatesById,
     state.revealGrants,
     options.ruleset?.variantFlags.keepMobileRevealed,
@@ -144,6 +149,7 @@ export function projectStateForSide(
   const planets =
     state.board !== undefined
       ? projectPlanets(state.board, viewerRole, {
+          ...(province && options.aliasFn && { aliasFn: options.aliasFn }),
           ...(options.ruleset !== undefined ? { ruleset: options.ruleset } : {}),
           ...(options.unitTemplatesById !== undefined
             ? { unitTemplatesById: options.unitTemplatesById }
@@ -179,6 +185,7 @@ export function projectStateForSide(
   const terminalOutcome: ObservedTerminalOutcome | undefined =
     state.board?.outcome !== null && state.board?.outcome !== undefined
       ? {
+          ...(state.board.province && provinceOutcome(state.board.outcome)),
           winner: state.board.outcome.winner,
           reason: state.board.outcome.reason,
           finalVp: {
@@ -199,7 +206,7 @@ export function projectStateForSide(
     pendingDecisions,
     visiblePrompts,
     knownSecretBaseLocationId: canSeeSecretBase ? state.secretBase.locationId : null,
-    secretBaseRevealed: state.secretBase.revealed,
+    secretBaseRevealed: secretBase.revealed,
     // Dropped from live Phase 1 observations so opponent private commands never leak via count.
     actionCount: 0,
     ...(turnContext !== undefined ? { turnContext } : {}),
@@ -261,3 +268,18 @@ export {
   type RevealGrantActiveOptions,
 };
 export * from "./types.js";
+export { projectProvinceSlice } from "./province.js";
+
+function provinceOutcome(outcome: NonNullable<StarSystemBoardState["outcome"]>) {
+  const { winningPredicateId, endedAtPhase, endedAtTurn, endedAtTurnSlot, endedAtActiveTurnRole,
+    terminalCapturedCountsByRole, terminalScoreContributions } = outcome;
+  return {
+    ...(winningPredicateId !== undefined && { winningPredicateId }),
+    ...(endedAtPhase !== undefined && { endedAtPhase }),
+    ...(endedAtTurn !== undefined && { endedAtTurn }),
+    ...(endedAtTurnSlot !== undefined && { endedAtTurnSlot }),
+    ...(endedAtActiveTurnRole !== undefined && { endedAtActiveTurnRole }),
+    ...(terminalCapturedCountsByRole && { terminalCapturedCountsByRole: { ...terminalCapturedCountsByRole } }),
+    ...(terminalScoreContributions && { terminalScoreContributions: { ...terminalScoreContributions } }),
+  };
+}

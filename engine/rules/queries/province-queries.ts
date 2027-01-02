@@ -1,3 +1,12 @@
+import { PDB_RAKING_COLUMN } from "./tables/pdb-space.js";
+import {
+  clampMilitaryColumnBigInt,
+  computeUnshiftedMilitaryColumnIndexBigInt,
+  lookupMilitaryCrtCell,
+  type MilitaryCrtProfile,
+} from "./tables/military-crt.js";
+import { computeMilitaryHyperjumpProfile, resolveHyperjumpRoll } from "./tables/hyperjump.js";
+import { DEFAULT_HQ_CONCEALMENT_MODIFIER, getHqCooldownConfig, getHqRelocationCost } from "./hq-config.js";
 /**
  * Pure, browser-safe & AI/UI-safe Tier 2 / Milestone 2A queries (RULES_SPEC_T2 §5.1).
  *
@@ -5,10 +14,16 @@
  * host RNG, `engine/rules/province/**`, `engine/rules/hq/**`, or any `node:*` module.
  */
 
-import type { SpaceRouteDef, StarSystemDef } from "../../core/campaign.js";
-import type { Preview } from "../../core/client.js";
-import type { HqMode } from "../../core/config.js";
 import type {
+  CharacterDef,
+  SpaceRouteDef,
+  StarSystemDef,
+  StatKey,
+} from "../../core/campaign.js";
+import type { Preview } from "../../core/client.js";
+import type { HqMode, RulesTier, RuleTableMap } from "../../core/config.js";
+import type {
+  CombatMode,
   EntityId,
   EnvironId,
   LoyaltyLevel,
@@ -18,11 +33,15 @@ import type {
   SystemId,
   UnitId,
 } from "../../core/ids.js";
+import type { ObservedConditionContext } from "../../core/observed-conditions.js";
+import { getEffectiveOperativeStat, type CombatStatModifier } from "../../core/operative-stats.js";
+import { evaluateOperativeTraits } from "../../core/trait-resolve.js";
 import {
   clampLoyalty,
   clampMilitaryColumn,
   fractionToPercentage,
   isLoyaltyLocked,
+  lookupSearchCell,
   lookupSearchTable,
   makeFraction,
   MILITARY_COLUMN_LABELS,
@@ -54,7 +73,10 @@ export interface HyperjumpPreviewInput {
   readonly fromSystemId: SystemId;
   readonly toSystemId: SystemId;
   readonly stackNavigationRatings: readonly number[];
-  readonly leaderNavigationBonus?: number;
+  readonly spaceLeaderPresent?: boolean;
+  readonly useConcealedNav2?: boolean;
+  readonly entryJumpDistance?: number;
+  readonly entryHazardModifier?: number;
   readonly exceptionalMovementModifier?: number;
   readonly isIndependentPersonalTransport?: boolean;
 }
@@ -64,99 +86,199 @@ export interface HyperjumpPreview {
   readonly path: readonly SystemId[];
   readonly totalDifficulty: number;
   readonly effectiveNavigation: number;
+  readonly outcomes: Readonly<Record<JumpOutcome, Fraction>>;
   readonly arrivalProbability: Fraction;
   readonly minorDriftProbability: Fraction;
   readonly deepDriftProbability: Fraction;
   readonly breakdown: CheckBreakdown;
 }
 
-function shortestWeightedRoute(
+export interface WeightedRouteResult {
+  readonly reachable: boolean;
+  readonly path: readonly SystemId[];
+  readonly totalJumpDistance: number;
+  readonly totalHazardModifier: number;
+  readonly totalDifficulty: number;
+  readonly exactDifficulty: bigint;
+  readonly hops: number;
+}
+
+/**
+ * Computes the shortest weighted hyperjump route over `spaceRoutes`
+ * minimizing `jumpDistance + (hazardModifier ?? 0)` (deterministic Dijkstra,
+ * tie-breaking by system declaration order).
+ */
+export function findShortestSpaceRoute(
   systems: readonly StarSystemDef[],
   fromSystemId: SystemId,
   toSystemId: SystemId,
-): { readonly reachable: boolean; readonly path: readonly SystemId[]; readonly totalDifficulty: number } {
-  const order = new Map<SystemId, number>();
-  const routes = new Map<SystemId, readonly SpaceRouteDef[]>();
-  systems.forEach((s, idx) => {
-    order.set(s.id, idx);
-    routes.set(s.id, s.spaceRoutes ?? []);
+): WeightedRouteResult {
+  const systemOrder = new Map<SystemId, number>();
+  const routesBySystem = new Map<SystemId, readonly SpaceRouteDef[]>();
+  systems.forEach((sys, idx) => {
+    systemOrder.set(sys.id, idx);
+    routesBySystem.set(sys.id, sys.spaceRoutes ?? []);
   });
-  if (!order.has(fromSystemId) || !order.has(toSystemId)) {
-    return { reachable: false, path: [], totalDifficulty: Infinity };
+
+  if (!systemOrder.has(fromSystemId) || !systemOrder.has(toSystemId)) {
+    return Object.freeze({
+      reachable: false,
+      path: Object.freeze([]),
+      totalJumpDistance: Infinity,
+      totalHazardModifier: 0,
+      exactDifficulty: 0n,
+      totalDifficulty: Infinity,
+      hops: 0,
+    });
   }
+
   if (fromSystemId === toSystemId) {
-    return { reachable: true, path: [fromSystemId], totalDifficulty: 0 };
+    return Object.freeze({
+      reachable: true,
+      path: Object.freeze([fromSystemId]),
+      totalJumpDistance: 0,
+      totalHazardModifier: 0,
+      exactDifficulty: 0n,
+      totalDifficulty: 0,
+      hops: 0,
+    });
   }
-  const dist = new Map<SystemId, number>([[fromSystemId, 0]]);
+
+  const dist = new Map<SystemId, bigint>();
+  const jumpDist = new Map<SystemId, bigint>();
+  const hazardDist = new Map<SystemId, bigint>();
   const prev = new Map<SystemId, SystemId>();
   const visited = new Set<SystemId>();
+
+  dist.set(fromSystemId, 0n);
+  jumpDist.set(fromSystemId, 0n);
+  hazardDist.set(fromSystemId, 0n);
+
   while (true) {
-    let best: SystemId | null = null;
-    let bestCost = Infinity;
-    let bestOrd = Infinity;
-    for (const [id, c] of dist.entries()) {
-      if (visited.has(id)) continue;
-      const o = order.get(id) ?? Infinity;
-      if (c < bestCost || (c === bestCost && o < bestOrd)) {
-        best = id;
-        bestCost = c;
-        bestOrd = o;
+    let bestNode: SystemId | null = null;
+    let bestCost: bigint | undefined;
+    let bestOrder = Infinity;
+
+    for (const [sysId, cost] of dist.entries()) {
+      if (visited.has(sysId)) continue;
+      const ord = systemOrder.get(sysId) ?? Infinity;
+      if (bestCost === undefined || cost < bestCost || (cost === bestCost && ord < bestOrder)) {
+        bestCost = cost;
+        bestNode = sysId;
+        bestOrder = ord;
       }
     }
-    if (best === null || best === toSystemId) break;
-    visited.add(best);
-    for (const edge of routes.get(best) ?? []) {
+
+    if (bestCost === undefined || bestNode === null || bestNode === toSystemId) {
+      break;
+    }
+
+    visited.add(bestNode);
+    const edges = routesBySystem.get(bestNode) ?? [];
+    for (const edge of edges) {
       if (visited.has(edge.toSystemId)) continue;
-      const w = Math.max(0, edge.jumpDistance + (edge.hazardModifier ?? 0));
-      const next = bestCost + w;
-      if (next < (dist.get(edge.toSystemId) ?? Infinity)) {
-        dist.set(edge.toSystemId, next);
-        prev.set(edge.toSystemId, best);
+      const edgeHazard = edge.hazardModifier ?? 0;
+      const edgeWeight = BigInt(edge.jumpDistance) + BigInt(edgeHazard);
+      const candidateCost = bestCost + edgeWeight;
+      const currentCost = dist.get(edge.toSystemId) ?? Infinity;
+      if (candidateCost < currentCost) {
+        dist.set(edge.toSystemId, candidateCost);
+        jumpDist.set(edge.toSystemId, (jumpDist.get(bestNode) ?? 0n) + BigInt(edge.jumpDistance));
+        hazardDist.set(edge.toSystemId, (hazardDist.get(bestNode) ?? 0n) + BigInt(edgeHazard));
+        prev.set(edge.toSystemId, bestNode);
       }
     }
   }
+
   if (!dist.has(toSystemId)) {
-    return { reachable: false, path: [], totalDifficulty: Infinity };
+    return Object.freeze({
+      reachable: false,
+      path: Object.freeze([]),
+      totalJumpDistance: Infinity,
+      totalHazardModifier: 0,
+      exactDifficulty: 0n,
+      totalDifficulty: Infinity,
+      hops: 0,
+    });
   }
+
   const path: SystemId[] = [];
-  let cur: SystemId | undefined = toSystemId;
-  while (cur !== undefined) {
-    path.push(cur);
-    cur = prev.get(cur);
+  let cursor: SystemId | undefined = toSystemId;
+  while (cursor !== undefined) {
+    path.push(cursor);
+    cursor = prev.get(cursor);
   }
   path.reverse();
-  return { reachable: true, path, totalDifficulty: dist.get(toSystemId) ?? 0 };
+
+  return Object.freeze({
+    reachable: true,
+    path: Object.freeze(path),
+    totalJumpDistance: Number(jumpDist.get(toSystemId)),
+    totalHazardModifier: Number(hazardDist.get(toSystemId)),
+    exactDifficulty: dist.get(toSystemId)!,
+    totalDifficulty: Number(dist.get(toSystemId)),
+    hops: Math.max(0, path.length - 1),
+  });
 }
+
+export interface HyperjumpCheckInput {
+  readonly stackNavigationRatings: readonly number[];
+  readonly routeDifficulty: number | bigint;
+  readonly spaceLeaderPresent?: boolean;
+  readonly useConcealedNav2?: boolean;
+  readonly exceptionalMovementModifier?: number;
+  readonly isIndependentPersonalTransport?: boolean;
+  readonly targetSystemId?: SystemId;
+}
+
+export function buildHyperjumpProfile(input: HyperjumpCheckInput) {
+  const military = computeMilitaryHyperjumpProfile(
+    input.stackNavigationRatings.map(spaceCombat => ({ spaceCombat })),
+    !!input.spaceLeaderPresent, !!input.useConcealedNav2 && !input.isIndependentPersonalTransport,
+  );
+  const stackSizePenalty = input.isIndependentPersonalTransport ? 0 : military.stackPenalty;
+  const navigation = BigInt(military.baseNav) - BigInt(stackSizePenalty) + BigInt(input.exceptionalMovementModifier ?? 0);
+  return {
+    minStackNavigation: military.baseNav, stackSizePenalty, effectiveNavigation: Number(navigation),
+    navigation, routeDifficulty: input.routeDifficulty, deficit: BigInt(input.routeDifficulty) - navigation,
+    targetSystemId: input.targetSystemId,
+  };
+}
+
+export type HyperjumpProfile = ReturnType<typeof buildHyperjumpProfile>;
+export const jumpOutcomes = {
+  "-": "arrived", "1": "minor_drift", "2": "deep_drift", "1D": "minor_drift_damage",
+  "2D": "deep_drift_damage", "2E": "deep_drift_disaster",
+} as const;
+export type JumpOutcome = (typeof jumpOutcomes)[keyof typeof jumpOutcomes];
 
 export function previewHyperjump(input: HyperjumpPreviewInput): Preview<HyperjumpPreview> {
   if (input.stackNavigationRatings.length === 0) {
     return { kind: "unknown", reason: "incomplete_draft" };
   }
-  const route = shortestWeightedRoute(input.systems, input.fromSystemId, input.toSystemId);
+  const route = findShortestSpaceRoute(input.systems, input.fromSystemId, input.toSystemId);
   if (!route.reachable) {
     return { kind: "unknown", reason: "not_applicable" };
   }
-  const minNav = Math.min(...input.stackNavigationRatings);
-  const sizePenalty = input.isIndependentPersonalTransport
-    ? 0
-    : Math.floor(Math.max(0, input.stackNavigationRatings.length - 3) / 4);
-  const leaderBonus = input.leaderNavigationBonus ?? 0;
+  const difficulty = route.exactDifficulty + BigInt(input.entryJumpDistance ?? 0) + BigInt(input.entryHazardModifier ?? 0);
+  const profile = buildHyperjumpProfile({ ...input, routeDifficulty: difficulty });
+  const { minStackNavigation: minNav, stackSizePenalty: sizePenalty, effectiveNavigation } = profile;
   const exMod = input.exceptionalMovementModifier ?? 0;
-  const effectiveNavigation = minNav - sizePenalty + leaderBonus + exMod;
-  const margin = effectiveNavigation - route.totalDifficulty;
-  const cleanMax = Math.max(0, Math.min(6, 3 + margin));
-  const minorMax = Math.max(cleanMax, Math.min(6, cleanMax + 2));
-
-  const arrivalProbability = makeFraction(cleanMax, 6);
-  const minorDriftProbability = makeFraction(minorMax - cleanMax, 6);
-  const deepDriftProbability = makeFraction(6 - minorMax, 6);
-
+  const counts: Record<JumpOutcome, number> = {
+    arrived: 0, minor_drift: 0, deep_drift: 0, minor_drift_damage: 0, deep_drift_damage: 0, deep_drift_disaster: 0,
+  };
+  for (let die = 1; die <= 6; die++) {
+    counts[jumpOutcomes[resolveHyperjumpRoll(difficulty, profile.navigation, die).cell]]++;
+  }
+  const outcomes = Object.fromEntries(Object.entries(counts).map(([key, n]) => [key, makeFraction(n, 6)])) as Record<JumpOutcome, Fraction>;
+  const arrivalProbability = outcomes.arrived;
+  const minorDriftProbability = makeFraction(counts.minor_drift + counts.minor_drift_damage, 6);
+  const deepDriftProbability = makeFraction(counts.deep_drift + counts.deep_drift_damage + counts.deep_drift_disaster, 6);
   const terms: Term[] = [
     { label: "Minimum stack navigation", delta: minNav },
-    { label: "Route difficulty (jump + hazard)", delta: -route.totalDifficulty },
+    { label: "Route difficulty (jump + hazard)", delta: -Number(difficulty) },
   ];
   if (sizePenalty > 0) terms.push({ label: "Stack size penalty", delta: -sizePenalty });
-  if (leaderBonus !== 0) terms.push({ label: "Leader navigation bonus", delta: leaderBonus });
   if (exMod !== 0) terms.push({ label: "Exceptional movement modifier", delta: exMod });
 
   return {
@@ -164,7 +286,8 @@ export function previewHyperjump(input: HyperjumpPreviewInput): Preview<Hyperjum
     value: Object.freeze({
       reachable: true,
       path: Object.freeze(route.path),
-      totalDifficulty: route.totalDifficulty,
+      totalDifficulty: Number(difficulty),
+      outcomes,
       effectiveNavigation,
       arrivalProbability,
       minorDriftProbability,
@@ -173,7 +296,7 @@ export function previewHyperjump(input: HyperjumpPreviewInput): Preview<Hyperjum
         title: "Hyperjump Navigation Check",
         baseLabel: `${input.fromSystemId} -> ${input.toSystemId}`,
         terms: Object.freeze(terms),
-        finalColumnOrTarget: `Arrive <= ${cleanMax}, Minor Drift <= ${minorMax}, Deep Drift > ${minorMax}`,
+        finalColumnOrTarget: profile.deficit < 0n ? "Automatic arrival" : "Roll d6 + " + profile.deficit,
         probability: arrivalProbability,
         percentage: fractionToPercentage(arrivalProbability),
         notes: Object.freeze([`Route hops: ${Math.max(0, route.path.length - 1)}`]),
@@ -214,7 +337,7 @@ export function previewOrbitalInterception(
   } else if (input.alreadyActiveInterceptionStack) {
     legal = false;
     reason = "Voluntary reinforcement of an active interception stack is prohibited.";
-  } else if (input.eligibleInterceptorUnitIds.length === 0) {
+  } else if (input.eligibleInterceptorUnitIds.length === 0 || input.totalInterceptorStrength < 1) {
     legal = false;
     reason = "No eligible uncommitted interceptors in orbit.";
   }
@@ -248,17 +371,31 @@ export function previewOrbitalInterception(
   };
 }
 
+function sumBigIntComponents(values: readonly (number | bigint)[]): bigint {
+  let total = 0n;
+  for (const v of values) {
+    total += BigInt(v);
+  }
+  return total;
+}
+
 // --- 3. previewSpaceCombat ---
 
 export interface SpaceCombatPreviewInput {
-  readonly attackerSpaceStrength: number;
-  readonly defenderSpaceStrength: number;
-  readonly attackerSpaceLeadership: number;
-  readonly defenderSpaceLeadership: number;
+  readonly determinedAssault?: boolean;
+  readonly largeBattleCasualtyScaling?: boolean;
+  readonly attackerSpaceStrength?: number | bigint;
+  readonly defenderSpaceStrength?: number | bigint;
+  readonly attackerUnitStrengths?: readonly (number | bigint)[];
+  readonly defenderUnitStrengths?: readonly (number | bigint)[];
+  readonly attackerSpaceLeadership: number | bigint;
+  readonly defenderSpaceLeadership: number | bigint;
   readonly attackerPosture?: "standard" | "press" | "evasive" | "withdraw";
   readonly defenderPosture?: "standard" | "press" | "evasive" | "withdraw";
   readonly extraColumnShift?: number;
   readonly concealedEnemyUnits?: boolean;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly crtProfile?: MilitaryCrtProfile;
 }
 
 export interface SpaceCombatPreview {
@@ -275,18 +412,26 @@ export function previewSpaceCombat(
   if (input.concealedEnemyUnits) {
     return { kind: "unknown", reason: "concealed_enemy_units" };
   }
-  if (input.attackerSpaceStrength <= 0 || input.defenderSpaceStrength <= 0) {
+  const attBig =
+    input.attackerUnitStrengths !== undefined
+      ? sumBigIntComponents(input.attackerUnitStrengths)
+      : BigInt(input.attackerSpaceStrength ?? 0);
+  const defBig =
+    input.defenderUnitStrengths !== undefined
+      ? sumBigIntComponents(input.defenderUnitStrengths)
+      : BigInt(input.defenderSpaceStrength ?? 0);
+  if (attBig <= 0n || defBig <= 0n) {
     return { kind: "unknown", reason: "incomplete_draft" };
   }
 
-  const baseCol = militaryOddsBaseColumn(input.attackerSpaceStrength, input.defenderSpaceStrength);
+  const baseCol = computeUnshiftedMilitaryColumnIndexBigInt(attBig, defBig);
   const terms: Term[] = [];
-  let shift = 0;
+  let shift = input.determinedAssault ? -2 : 0;
+  if (input.determinedAssault) terms.push({ label: "Determined assault", delta: -2 });
 
-  const leadDiff = input.attackerSpaceLeadership - input.defenderSpaceLeadership;
-  if (leadDiff !== 0) {
-    shift += leadDiff;
-    terms.push({ label: "Space leadership differential", delta: leadDiff });
+  const leadDiff = BigInt(input.attackerSpaceLeadership) - BigInt(input.defenderSpaceLeadership);
+  if (leadDiff !== 0n) {
+    terms.push({ label: "Space leadership differential", delta: Number(leadDiff) });
   }
   if (input.attackerPosture === "press") {
     shift += 1;
@@ -304,9 +449,20 @@ export function previewSpaceCombat(
     terms.push({ label: "Extra column shift", delta: input.extraColumnShift });
   }
 
-  const finalCol = clampMilitaryColumn(baseCol + shift);
-  const atkLosses = MILITARY_CRT.map((row) => row[finalCol]![0]);
-  const defLosses = MILITARY_CRT.map((row) => row[finalCol]![1]);
+  const finalCol = clampMilitaryColumnBigInt(BigInt(baseCol) + leadDiff + BigInt(shift));
+  const multiplier = provinceLossMultiplier(
+    attBig + defBig,
+    input.largeBattleCasualtyScaling,
+    input.determinedAssault,
+  );
+  const profile: MilitaryCrtProfile = input.crtProfile ?? "province_strict";
+  const atkLosses: number[] = [];
+  const defLosses: number[] = [];
+  for (let die = 1; die <= 6; die += 1) {
+    const cell = lookupMilitaryCrtCell(finalCol, die, input.tableOverrides, profile);
+    atkLosses.push(cell.attackerLoss * multiplier);
+    defLosses.push(cell.defenderLoss * multiplier);
+  }
   const attackerLossRange: readonly [number, number] = [Math.min(...atkLosses), Math.max(...atkLosses)];
   const defenderLossRange: readonly [number, number] = [Math.min(...defLosses), Math.max(...defLosses)];
 
@@ -319,7 +475,7 @@ export function previewSpaceCombat(
       defenderLossRange,
       breakdown: Object.freeze({
         title: "Space Combat Odds",
-        baseLabel: `${input.attackerSpaceStrength}:${input.defenderSpaceStrength} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
+        baseLabel: `${attBig}:${defBig} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
         terms: Object.freeze(terms),
         finalColumnOrTarget: MILITARY_COLUMN_LABELS[finalCol]!,
         notes: Object.freeze([
@@ -333,9 +489,12 @@ export function previewSpaceCombat(
 // --- 4. previewRakingFire ---
 
 export interface RakingFirePreviewInput {
-  readonly firerStrength: number;
-  readonly targetStrength: number;
+  readonly pdbLevel: 1 | 2;
+  readonly targetStrength?: number | bigint;
+  readonly targetUnitStrengths?: readonly (number | bigint)[];
   readonly extraColumnShift?: number;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly crtProfile?: MilitaryCrtProfile;
 }
 
 export interface RakingFirePreview {
@@ -347,12 +506,21 @@ export interface RakingFirePreview {
 }
 
 export function previewRakingFire(input: RakingFirePreviewInput): Preview<RakingFirePreview> {
-  if (input.firerStrength <= 0 || input.targetStrength <= 0) {
+  const targetBig =
+    input.targetUnitStrengths !== undefined
+      ? sumBigIntComponents(input.targetUnitStrengths)
+      : BigInt(input.targetStrength ?? 0);
+  if (targetBig <= 0n) {
     return { kind: "unknown", reason: "incomplete_draft" };
   }
-  const baseCol = militaryOddsBaseColumn(input.firerStrength, input.targetStrength);
+  const baseCol = PDB_RAKING_COLUMN[input.pdbLevel];
   const finalCol = clampMilitaryColumn(baseCol + (input.extraColumnShift ?? 0));
-  const targetLosses = MILITARY_CRT.map((row) => row[finalCol]![1]);
+  const profile: MilitaryCrtProfile = input.crtProfile ?? "province_strict";
+  const targetLosses: number[] = [];
+  for (let die = 1; die <= 6; die += 1) {
+    const cell = lookupMilitaryCrtCell(finalCol, die, input.tableOverrides, profile);
+    targetLosses.push(cell.defenderLoss);
+  }
   const targetLossRange: readonly [number, number] = [
     Math.min(...targetLosses),
     Math.max(...targetLosses),
@@ -367,7 +535,7 @@ export function previewRakingFire(input: RakingFirePreviewInput): Preview<Raking
       survivorsContinueMovement: true,
       breakdown: Object.freeze({
         title: "One-Sided Raking Fire",
-        baseLabel: `${input.firerStrength}:${input.targetStrength} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
+        baseLabel: `PDB level ${input.pdbLevel} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
         terms: Object.freeze(
           input.extraColumnShift ? [{ label: "Column shift", delta: input.extraColumnShift }] : [],
         ),
@@ -391,7 +559,7 @@ export interface OrbitalLandingPreview {
   readonly totalLandingUnits: number;
   readonly requiredBlockedCount: number;
   readonly guaranteedLandedCount: number;
-  readonly moverSelectsBlockedUnits: true;
+  readonly requiresPriorityOrder: boolean;
   readonly breakdown: CheckBreakdown;
 }
 
@@ -417,16 +585,16 @@ export function previewOrbitalLanding(
       totalLandingUnits: distinctIds.length,
       requiredBlockedCount,
       guaranteedLandedCount,
-      moverSelectsBlockedUnits: true,
+      requiresPriorityOrder: requiredBlockedCount > 0 && distinctIds.length > 1,
       breakdown: Object.freeze({
         title: "Orbital Surface Landing & 1-for-1 Blockade",
         baseLabel: `${distinctIds.length} landing unit(s)`,
         terms: Object.freeze([
           { label: "Opposing orbital blockers (1-for-1)", delta: -requiredBlockedCount },
         ]),
-        finalColumnOrTarget: `${guaranteedLandedCount} land, ${requiredBlockedCount} blocked (mover chooses)`,
+        finalColumnOrTarget: `${guaranteedLandedCount} land, ${requiredBlockedCount} blocked at most`,
         notes: Object.freeze([
-          "Mover selects which units are blocked under 1-for-1 orbital blockade.",
+          "Rank all movers. Blocking applies from the end of the order.",
         ]),
       }),
     }),
@@ -435,14 +603,25 @@ export function previewOrbitalLanding(
 
 // --- 6. previewDeterminedAssault ---
 
+export function provinceLossMultiplier(total: bigint, largeBattle = false, assault = false) {
+  const scale = !largeBattle ? 1 : total >= 40n ? 3 : total >= 20n ? 2 : 1;
+  return scale * (assault ? 2 : 1);
+}
+
 export interface DeterminedAssaultPreviewInput {
+  readonly largeBattleCasualtyScaling?: boolean;
   readonly declarerRole: Role;
   readonly attackerRole: Role;
-  readonly attackingUnitStrengths: readonly number[];
-  readonly defenderStrength: number;
+  readonly attackingUnitStrengths: readonly (number | bigint)[];
+  readonly defenderStrength?: number | bigint;
+  readonly defenderUnitStrengths?: readonly (number | bigint)[];
   readonly targetIsPdb: boolean;
-  readonly leaderDifferential?: number;
+  readonly leaderDifferential?: number | bigint;
+  readonly attackerLeadership?: number | bigint;
+  readonly defenderLeadership?: number | bigint;
   readonly extraColumnShift?: number;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly crtProfile?: MilitaryCrtProfile;
 }
 
 export interface DeterminedAssaultPreview {
@@ -469,12 +648,17 @@ export function previewDeterminedAssault(
   } else if (input.attackingUnitStrengths.length === 0) {
     eligible = false;
     ineligibilityReason = "No participating attacking units.";
-  } else if (input.attackingUnitStrengths.some((s) => s < 3)) {
+  } else if (input.attackingUnitStrengths.some((s) => BigInt(s) < 3n)) {
     eligible = false;
     ineligibilityReason = "Every participating attacking unit must have strength >= 3.";
   }
 
-  if (!eligible || input.defenderStrength <= 0) {
+  const defBig =
+    input.defenderUnitStrengths !== undefined
+      ? sumBigIntComponents(input.defenderUnitStrengths)
+      : BigInt(input.defenderStrength ?? 0);
+
+  if (!eligible || defBig <= 0n) {
     return {
       kind: "exact",
       value: Object.freeze({
@@ -495,16 +679,30 @@ export function previewDeterminedAssault(
     };
   }
 
-  const attackerStrength = input.attackingUnitStrengths.reduce((a, b) => a + b, 0);
-  const baseCol = militaryOddsBaseColumn(attackerStrength, input.defenderStrength);
-  const lead = input.leaderDifferential ?? 0;
+  const attackerStrength = sumBigIntComponents(input.attackingUnitStrengths);
+  const baseCol = computeUnshiftedMilitaryColumnIndexBigInt(attackerStrength, defBig);
+  const leadBig =
+    input.leaderDifferential !== undefined
+      ? BigInt(input.leaderDifferential)
+      : BigInt(input.attackerLeadership ?? 0) - BigInt(input.defenderLeadership ?? 0);
   const extra = input.extraColumnShift ?? 0;
-  const finalCol = clampMilitaryColumn(baseCol + 2 + lead + extra);
-  const atkLosses = MILITARY_CRT.map((row) => row[finalCol]![0] * 2);
-  const defLosses = MILITARY_CRT.map((row) => row[finalCol]![1] * 2);
+  const finalCol = clampMilitaryColumnBigInt(BigInt(baseCol) - 2n + leadBig + BigInt(extra));
+  const multiplier = provinceLossMultiplier(
+    attackerStrength + defBig,
+    input.largeBattleCasualtyScaling,
+    true,
+  );
+  const profile: MilitaryCrtProfile = input.crtProfile ?? "province_strict";
+  const atkLosses: number[] = [];
+  const defLosses: number[] = [];
+  for (let die = 1; die <= 6; die += 1) {
+    const cell = lookupMilitaryCrtCell(finalCol, die, input.tableOverrides, profile);
+    atkLosses.push(cell.attackerLoss * multiplier);
+    defLosses.push(cell.defenderLoss * multiplier);
+  }
 
-  const terms: Term[] = [{ label: "Determined Assault favorable shift", delta: 2 }];
-  if (lead !== 0) terms.push({ label: "Leadership differential", delta: lead });
+  const terms: Term[] = [{ label: "Determined Assault shift", delta: -2 }];
+  if (leadBig !== 0n) terms.push({ label: "Leadership differential", delta: Number(leadBig) });
   if (extra !== 0) terms.push({ label: "Extra column shift", delta: extra });
 
   return {
@@ -517,12 +715,12 @@ export function previewDeterminedAssault(
       doubledAttackerLossRange: Object.freeze([Math.min(...atkLosses), Math.max(...atkLosses)] as const),
       doubledDefenderLossRange: Object.freeze([Math.min(...defLosses), Math.max(...defLosses)] as const),
       breakdown: Object.freeze({
-        title: "Determined Assault (+2 Shift, 2x Losses Both Sides)",
-        baseLabel: `${attackerStrength}:${input.defenderStrength} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
+        title: `Determined Assault (-2 Shift, ${multiplier}x Losses Both Sides)`,
+        baseLabel: `${attackerStrength}:${defBig} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
         terms: Object.freeze(terms),
         finalColumnOrTarget: MILITARY_COLUMN_LABELS[finalCol]!,
         notes: Object.freeze([
-          "All participating attacking units have strength >= 3; PDB targets excluded; losses doubled for BOTH sides.",
+          `All participating attacking units have strength >= 3; PDB targets excluded; losses scaled ${multiplier}x for BOTH sides.`,
         ]),
       }),
     }),
@@ -531,7 +729,27 @@ export function previewDeterminedAssault(
 
 // --- 7. previewDominoCascade ---
 
+export type DominoTriggerFamily =
+  | "diplomacy_or_coup_shift_gte_2"
+  | "rebellion_start_or_stop"
+  | "insurgent_control_acquired";
+
+export type DominoDirection = "toward_insurgent" | "toward_hegemony";
+
+export interface DominoTriggerEvent {
+  readonly family: DominoTriggerFamily;
+  readonly sourcePlanetId: PlanetId;
+  readonly direction: DominoDirection;
+  /** For Family 1 (`diplomacy_or_coup_shift_gte_2`), the loyalty shift magnitude (must be >= 2). */
+  readonly shiftMagnitude?: number;
+  /** Marks a queued rebellion trigger. */
+  readonly isSecondaryCascade?: boolean;
+}
+
 export interface DominoPreviewPlanet {
+  readonly systemId?: SystemId;
+  readonly isCentralSeat?: boolean;
+  readonly provinceId?: EntityId;
   readonly planetId: PlanetId;
   readonly loyalty: LoyaltyLevel;
   readonly controlState: PlanetControlState;
@@ -539,17 +757,209 @@ export interface DominoPreviewPlanet {
   readonly starFaringPopulations: readonly EntityId[];
 }
 
-export interface DominoCascadePreviewInput {
-  readonly family:
-    | "diplomacy_or_coup_shift_gte_2"
-    | "rebellion_start_or_stop"
-    | "insurgent_control_acquired";
-  readonly sourcePlanetId: PlanetId;
-  readonly direction: "toward_insurgent" | "toward_hegemony";
-  readonly shiftMagnitude?: number;
+export type DominoQuotaSource = "system" | { readonly populationId: EntityId };
+export interface DominoContext {
+  readonly rebellionPropagationEligibility?: boolean;
+  readonly selections?: readonly { readonly planetId: PlanetId; readonly quotaSource: DominoQuotaSource }[];
   readonly planets: readonly DominoPreviewPlanet[];
+  /**
+   * Maps each star-faring population ID to its homeworld planet IDs.
+   * Homeworld exception: a population's homeworld is NOT shifted by domino originating
+   * from a colony world (propagates outward from homeworlds or between non-homeworld peers,
+   * and provincial capitals are protected against standard domino shifts).
+   */
   readonly populationHomeworlds: Readonly<Record<EntityId, readonly PlanetId[]>>;
 }
+
+export interface DominoShiftEntry {
+  readonly targetPlanetId: PlanetId;
+  readonly sharedPopulations: readonly EntityId[];
+  readonly beforeLoyalty: LoyaltyLevel;
+  readonly afterLoyalty: LoyaltyLevel;
+  readonly quotaSource: DominoQuotaSource;
+  readonly delta: number;
+  readonly wave: number;
+  readonly sourcePlanetId: PlanetId;
+}
+
+export interface DominoSkippedEntry {
+  readonly planetId: PlanetId;
+  readonly reason:
+    | "source_planet"
+    | "loyalty_locked"
+    | "provincial_capital_protected"
+    | "population_homeworld_exception"
+    | "no_shared_population"
+    | "already_targeted_deduplicated"
+    | "quota_exhausted"
+    | "already_at_extreme";
+}
+
+export interface DominoCascadeResult {
+  readonly triggered: boolean;
+  readonly triggerRejectedReason: string | null;
+  readonly shifts: readonly DominoShiftEntry[];
+  readonly skipped: readonly DominoSkippedEntry[];
+  readonly delayedSecondaryTriggers: readonly DominoTriggerEvent[];
+}
+
+export function evaluateDominoCascade(
+  trigger: DominoTriggerEvent,
+  context: DominoContext,
+): DominoCascadeResult {
+  if (
+    trigger.family === "diplomacy_or_coup_shift_gte_2" &&
+    (trigger.shiftMagnitude === undefined || trigger.shiftMagnitude < 2)
+  ) {
+    return Object.freeze({
+      triggered: false,
+      triggerRejectedReason: "Diplomacy/Coup domino requires a single qualifying shift of >= 2 spaces.",
+      shifts: Object.freeze([]),
+      skipped: Object.freeze([]),
+      delayedSecondaryTriggers: Object.freeze([]),
+    });
+  }
+
+  const sourcePlanet = context.planets.find((p) => p.planetId === trigger.sourcePlanetId);
+  if (sourcePlanet === undefined) {
+    return Object.freeze({
+      triggered: false,
+      triggerRejectedReason: "Unknown source planet.",
+      shifts: Object.freeze([]),
+      skipped: Object.freeze([]),
+      delayedSecondaryTriggers: Object.freeze([]),
+    });
+  }
+
+  const sourcePops = new Set<EntityId>(sourcePlanet.starFaringPopulations);
+  const sign = trigger.direction === "toward_insurgent" ? -1 : 1;
+  const shifts: DominoShiftEntry[] = [];
+  const skipped: DominoSkippedEntry[] = [];
+  const delayedSecondaryTriggers: DominoTriggerEvent[] = [];
+  const targetedSet = new Set<PlanetId>([sourcePlanet.planetId]);
+
+  const f1 = trigger.family === "diplomacy_or_coup_shift_gte_2";
+  const f3 = trigger.family === "insurgent_control_acquired";
+  const quotas = new Map<string, number>();
+  for (const pop of sourcePops) {
+    const home = Object.hasOwn(context.populationHomeworlds, pop) && context.populationHomeworlds[pop]?.includes(sourcePlanet.planetId);
+    quotas.set(pop, home ? Infinity : f1 ? 1 : 2);
+  }
+  let systemRemaining = f1 ? 1 : Infinity;
+  const byId = new Map(context.planets.map(x => [x.planetId, x]));
+  const selections = context.selections ?? context.planets.map(x => ({ planetId: x.planetId, quotaSource: undefined }));
+  for (const selection of selections) {
+    const candidate = byId.get(selection.planetId);
+    if (!candidate) continue;
+    const sameSystem = sourcePlanet.systemId !== undefined && candidate.systemId === sourcePlanet.systemId;
+    if (candidate.planetId === sourcePlanet.planetId) {
+      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "source_planet" }));
+      continue;
+    }
+
+    const sharedAll = candidate.starFaringPopulations.filter((pop) => sourcePops.has(pop));
+    if (!sameSystem && sharedAll.length === 0) {
+      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "no_shared_population" }));
+      continue;
+    }
+
+    if (targetedSet.has(candidate.planetId)) {
+      skipped.push(
+        Object.freeze({ planetId: candidate.planetId, reason: "already_targeted_deduplicated" }),
+      );
+      continue;
+    }
+
+    // Provincial capital protection
+    if ((candidate.isProvincialCapital || candidate.isCentralSeat) && !sourcePlanet.isProvincialCapital && !sourcePlanet.isCentralSeat) {
+      skipped.push(
+        Object.freeze({ planetId: candidate.planetId, reason: "provincial_capital_protected" }),
+      );
+      continue;
+    }
+
+    // Loyalty locked on rebellion / insurgent_controlled planets
+    if (isLoyaltyLocked(candidate.controlState) || (sign < 0 ? candidate.loyalty === 2 : candidate.loyalty <= (f1 ? -1 : -2))) {
+      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "loyalty_locked" }));
+      continue;
+    }
+
+    // Homeworld exception: if candidate is a homeworld for a shared population,
+    // a colony (non-homeworld) source does not domino-shift that population's homeworld.
+    const qualifyingPops = sharedAll.filter((pop) => {
+      const homeworlds = Object.hasOwn(context.populationHomeworlds, pop)
+        ? (context.populationHomeworlds[pop] ?? [])
+        : [];
+      const candidateIsHomeworld = homeworlds.includes(candidate.planetId);
+      const sourceIsHomeworld = homeworlds.includes(sourcePlanet.planetId);
+      if ((candidateIsHomeworld && !(f3 && sourceIsHomeworld)) ||
+          (!(f3 && sourceIsHomeworld) && candidate.provinceId !== sourcePlanet.provinceId)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (!sameSystem && qualifyingPops.length === 0) {
+      skipped.push(
+        Object.freeze({ planetId: candidate.planetId, reason: "population_homeworld_exception" }),
+      );
+      continue;
+    }
+
+    const requested = selection.quotaSource;
+    const population = qualifyingPops.find(id => (quotas.get(id) ?? 0) > 0 &&
+      (requested === undefined || (requested !== "system" && requested.populationId === id)));
+    const system = sameSystem && systemRemaining > 0 && (!requested || requested === "system");
+    if (!system && population === undefined) {
+      skipped.push({ planetId: candidate.planetId, reason: "quota_exhausted" });
+      continue;
+    }
+    const afterLoyalty = clampLoyalty(candidate.loyalty + sign);
+    const startsRebellion = sign < 0 && candidate.loyalty === -2 &&
+      (f3 || (!f1 && context.rebellionPropagationEligibility === true));
+    if (!startsRebellion && afterLoyalty === candidate.loyalty) {
+      skipped.push({ planetId: candidate.planetId, reason: "already_at_extreme" });
+      continue;
+    }
+    if (system) systemRemaining--;
+    else quotas.set(population!, quotas.get(population!)! - 1);
+    // Deduplicated: at most 1 shift per target planet regardless of how many populations match
+    targetedSet.add(candidate.planetId);
+    shifts.push(
+      Object.freeze({
+        targetPlanetId: candidate.planetId,
+        sharedPopulations: Object.freeze(qualifyingPops),
+        beforeLoyalty: candidate.loyalty,
+        afterLoyalty,
+        quotaSource: system ? "system" : { populationId: population! },
+        delta: afterLoyalty - candidate.loyalty,
+        wave: trigger.isSecondaryCascade === true ? 2 : 1,
+        sourcePlanetId: sourcePlanet.planetId,
+      }),
+    );
+
+    if (startsRebellion) {
+      delayedSecondaryTriggers.push(
+        Object.freeze({
+          family: "rebellion_start_or_stop",
+          sourcePlanetId: candidate.planetId,
+          direction: trigger.direction,
+          isSecondaryCascade: true,
+        }),
+      );
+    }
+  }
+
+  return Object.freeze({
+    triggered: true,
+    triggerRejectedReason: null,
+    shifts: Object.freeze(shifts),
+    skipped: Object.freeze(skipped),
+    delayedSecondaryTriggers: Object.freeze(delayedSecondaryTriggers),
+  });
+}
+
+export interface DominoCascadePreviewInput extends DominoContext, DominoTriggerEvent {}
 
 export interface DominoCascadePreview {
   readonly triggered: boolean;
@@ -587,52 +997,11 @@ export function previewDominoCascade(
     };
   }
 
-  const source = input.planets.find((p) => p.planetId === input.sourcePlanetId);
-  if (source === undefined || source.starFaringPopulations.length === 0) {
-    return { kind: "unknown", reason: "not_applicable" };
-  }
-  const sourcePops = new Set<EntityId>(source.starFaringPopulations);
-  const sign = input.direction === "toward_insurgent" ? -1 : 1;
-  const affected: {
-    readonly planetId: PlanetId;
-    readonly beforeLoyalty: LoyaltyLevel;
-    readonly afterLoyalty: LoyaltyLevel;
-    readonly sharedPopulations: readonly EntityId[];
-  }[] = [];
-  const protectedIds: PlanetId[] = [];
-  const seen = new Set<PlanetId>([source.planetId]);
-
-  for (const p of input.planets) {
-    if (seen.has(p.planetId)) continue;
-    const shared = p.starFaringPopulations.filter((pop) => sourcePops.has(pop));
-    if (shared.length === 0) continue;
-    if (p.isProvincialCapital || isLoyaltyLocked(p.controlState)) {
-      protectedIds.push(p.planetId);
-      continue;
-    }
-    const qualifying = shared.filter((pop) => {
-      const hws = Object.hasOwn(input.populationHomeworlds, pop)
-        ? (input.populationHomeworlds[pop] ?? [])
-        : [];
-      return !(hws.includes(p.planetId) && !hws.includes(source.planetId));
-    });
-    if (qualifying.length === 0) {
-      protectedIds.push(p.planetId);
-      continue;
-    }
-    const afterLoyalty = clampLoyalty(p.loyalty + sign);
-    if (afterLoyalty === p.loyalty) continue;
-    seen.add(p.planetId);
-    affected.push(
-      Object.freeze({
-        planetId: p.planetId,
-        beforeLoyalty: p.loyalty,
-        afterLoyalty,
-        sharedPopulations: Object.freeze(qualifying),
-      }),
-    );
-  }
-
+  const result = evaluateDominoCascade(input, input);
+  if (!result.triggered) return { kind: "unknown", reason: "not_applicable" };
+  const affected = result.shifts.map(x => ({ planetId: x.targetPlanetId, beforeLoyalty: x.beforeLoyalty,
+    afterLoyalty: x.afterLoyalty, sharedPopulations: x.sharedPopulations }));
+  const protectedIds = result.skipped.filter(x => x.reason !== "source_planet").map(x => x.planetId);
   return {
     kind: "exact",
     value: Object.freeze({
@@ -656,6 +1025,9 @@ export function previewDominoCascade(
 // --- 8. previewRepairCheck ---
 
 export interface RepairCheckPreviewInput {
+  readonly autoRepairAllStacked?: boolean;
+  readonly itemAlreadyAttemptedThisPhase?: boolean;
+  readonly repairerAttemptsThisPhase?: number;
   readonly itemKind: "possession" | "transport";
   readonly damaged: boolean;
   readonly nonRepairable: boolean;
@@ -677,8 +1049,9 @@ export function previewRepairCheck(
   input: RepairCheckPreviewInput,
 ): Preview<RepairCheckPreview> {
   const checkStat = input.itemKind === "transport" ? "navigation" : "intelligence";
-  if (!input.damaged || input.nonRepairable) {
-    const reason = !input.damaged ? "Item is not damaged." : "Item is non-repairable.";
+  if (!input.damaged || input.nonRepairable || input.itemAlreadyAttemptedThisPhase ||
+      (!input.autoRepairAllStacked && (input.repairerAttemptsThisPhase ?? 0) >= 1)) {
+    const reason = !input.damaged ? "Item is not damaged." : input.nonRepairable ? "Item is non-repairable." : "Repair limit reached.";
     return {
       kind: "exact",
       value: Object.freeze({
@@ -700,13 +1073,12 @@ export function previewRepairCheck(
   }
 
   const baseStat = checkStat === "navigation" ? input.repairerNavigation : input.repairerIntelligence;
-  const eliteBonus = input.repairerIsElite ? 1 : 0;
+
   const traitBonus = input.traitBonus ?? 0;
-  const targetNumber = Math.max(0, Math.min(6, baseStat + eliteBonus + traitBonus));
+  const targetNumber = input.autoRepairAllStacked ? 6 : Math.max(0, Math.min(6, baseStat + traitBonus));
   const successProbability = makeFraction(targetNumber, 6);
 
   const terms: Term[] = [{ label: `Repairer ${checkStat}`, delta: baseStat }];
-  if (eliteBonus > 0) terms.push({ label: "Elite repairer bonus", delta: eliteBonus });
   if (traitBonus !== 0) terms.push({ label: "Trait modifier", delta: traitBonus });
 
   return {
@@ -720,7 +1092,7 @@ export function previewRepairCheck(
         title: "Possession / Transport Repair Check",
         baseLabel: `${input.itemKind} (${checkStat})`,
         terms: Object.freeze(terms),
-        finalColumnOrTarget: `Roll <= ${targetNumber} on d6`,
+        finalColumnOrTarget: input.autoRepairAllStacked ? "Automatic repair" : `Roll <= ${targetNumber} on d6`,
         probability: successProbability,
         percentage: fractionToPercentage(successProbability),
         notes: Object.freeze(["Executed strictly at start of Mission Phase."]),
@@ -765,12 +1137,10 @@ export function previewHqRelocation(
   if (input.viewerRole !== "insurgent") {
     return { kind: "unknown", reason: "not_applicable" };
   }
-  const cost = input.tier === "province" ? 2 : 4;
+  const cost = getHqRelocationCost(input.tier);
   const currencyLabel = input.tier === "province" ? "FP" : "RP";
-  const cooldownOnSuccessPlayerTurns =
-    input.hqRelocationCooldownPlayerTurns ?? (input.tier === "province" ? 4 : 8);
-  const cooldownOnInterruptPlayerTurns =
-    input.hqRelocationInterruptionCooldownPlayerTurns ?? (input.tier === "province" ? 2 : 4);
+  const { normalCooldown: cooldownOnSuccessPlayerTurns, interruptedCooldown: cooldownOnInterruptPlayerTurns } =
+    getHqCooldownConfig(input.tier, input);
 
   const reasons: string[] = [];
   if (input.hqMode !== "relocatable_extension") reasons.push("hqMode is not relocatable_extension.");
@@ -819,14 +1189,23 @@ export function previewHqRelocation(
 
 // --- 10. previewHqDisclosure ---
 
-export interface HqDisclosurePreviewInput {
+type Encounter = { readonly kind: "undetected" | "detected_undamaged" | "detected_damaged" | "destroyed" };
+
+export type HqDisclosurePreviewInput = {
   readonly viewerRole: Role;
   readonly hqMode: HqMode;
   readonly wasPreviouslyRevealed: boolean;
-  readonly departureDetected: boolean;
-  readonly arrivalDetected: boolean;
+} & ({
+  readonly kind: "relocation";
+  readonly departureOutcome: Encounter;
+  readonly arrivalOutcome?: Encounter;
+  readonly courierOutcome: "undamaged" | "damaged" | "destroyed_at_departure" | "destroyed_at_arrival";
   readonly destinationRecheckPassed: boolean;
-}
+} | {
+  readonly kind: "pdb_change";
+  readonly atHqPlanet: boolean;
+  readonly operation: "place_up" | "raise_level" | "reduce_level";
+});
 
 export interface HqDisclosurePreview {
   readonly resultingHqRevealed: boolean;
@@ -841,33 +1220,33 @@ export interface HqDisclosurePreview {
 export function previewHqDisclosure(
   input: HqDisclosurePreviewInput,
 ): Preview<HqDisclosurePreview> {
-  // Exact 2x4 disclosure matrix preview uses private `wasPreviouslyRevealed` — Insurgent-only
-  if (input.viewerRole !== "insurgent" || input.hqMode !== "relocatable_extension") {
-    return { kind: "unknown", reason: "unrevealed_target_state" };
+  if (input.viewerRole !== "insurgent") return { kind: "unknown", reason: "unrevealed_target_state" };
+  const pdb = input.kind === "pdb_change";
+  if (!pdb && input.hqMode !== "relocatable_extension") return { kind: "unknown", reason: "not_applicable" };
+  const lostOnDeparture = !pdb && (input.courierOutcome === "destroyed_at_departure" || input.departureOutcome.kind === "destroyed");
+  const lostOnArrival = !pdb && (input.courierOutcome === "destroyed_at_arrival" || input.arrivalOutcome?.kind === "destroyed");
+  const departureDetected =
+    !pdb &&
+    (lostOnDeparture ||
+      input.departureOutcome.kind !== "undetected" ||
+      (input.courierOutcome === "damaged" && input.arrivalOutcome === undefined));
+  const arrivalDetected =
+    !pdb &&
+    !lostOnDeparture &&
+    input.destinationRecheckPassed &&
+    (lostOnArrival ||
+      (input.arrivalOutcome !== undefined && input.arrivalOutcome.kind !== "undetected"));
+  if (pdb || !input.destinationRecheckPassed || lostOnDeparture || lostOnArrival) {
+    const reveal = pdb && input.atHqPlanet && input.operation === "raise_level" && input.hqMode === "fixed_baseline";
+    const summary = pdb ? (reveal ? "HQ disclosed by base upgrade." : "No new disclosure.") : "Relocation interrupted. HQ stays at origin.";
+    return { kind: "exact", value: {
+      resultingHqRevealed: input.wasPreviouslyRevealed || reveal,
+      silentClearBeforeVictory: false, emitsDepartureSighting: departureDetected, emitsArrivalSighting: arrivalDetected,
+      appendsImmutableConfirmation: reveal && !input.wasPreviouslyRevealed, summary,
+      breakdown: { title: "HQ disclosure", baseLabel: input.kind, terms: [], finalColumnOrTarget: summary, notes: [] },
+    } };
   }
-
-  if (!input.destinationRecheckPassed) {
-    return {
-      kind: "exact",
-      value: Object.freeze({
-        resultingHqRevealed: input.wasPreviouslyRevealed,
-        silentClearBeforeVictory: false,
-        emitsDepartureSighting: input.departureDetected,
-        emitsArrivalSighting: false,
-        appendsImmutableConfirmation: false,
-        summary: "Failed destination recheck: HQ stays at origin, no arrival roll, no destination confirmation.",
-        breakdown: Object.freeze({
-          title: "HQ Relocation Disclosure Outcome",
-          baseLabel: "Destination recheck failed",
-          terms: Object.freeze([]),
-          finalColumnOrTarget: input.wasPreviouslyRevealed ? "Remains revealed at origin" : "Remains unrevealed at origin",
-          notes: Object.freeze(["Cost non-refundable; interruption cooldown applies."]),
-        }),
-      }),
-    };
-  }
-
-  const anyDetected = input.departureDetected || input.arrivalDetected;
+  const anyDetected = departureDetected || arrivalDetected;
   let resultingHqRevealed: boolean;
   let silentClearBeforeVictory = false;
   let appendsImmutableConfirmation = false;
@@ -895,16 +1274,16 @@ export function previewHqDisclosure(
     value: Object.freeze({
       resultingHqRevealed,
       silentClearBeforeVictory,
-      emitsDepartureSighting: input.departureDetected,
-      emitsArrivalSighting: input.arrivalDetected,
+      emitsDepartureSighting: departureDetected,
+      emitsArrivalSighting: arrivalDetected,
       appendsImmutableConfirmation,
       summary,
       breakdown: Object.freeze({
         title: "HQ Relocation Disclosure (2x4 Matrix)",
         baseLabel: input.wasPreviouslyRevealed ? "Previously revealed" : "Previously unrevealed",
         terms: Object.freeze([
-          { label: "Departure detected", delta: input.departureDetected ? "Yes" : "No" },
-          { label: "Arrival detected", delta: input.arrivalDetected ? "Yes" : "No" },
+          { label: "Departure detected", delta: departureDetected ? "Yes" : "No" },
+          { label: "Arrival detected", delta: arrivalDetected ? "Yes" : "No" },
         ]),
         finalColumnOrTarget: resultingHqRevealed ? "hqRevealed = true" : "hqRevealed = false",
         notes: Object.freeze([summary]),
@@ -922,7 +1301,11 @@ export interface HqSweepPreviewInput {
   readonly environSearchModifier: number;
   readonly hqConcealmentModifier?: number;
   readonly rawSearchStrength: number;
+  readonly searcherBonusDelta?: number;
   readonly mode: "character" | "military";
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly possibleSearchStrengths?: readonly number[];
+  readonly concealedStrengthRange?: readonly [number, number];
 }
 
 export interface HqSweepPreview {
@@ -943,22 +1326,32 @@ export function previewHqSweep(input: HqSweepPreviewInput): Preview<HqSweepPrevi
   if (!input.isPubliclyHqEligible) {
     return { kind: "unknown", reason: "not_applicable" };
   }
-  const concealmentMod = input.hqConcealmentModifier ?? 2;
+  const concealmentMod = input.hqConcealmentModifier ?? DEFAULT_HQ_CONCEALMENT_MODIFIER;
   const effectiveHiding = input.environHidingCapacity + concealmentMod;
-  const effectiveSearchValue = input.rawSearchStrength + input.environSearchModifier;
-  const lookup = lookupSearchTable(effectiveSearchValue, effectiveHiding);
-  const foundProb = lookup.foundProbability;
-  const consumesRng = lookup.consumesRng;
-  const targetLabel =
-    lookup.cell === null
-      ? "Impossible (0/6)"
-      : lookup.cell === "found"
-        ? "Auto-Found (6/6)"
-        : `Roll <= ${lookup.cell} on d6`;
+  const searcherBonus = input.searcherBonusDelta ?? 0;
 
-  return {
-    kind: "exact",
-    value: Object.freeze({
+  const buildSweepPreview = (rawStrength: number): HqSweepPreview => {
+    const effectiveSearchValue = rawStrength + input.environSearchModifier + searcherBonus;
+    const cell = lookupSearchCell(effectiveSearchValue, effectiveHiding, input.tableOverrides);
+    const lookup = lookupSearchTable(effectiveSearchValue, effectiveHiding, input.tableOverrides);
+    const foundProb = lookup.foundProbability;
+    const consumesRng = cell.consumesRng;
+    const targetLabel =
+      cell.kind === "impossible"
+        ? "Impossible (0/6)"
+        : cell.kind === "auto_found"
+          ? "Auto-Found (6/6)"
+          : `Roll <= ${cell.threshold} on d6`;
+    const terms: Term[] = [
+      { label: "Raw search strength", delta: rawStrength },
+      { label: "Environ search modifier", delta: input.environSearchModifier },
+      { label: "Environ hiding capacity", delta: input.environHidingCapacity },
+      { label: "HQ concealment modifier", delta: concealmentMod },
+    ];
+    if (searcherBonus !== 0) {
+      terms.push({ label: "Searcher item/trait bonus", delta: searcherBonus });
+    }
+    return Object.freeze({
       legalPublicly: true,
       effectiveHiding,
       effectiveSearchValue,
@@ -967,12 +1360,7 @@ export function previewHqSweep(input: HqSweepPreviewInput): Preview<HqSweepPrevi
       breakdown: Object.freeze({
         title: "HQ Sweep Odds (Public)",
         baseLabel: `${input.environId} (${input.mode} search)`,
-        terms: Object.freeze([
-          { label: "Raw search strength", delta: input.rawSearchStrength },
-          { label: "Environ search modifier", delta: input.environSearchModifier },
-          { label: "Environ hiding capacity", delta: input.environHidingCapacity },
-          { label: "HQ concealment modifier", delta: concealmentMod },
-        ]),
+        terms: Object.freeze(terms),
         finalColumnOrTarget: targetLabel,
         probability: foundProb,
         percentage: fractionToPercentage(foundProb),
@@ -983,6 +1371,345 @@ export function previewHqSweep(input: HqSweepPreviewInput): Preview<HqSweepPrevi
           "Miss or absence emits uniform negative_hq_search(environ, publicSearchStrength).",
         ]),
       }),
-    }),
+    });
   };
+
+  let candidateStrengths: number[] | null = null;
+  if (input.possibleSearchStrengths !== undefined && input.possibleSearchStrengths.length > 0) {
+    candidateStrengths = [...input.possibleSearchStrengths];
+  } else if (input.concealedStrengthRange !== undefined) {
+    const [lo, hi] = input.concealedStrengthRange;
+    if (hi > lo) {
+      candidateStrengths = [];
+      for (let s = lo; s <= hi; s += 1) {
+        candidateStrengths.push(s);
+      }
+    }
+  }
+
+  if (candidateStrengths !== null && candidateStrengths.length > 1) {
+    const compareFrac = (a: Fraction, b: Fraction): number => {
+      const lhs = BigInt(a.numerator) * BigInt(b.denominator);
+      const rhs = BigInt(b.numerator) * BigInt(a.denominator);
+      return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+    };
+    let lower = buildSweepPreview(candidateStrengths[0]!);
+    let upper = lower;
+    for (let i = 1; i < candidateStrengths.length; i += 1) {
+      const cur = buildSweepPreview(candidateStrengths[i]!);
+      if (compareFrac(cur.foundProbabilityIfPresent, lower.foundProbabilityIfPresent) < 0) {
+        lower = cur;
+      }
+      if (compareFrac(cur.foundProbabilityIfPresent, upper.foundProbabilityIfPresent) > 0) {
+        upper = cur;
+      }
+    }
+    if (
+      compareFrac(lower.foundProbabilityIfPresent, upper.foundProbabilityIfPresent) === 0 &&
+      lower.consumesRng === upper.consumesRng
+    ) {
+      return { kind: "exact", value: lower };
+    }
+    return { kind: "bounded", lower, upper };
+  }
+
+  return {
+    kind: "exact",
+    value: buildSweepPreview(candidateStrengths?.[0] ?? input.rawSearchStrength),
+  };
+}
+
+function combinations(n: number, k: number): bigint {
+  if (k < 0 || k > n) return 0n;
+  let result = 1n;
+  for (let i = 1; i <= Math.min(k, n - k); i++) result = result * BigInt(n - i + 1) / BigInt(i);
+  return result;
+}
+
+export function exactFraction(n: bigint, d: bigint): Fraction {
+  if (d <= 0n || n < 0n || n > d) throw new RangeError("Invalid probability");
+  let a = n, b = d;
+  while (b) [a, b] = [b, a % b];
+  n /= a;
+  d /= a;
+  return { numerator: Number(n), denominator: Number(d), ...(d > BigInt(Number.MAX_SAFE_INTEGER)
+    ? { exactNumerator: String(n), exactDenominator: String(d) } : {}) };
+}
+
+function checkCounts(total: number, hits: number, draws: number, k: number) {
+  if (![total, hits, draws, k].every(x => Number.isSafeInteger(x) && x >= 0) || hits > total || !total) {
+    throw new RangeError("Invalid mission draw counts");
+  }
+}
+
+export function hypergeometricAtLeastK(total: number, hits: number, draws: number, k: number): Fraction {
+  checkCounts(total, hits, draws, k);
+  if (draws > total) throw new RangeError("Draws exceed deck size");
+  let n = 0n;
+  for (let i = k; i <= Math.min(draws, hits); i++) n += combinations(hits, i) * combinations(total - hits, draws - i);
+  return exactFraction(n, combinations(total, draws));
+}
+
+export function binomialAtLeastK(draws: number, hits: number, k: number, total = 36): Fraction {
+  checkCounts(total, hits, draws, k);
+  let n = 0n;
+  for (let i = k; i <= draws; i++) {
+    n += combinations(draws, i) * BigInt(hits) ** BigInt(i) * BigInt(total - hits) ** BigInt(draws - i);
+  }
+  return exactFraction(n, BigInt(total) ** BigInt(draws));
+}
+
+export interface ReshuffleDeckOddsInput {
+  readonly drawPileSize: number;
+  readonly drawPileHits: number;
+  readonly discardPileSize: number;
+  readonly discardPileHits: number;
+  readonly ordinaryDraws: number;
+  readonly bonusDraws: number;
+  readonly minLetters: number;
+}
+
+/**
+ * 3-regime exact BigInt reshuffle-aware card-draw probability calculator:
+ * - Ordinary draws go to discard immediately and participate in any subsequent reshuffle.
+ * - Bonus draws are reserved out of the discard pile and never reshuffle back in.
+ */
+export function computeReshuffleAwareMissionOdds(input: ReshuffleDeckOddsInput): Fraction {
+  const {
+    drawPileSize: D,
+    drawPileHits: HD,
+    discardPileSize: C,
+    discardPileHits: HC,
+    ordinaryDraws: ord,
+    bonusDraws: bonus,
+    minLetters: k,
+  } = input;
+  if (
+    ![D, HD, C, HC, ord, bonus, k].every((x) => Number.isSafeInteger(x) && x >= 0) ||
+    HD > D ||
+    HC > C ||
+    D + C <= 0
+  ) {
+    throw new RangeError("Invalid reshuffle-aware mission draw counts");
+  }
+  if (k <= 0) return { numerator: 1, denominator: 1 };
+  if (ord + bonus <= 0) return { numerator: 0, denominator: 1 };
+
+  // Regime 3: Reshuffle occurs during ordinary draws (ord > D)
+  if (ord > D) {
+    const remK1 = k - HD;
+    if (remK1 <= 0) return { numerator: 1, denominator: 1 };
+    const remOrd1 = ord - D;
+    const fullDeck = D + C;
+    const fullHits = HD + HC;
+    const fullCycles = Math.floor(remOrd1 / fullDeck);
+    const remK2 = remK1 - fullCycles * fullHits;
+    if (remK2 <= 0) return { numerator: 1, denominator: 1 };
+    const finalOrd = remOrd1 - fullCycles * fullDeck;
+    return computeReshuffleAwareMissionOdds({
+      drawPileSize: fullDeck,
+      drawPileHits: fullHits,
+      discardPileSize: 0,
+      discardPileHits: 0,
+      ordinaryDraws: finalOrd,
+      bonusDraws: bonus,
+      minLetters: remK2,
+    });
+  }
+
+  // Regime 1: No reshuffle needed (ord + bonus <= D)
+  if (ord + bonus <= D) {
+    return hypergeometricAtLeastK(D, HD, ord + bonus, k);
+  }
+
+  // Regime 2: Ordinary draws fit in draw pile, reshuffle occurs at/during bonus draws (ord <= D < ord + bonus)
+  const D1 = D - ord;
+  const C1 = C + ord;
+  const b2 = Math.min(bonus - D1, C1);
+  const denomOrd = combinations(D, ord);
+  const denomPost = combinations(C1, b2);
+  const totalDenom = denomOrd * denomPost;
+  if (totalDenom <= 0n) return { numerator: 0, denominator: 1 };
+
+  const minI = Math.max(0, ord - (D - HD));
+  const maxI = Math.min(ord, HD);
+  let totalNum = 0n;
+  for (let i = minI; i <= maxI; i += 1) {
+    const waysOrd = combinations(HD, i) * combinations(D - HD, ord - i);
+    const hc1 = HC + i;
+    const needPost = Math.max(0, k - HD);
+    const minJ = Math.max(needPost, b2 - (C1 - hc1));
+    const maxJ = Math.min(b2, hc1);
+    let waysPost = 0n;
+    for (let j = minJ; j <= maxJ; j += 1) {
+      waysPost += combinations(hc1, j) * combinations(C1 - hc1, b2 - j);
+    }
+    totalNum += waysOrd * waysPost;
+  }
+  return exactFraction(totalNum, totalDenom);
+}
+
+/**
+ * Canonical Province active-defender normalizer:
+ * - Filters out disabled/ineligible IDs.
+ * - Orders active operatives before active summoned sovereigns.
+ * - Falls back to `[firstEligibleOperative]` (or `[firstEligibleSovereign]`) when requested list has no active defenders.
+ */
+export function normalizeProvinceActiveDefenders(
+  requestedIds: readonly EntityId[],
+  eligibleOperativeIds: readonly EntityId[],
+  eligibleSovereignIds: readonly EntityId[] = [],
+): readonly EntityId[] {
+  const opSet = new Set(eligibleOperativeIds);
+  const sovSet = new Set(eligibleSovereignIds);
+  const seen = new Set<EntityId>();
+  const ops: EntityId[] = [];
+  const sovs: EntityId[] = [];
+  for (const id of requestedIds) {
+    if (seen.has(id)) continue;
+    if (opSet.has(id)) {
+      seen.add(id);
+      ops.push(id);
+    } else if (sovSet.has(id)) {
+      seen.add(id);
+      sovs.push(id);
+    }
+  }
+  if (ops.length > 0 || sovs.length > 0) {
+    return Object.freeze([...ops, ...sovs]);
+  }
+  if (eligibleOperativeIds.length > 0) {
+    return Object.freeze([eligibleOperativeIds[0]!]);
+  }
+  if (eligibleSovereignIds.length > 0) {
+    return Object.freeze([eligibleSovereignIds[0]!]);
+  }
+  return Object.freeze([]);
+}
+
+export interface CreatureGroupStatDefender {
+  readonly id: EntityId;
+  readonly disabled?: boolean;
+  readonly wounds: number;
+  readonly characterDef: CharacterDef;
+  readonly statModifiers: readonly (CombatStatModifier & {
+    readonly includeBoostableTraits?: boolean;
+    readonly appliesTo?: "owner" | "owner_force";
+  })[];
+  readonly context?: Partial<ObservedConditionContext>;
+}
+
+export type CreatureMaxGroupStatResult =
+  | { readonly exact: true; readonly maxStat: number }
+  | {
+      readonly exact: false;
+      readonly minStat: number;
+      readonly maxStat: number;
+      readonly reason: "hidden_trait_condition";
+    };
+
+/**
+ * Pure browser-safe evaluator for `creature.strengthReducedByGroupStat`:
+ * includes effective operative stats (including modifier-only stats like `wound_reduction`/`hiding`),
+ * authored passive traits via `evaluateOperativeTraits`, and excludes disabled defenders & mismatched sides/modes.
+ */
+export function resolveCreatureMaxGroupStat(
+  statKey: StatKey,
+  defenders: readonly CreatureGroupStatDefender[],
+  options: {
+    readonly tier: RulesTier;
+    readonly role: Role;
+    readonly combatMode?: CombatMode;
+    readonly conditionContext?: Partial<ObservedConditionContext>;
+  },
+): CreatureMaxGroupStatResult {
+  let minBest = 0;
+  let maxBest = 0;
+  let hasHidden = false;
+
+  for (const def of defenders) {
+    if (def.disabled) continue;
+    const baseAndMods = getEffectiveOperativeStat(
+      { wounds: def.wounds, activeModifiers: def.statModifiers },
+      def.characterDef,
+      statKey,
+      {
+        combatSide: "defender",
+        ...(options.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+      },
+    );
+
+    const traitRes = evaluateOperativeTraits({
+      role: options.role,
+      ...options.conditionContext,
+      ...def.context,
+      tier: options.tier,
+      trigger: "passive",
+      stat: statKey,
+      combatSide: "defender",
+      ...(options.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+      participants: [
+        {
+          id: def.id,
+          ...(def.characterDef.traits !== undefined ? { traits: def.characterDef.traits } : {}),
+          activeModifiers: def.statModifiers,
+          baseStat: baseAndMods,
+          ...(def.context !== undefined ? { context: def.context } : {}),
+        },
+      ],
+    });
+
+    const minVal = Math.max(0, baseAndMods + traitRes.delta);
+    let maxVal = minVal;
+    if (!traitRes.exact) {
+      hasHidden = true;
+      // Compute upper bound assuming all unknown conditional traits on this stat apply
+      let unknownUpperDelta = 0;
+      for (const trait of def.characterDef.traits ?? []) {
+        if (trait.trigger !== "passive" || trait.when === undefined) continue;
+        for (const eff of trait.effects) {
+          if (eff.kind !== "modify_stat" || eff.stat !== statKey) continue;
+          if (eff.combatSide !== undefined && eff.combatSide !== "any" && eff.combatSide !== "defender") {
+            continue;
+          }
+          if (
+            eff.combatModeFilter !== undefined &&
+            eff.combatModeFilter !== "any" &&
+            options.combatMode !== undefined &&
+            eff.combatModeFilter !== options.combatMode
+          ) {
+            continue;
+          }
+          if (eff.delta > 0) unknownUpperDelta += eff.delta;
+        }
+      }
+      maxVal = Math.max(minVal, baseAndMods + traitRes.delta + unknownUpperDelta);
+    }
+
+    if (minVal > minBest) minBest = minVal;
+    if (maxVal > maxBest) maxBest = maxVal;
+  }
+
+  if (hasHidden && maxBest > minBest) {
+    return { exact: false, minStat: minBest, maxStat: maxBest, reason: "hidden_trait_condition" };
+  }
+  return { exact: true, maxStat: minBest };
+}
+
+export interface SubstituteEligibilityInput {
+  readonly role: Role;
+  readonly operatives: readonly { readonly role: Role; readonly lane: string; readonly isSubstitute?: boolean }[];
+  readonly totalEliminated: number;
+  readonly retiredSubstituteCount: number;
+  readonly caps?: { readonly maxTotalOperatives: number; readonly maxConcurrentSubstitutes: number };
+}
+
+export function canRecruitSubstitute(input: SubstituteEligibilityInput): boolean {
+  const living = input.operatives.filter(o => o.role === input.role && o.lane !== "eliminated");
+  const concurrent = living.filter(o => o.isSubstitute).length;
+  const caps = input.caps ?? (input.role === "insurgent"
+    ? { maxTotalOperatives: 20, maxConcurrentSubstitutes: 5 }
+    : { maxTotalOperatives: 12, maxConcurrentSubstitutes: 3 });
+  return input.totalEliminated > concurrent + input.retiredSubstituteCount &&
+    living.length < caps.maxTotalOperatives && concurrent < caps.maxConcurrentSubstitutes;
 }

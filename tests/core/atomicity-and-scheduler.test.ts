@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DetectionFrame, MovementFrame } from "../../engine/core/frames.js";
 import { LocalGameHost, type TransactionStage } from "../../engine/core/host.js";
-import { createRng, rollDie } from "../../engine/core/rng.js";
+import { createRng } from "../../engine/core/rng.js";
+import { rollDieRouted } from "../../engine/core/rng-adapter.js";
 import type { GameState } from "../../engine/core/state.js";
 import { composeRulesKernel } from "../../engine/rules/compose.js";
 import type { FrameHandler } from "../../engine/rules/contracts.js";
@@ -63,7 +64,7 @@ test("Gate D: fault injection at every transaction stage rolls back byte-identic
           ...modA,
           phaseDriver: {
             advance(state) {
-              const rolled = rollDie(state.rng, 6, "dice");
+              const rolled = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
               return {
                 state: {
                   ...state,

@@ -24,7 +24,7 @@ export type VariantDiagnosticCode =
   | "TIER_INAPPLICABLE"
   | "MISSING_DEPENDENCY"
   | "HQ_MODE_DISABLED"
-  | "CONFLICT_SEPARATE_INTERCEPTION_STACKS"
+  | "CONFLICTING_LEGACY_ALIAS"
   | "SUPERSEDED_VARIANT"
   | "LEGACY_FLAG_ALIAS";
 
@@ -48,7 +48,7 @@ export interface VariantSuppressions {
   readonly suppressExposedHqInstantDefeat: boolean;
   readonly suppressPermittedPublicInferenceB: boolean;
   readonly suppressAllInstantVictories: boolean;
-  readonly suppressSeparateInterceptionStacks: boolean;
+  readonly useUnifiedOrbitalBattle: boolean;
   readonly suppressStandardBonusDraws: boolean;
 }
 
@@ -77,39 +77,57 @@ function resolveEffectiveHqMode(config: RulesetConfig): HqMode {
 function readExplicitVariantToggle(
   config: RulesetConfig,
   variantId: VariantId,
-): { readonly value: boolean | undefined; readonly viaLegacyAlias: boolean } {
+): {
+  readonly value: boolean | undefined;
+  readonly viaLegacyAlias: boolean;
+  readonly conflictingLegacyAlias: boolean;
+} {
   const meta = VARIANT_CATALOG[variantId];
   const explicit = config.variantFlags[meta.flag];
+  if (meta.legacyAlias === "rebellionControlIgnoresPdb") {
+    const legacyTrue = config.variantFlags.rebellionControlIgnoresPdb === true;
+    if (explicit === false && legacyTrue) {
+      return { value: false, viaLegacyAlias: false, conflictingLegacyAlias: true };
+    }
+    if (explicit !== undefined) {
+      return { value: explicit, viaLegacyAlias: false, conflictingLegacyAlias: false };
+    }
+    if (legacyTrue) {
+      return { value: true, viaLegacyAlias: true, conflictingLegacyAlias: false };
+    }
+    // Mandatory legacy `rebellionControlIgnoresPdb: false` means "not requested / unset".
+    return { value: undefined, viaLegacyAlias: false, conflictingLegacyAlias: false };
+  }
   if (explicit !== undefined) {
-    return { value: explicit, viaLegacyAlias: false };
+    return { value: explicit, viaLegacyAlias: false, conflictingLegacyAlias: false };
   }
   if (meta.legacyAlias === "keepMobileRevealed" && config.variantFlags.keepMobileRevealed) {
-    return { value: true, viaLegacyAlias: true };
+    return { value: true, viaLegacyAlias: true, conflictingLegacyAlias: false };
   }
   if (
     meta.legacyAlias === "actionResolutionMode" &&
     config.variantFlags.actionResolutionMode === "dice_table"
   ) {
-    return { value: true, viaLegacyAlias: true };
+    return { value: true, viaLegacyAlias: true, conflictingLegacyAlias: false };
   }
-  return { value: undefined, viaLegacyAlias: false };
+  return { value: undefined, viaLegacyAlias: false, conflictingLegacyAlias: false };
 }
 
 /**
  * Deterministically resolves all 19 typed variants from a `RulesetConfig`.
  *
  * Resolution rules:
- * 1. Expands `config.variantProfile` (default `"standard"`) and overlays explicit `config.variantFlags`.
+ * 1. Expands `config.variantProfile` (default `"standard"`) and overlays explicit `config.variantFlags`
+ *    and unified legacy aliases (`keepMobileRevealed`, `rebellionControlIgnoresPdb`, `actionResolutionMode`).
+ *    Rejects explicit legacy `rebellionControlIgnoresPdb: true` paired with canonical `alternateControlConversion: false`.
  * 2. Enforces tier applicability (explicitly toggling an inapplicable variant is an error;
  *    profile-inherited inapplicable variants are skipped with an `"info"` diagnostic).
  * 3. Enforces `hqMode !== "disabled"` guard for `VAR-OB-05`.
  * 4. Enforces `populationHomeworlds` dependency for `VAR-EO-09`.
- * 5. Enforces `VAR-EO-08` conflict with separate interception stacks
- *    (`allowStationaryOrbitalInterception === true`).
- * 6. Enforces `VAR-EO-14` superseding `VAR-OB-05`.
- * 7. Computes explicit suppression flags (`suppressExposedHqInstantDefeat`,
+ * 5. Enforces `VAR-EO-14` superseding `VAR-OB-05`.
+ * 6. Computes explicit suppression/behavior flags (`suppressExposedHqInstantDefeat`,
  *    `suppressPermittedPublicInferenceB`, `suppressAllInstantVictories`,
- *    `suppressSeparateInterceptionStacks`, `suppressStandardBonusDraws`).
+ *    `useUnifiedOrbitalBattle`, `suppressStandardBonusDraws`).
  */
 export function resolveVariants(
   config: RulesetConfig,
@@ -131,9 +149,22 @@ export function resolveVariants(
   // Step 1: Collect requested flags (profile baseline + explicit overrides/legacy aliases)
   for (const id of ALL_VARIANT_IDS) {
     const fromProfile = profileSet.has(id);
-    const { value: explicit, viaLegacyAlias } = readExplicitVariantToggle(config, id);
+    const {
+      value: explicit,
+      viaLegacyAlias,
+      conflictingLegacyAlias,
+    } = readExplicitVariantToggle(config, id);
 
-    if (viaLegacyAlias) {
+    if (conflictingLegacyAlias) {
+      diagnostics.push(
+        Object.freeze({
+          code: "CONFLICTING_LEGACY_ALIAS",
+          severity: "error",
+          variantId: id,
+          message: `Variant ${id} (${VARIANT_CATALOG[id].flag}) cannot be explicitly disabled while legacy alias "${VARIANT_CATALOG[id].legacyAlias}" is true.`,
+        }),
+      );
+    } else if (viaLegacyAlias) {
       diagnostics.push(
         Object.freeze({
           code: "LEGACY_FLAG_ALIAS",
@@ -202,20 +233,7 @@ export function resolveVariants(
     }
   }
 
-  // Step 3: Conflict check (VAR-EO-08 conflicts with separate interception stacks)
-  if (active["VAR-EO-08"] && config.allowStationaryOrbitalInterception === true) {
-    diagnostics.push(
-      Object.freeze({
-        code: "CONFLICT_SEPARATE_INTERCEPTION_STACKS",
-        severity: "error",
-        variantId: "VAR-EO-08",
-        message:
-          "Variant VAR-EO-08 (unifiedOrbitalBattlesAndPdbParticipation) conflicts with separate interception stacks (allowStationaryOrbitalInterception=true).",
-      }),
-    );
-  }
-
-  // Step 4: Supersession (VAR-EO-14 supersedes VAR-OB-05)
+  // Step 3: Supersession (VAR-EO-14 supersedes VAR-OB-05)
   for (const id of ALL_VARIANT_IDS) {
     if (!active[id]) {
       continue;
@@ -251,7 +269,7 @@ export function resolveVariants(
     suppressExposedHqInstantDefeat: active["VAR-OB-05"] || active["VAR-EO-14"],
     suppressPermittedPublicInferenceB: active["VAR-OB-05"] || active["VAR-EO-14"],
     suppressAllInstantVictories: active["VAR-EO-14"],
-    suppressSeparateInterceptionStacks: active["VAR-EO-08"],
+    useUnifiedOrbitalBattle: active["VAR-EO-08"],
     suppressStandardBonusDraws: active["VAR-EO-04"],
   });
 

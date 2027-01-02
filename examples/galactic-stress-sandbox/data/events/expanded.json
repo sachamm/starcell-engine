@@ -1,0 +1,394 @@
+{
+  "expandedDiceRows": [
+    {
+      "urban": {
+        "letters": [
+          "A",
+          "F"
+        ],
+        "event": {
+          "id": "dice_urban_0",
+          "tags": [
+            "creature"
+          ],
+          "fallbackTags": [
+            "security_drones"
+          ],
+          "conflictGroup": "creature_event",
+          "targetScope": "random_mission_group",
+          "effects": [
+            {
+              "kind": "trigger_creature_encounter",
+              "fallbackDroneCount": 1,
+              "fallbackRequiresOpponentControl": true
+            }
+          ]
+        }
+      },
+      "special": {
+        "letters": [
+          "C",
+          "J"
+        ],
+        "event": {
+          "id": "dice_special_0",
+          "tags": [
+            "abort_diplomacy"
+          ],
+          "onlyIfMissionCodesActive": [
+            "D"
+          ],
+          "targetScope": "matching_mission_groups",
+          "effects": [
+            {
+              "kind": "abort_mission",
+              "targetMissionCodes": [
+                "D"
+              ]
+            }
+          ]
+        }
+      },
+      "wild": {
+        "letters": [
+          "E",
+          "Q"
+        ],
+        "event": {
+          "id": "dice_wild_0",
+          "tags": [
+            "surge"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "record_popular_surge"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "urban": {
+        "letters": [
+          "B",
+          "G"
+        ],
+        "event": {
+          "id": "dice_urban_1",
+          "tags": [
+            "residents"
+          ],
+          "targetScope": "random_mission_group",
+          "effects": [
+            {
+              "kind": "trigger_residents_encounter",
+              "ignoreIfInsurgentOnRebelliousPlanet": true
+            }
+          ]
+        }
+      },
+      "special": {
+        "letters": [
+          "D",
+          "P"
+        ],
+        "event": {
+          "id": "dice_special_1",
+          "tags": [
+            "patrol"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "trigger_search",
+              "onlyUnsearchedGroup": true,
+              "allowTwoSearches": false
+            }
+          ]
+        }
+      },
+      "wild": {
+        "letters": [
+          "F",
+          "R"
+        ],
+        "event": {
+          "id": "dice_wild_1",
+          "tags": [
+            "quiet"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "set_mission_phase_flag",
+              "scope": "environ",
+              "flag": "block_creatures",
+              "value": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "urban": {
+        "letters": [
+          "C",
+          "H"
+        ],
+        "event": {
+          "id": "dice_urban_2",
+          "tags": [
+            "abort_diplomacy"
+          ],
+          "onlyIfMissionCodesActive": [
+            "D"
+          ],
+          "targetScope": "matching_mission_groups",
+          "effects": [
+            {
+              "kind": "abort_mission",
+              "targetMissionCodes": [
+                "D"
+              ]
+            }
+          ]
+        }
+      },
+      "special": {
+        "letters": [
+          "E",
+          "Q"
+        ],
+        "event": {
+          "id": "dice_special_2",
+          "tags": [
+            "surge"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "record_popular_surge"
+            }
+          ]
+        }
+      },
+      "wild": {
+        "letters": [
+          "G",
+          "S"
+        ],
+        "event": {
+          "id": "dice_wild_2",
+          "tags": [
+            "creature"
+          ],
+          "fallbackTags": [
+            "security_drones"
+          ],
+          "conflictGroup": "creature_event",
+          "targetScope": "random_mission_group",
+          "effects": [
+            {
+              "kind": "trigger_creature_encounter",
+              "fallbackDroneCount": 1,
+              "fallbackRequiresOpponentControl": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "urban": {
+        "letters": [
+          "D",
+          "I"
+        ],
+        "event": {
+          "id": "dice_urban_3",
+          "tags": [
+            "patrol"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "trigger_search",
+              "onlyUnsearchedGroup": true,
+              "allowTwoSearches": false
+            }
+          ]
+        }
+      },
+      "special": {
+        "letters": [
+          "F",
+          "R"
+        ],
+        "event": {
+          "id": "dice_special_3",
+          "tags": [
+            "quiet"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "set_mission_phase_flag",
+              "scope": "environ",
+              "flag": "block_creatures",
+              "value": true
+            }
+          ]
+        }
+      },
+      "wild": {
+        "letters": [
+          "H",
+          "T"
+        ],
+        "event": {
+          "id": "dice_wild_3",
+          "tags": [
+            "residents"
+          ],
+          "targetScope": "random_mission_group",
+          "effects": [
+            {
+              "kind": "trigger_residents_encounter",
+              "ignoreIfInsurgentOnRebelliousPlanet": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "urban": {
+        "letters": [
+          "E",
+          "J"
+        ],
+        "event": {
+          "id": "dice_urban_4",
+          "tags": [
+            "surge"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "record_popular_surge"
+            }
+          ]
+        }
+      },
+      "special": {
+        "letters": [
+          "G",
+          "S"
+        ],
+        "event": {
+          "id": "dice_special_4",
+          "tags": [
+            "creature"
+          ],
+          "fallbackTags": [
+            "security_drones"
+          ],
+          "conflictGroup": "creature_event",
+          "targetScope": "random_mission_group",
+          "effects": [
+            {
+              "kind": "trigger_creature_encounter",
+              "fallbackDroneCount": 1,
+              "fallbackRequiresOpponentControl": true
+            }
+          ]
+        }
+      },
+      "wild": {
+        "letters": [
+          "I",
+          "A"
+        ],
+        "event": {
+          "id": "dice_wild_4",
+          "tags": [
+            "abort_diplomacy"
+          ],
+          "onlyIfMissionCodesActive": [
+            "D"
+          ],
+          "targetScope": "matching_mission_groups",
+          "effects": [
+            {
+              "kind": "abort_mission",
+              "targetMissionCodes": [
+                "D"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "urban": {
+        "letters": [
+          "F",
+          "P"
+        ],
+        "event": {
+          "id": "dice_urban_5",
+          "tags": [
+            "quiet"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "set_mission_phase_flag",
+              "scope": "environ",
+              "flag": "block_creatures",
+              "value": true
+            }
+          ]
+        }
+      },
+      "special": {
+        "letters": [
+          "H",
+          "T"
+        ],
+        "event": {
+          "id": "dice_special_5",
+          "tags": [
+            "residents"
+          ],
+          "targetScope": "random_mission_group",
+          "effects": [
+            {
+              "kind": "trigger_residents_encounter",
+              "ignoreIfInsurgentOnRebelliousPlanet": true
+            }
+          ]
+        }
+      },
+      "wild": {
+        "letters": [
+          "J",
+          "B"
+        ],
+        "event": {
+          "id": "dice_wild_5",
+          "tags": [
+            "patrol"
+          ],
+          "targetScope": "environ",
+          "effects": [
+            {
+              "kind": "trigger_search",
+              "onlyUnsearchedGroup": true,
+              "allowTwoSearches": false
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

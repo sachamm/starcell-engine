@@ -1,6 +1,7 @@
 import type { EntityId, EnvironId, EventId, GrantId, Role } from "./ids.js";
 
 export type RevealGrantExpiry =
+  | { readonly kind: "end_of_hyperjump"; readonly transitId: EntityId }
   | { readonly kind: "end_of_combat"; readonly combatId: EntityId }
   | { readonly kind: "end_of_search"; readonly searchId: EntityId }
   | { readonly kind: "end_of_turn"; readonly turn: number }

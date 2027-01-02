@@ -5,7 +5,19 @@ import test from "node:test";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { canonicalStringify } from "../../engine/core/canonical.js";
 import { ALL_DECISION_KINDS } from "../../engine/core/decisions.js";
-import { ALL_FRAME_KINDS } from "../../engine/core/frames.js";
+import {
+  GENERATED_ENTITY_ID_RE,
+  GENERATED_EVENT_ID_RE,
+  GENERATED_FRAME_ID_RE,
+  MAX_PUBLIC_ENTITY_SEQ,
+  parseAllocatedIdSuffix,
+  parsePrivateAllocatedId,
+} from "../../engine/core/allocators.js";
+import { ALL_FRAME_KINDS, TIER1_FRAME_KINDS, TIER2_FRAME_KINDS } from "../../engine/core/frames.js";
+import { createInitialGameState } from "../../engine/core/host.js";
+import { composeProvinceKernel } from "../../engine/rules/province/kernel.js";
+import { createProvinceSession } from "../../engine/rules/province/session.js";
+import { UNDO_BARRIER_TOOLTIPS } from "../../engine/ui/view-model/rules-glossary.js";
 import { validateRollTablePartition } from "../../engine/loader/validate.js";
 import { composeRulesKernel, RulesCompositionError } from "../../engine/rules/compose.js";
 import {
@@ -24,7 +36,7 @@ test("composeRulesKernel validates exhaustive frame registration, rejects duplic
   const modB = createMockDomainModuleB();
 
   const kernel = composeRulesKernel([modA, modB], ctx, intents);
-  for (const kind of ALL_FRAME_KINDS) {
+  for (const kind of TIER1_FRAME_KINDS) {
     assert.equal(typeof kernel.handlers[kind], "function");
   }
   assert.equal(typeof kernel.phaseDriver.advance, "function");
@@ -59,6 +71,82 @@ test("composeRulesKernel validates exhaustive frame registration, rejects duplic
     () => composeRulesKernel([modA, modBWithDriver], ctx, intents),
     (err: unknown) => err instanceof RulesCompositionError && err.message.includes("Duplicate phaseDriver"),
   );
+});
+
+test("Province composition requires both tiers and stubs cannot advance play", () => {
+  assert.equal(TIER1_FRAME_KINDS.length, 16);
+  assert.equal(TIER2_FRAME_KINDS.length, 14);
+  assert.deepEqual(ALL_FRAME_KINDS, [...TIER1_FRAME_KINDS, ...TIER2_FRAME_KINDS]);
+  assert.equal(new Set(ALL_FRAME_KINDS).size, 30);
+
+  const base = createMockRuleContext();
+  const context = {
+    ...base,
+    ruleset: { ...base.ruleset, config: { ...base.ruleset.config, tier: "province" as const } },
+  };
+  const modules = [createMockDomainModuleA(), createMockDomainModuleB()];
+  const intents = createMockIntentKernel();
+  assert.throws(
+    () => composeRulesKernel(modules, context, intents, { tier: "province" }),
+    /Missing handler.*province_setup_stage.*province_control_checkpoint/,
+  );
+  const kernel = composeProvinceKernel(context);
+  assert.deepEqual(new Set(Object.keys(kernel.handlers)), new Set(ALL_FRAME_KINDS));
+  const state = createInitialGameState({ campaignId: "test", scenarioId: "test", seed: 1 });
+  const fault = { state, step: { kind: "fault", code: "UNREGISTERED_FRAME_HANDLER" } };
+  assert.deepEqual(kernel.phaseDriver.advance(state, kernel), fault);
+  const setup = kernel.handlers.province_setup_stage;
+  assert.ok(setup);
+  assert.deepEqual(setup(state, { kind: "province_setup_stage", frameId: "province_setup_0" }, kernel, { kind: "enter" }), fault);
+  assert.equal(createProvinceSession(context).province.clock.phase, "setup_purchase_deploy");
+});
+
+test("private IDs isolate role and subkind and distinguish overflow from invalid syntax", () => {
+  for (const subKind of ["hq", "mod", "reveal", "reinf"]) {
+    assert.deepEqual(parsePrivateAllocatedId("prv_insurgent_" + subKind + "_0"), {
+      kind: "entity", role: "insurgent", subKind, seq: 0,
+    });
+  }
+  assert.deepEqual(parsePrivateAllocatedId("prv_frame_hegemony_999999999"), {
+    kind: "frame", role: "hegemony", seq: MAX_PUBLIC_ENTITY_SEQ,
+  });
+  assert.deepEqual(parsePrivateAllocatedId("prv_hegemony_mod_1000000000"), {
+    kind: "entity", role: "hegemony", subKind: "mod", seq: null,
+  });
+  assert.deepEqual(parsePrivateAllocatedId("prv_frame_insurgent_9007199254740992"), {
+    kind: "frame", role: "insurgent", seq: null,
+  });
+  for (const id of ["prv_other_mod_0", "prv_insurgent_unit_1", "prv_frame_hegemony_01",
+    "prv_insurgent_hq_-1", "prv_insurgent_mod_00", "unit_1", "frame_2"]) {
+    assert.equal(parsePrivateAllocatedId(id), null, id);
+  }
+  assert.equal(GENERATED_ENTITY_ID_RE.test("prv_insurgent_mod_1"), false);
+  assert.equal(GENERATED_FRAME_ID_RE.test("prv_frame_insurgent_1"), false);
+});
+
+test("public allocators retain suffix capture across Province and rewind prefixes", () => {
+  const groups = [
+    [GENERATED_ENTITY_ID_RE, ["unit", "grp_insurgent", "mg", "u_subvert", "sub_A1_b", "drift", "batch", "domino"]],
+    [GENERATED_EVENT_ID_RE, ["evt", "evt_undo", "evt_rewind"]],
+    [GENERATED_FRAME_ID_RE, [
+      "frame", "province_setup", "province_econ", "province_drift", "province_offmap",
+      "province_move", "province_intercept", "province_interrupt", "province_space_combat",
+      "province_landing", "province_repair", "province_sov", "province_domino",
+      "province_hq_transit", "province_checkpoint", "rewind",
+    ]],
+  ] as const;
+  for (const [regex, prefixes] of groups) {
+    for (const prefix of prefixes) {
+      assert.deepEqual(parseAllocatedIdSuffix(prefix + "_42", regex), { matched: true, seq: 42 });
+    }
+  }
+  assert.equal(GENERATED_EVENT_ID_RE.test("evt_undo_rewind_1"), false);
+  assert.equal(GENERATED_ENTITY_ID_RE.test("vh_u_1"), false);
+});
+
+test("rewind boundary tooltip explains the blocked transition", () => {
+  assert.equal(UNDO_BARRIER_TOOLTIPS.phase_boundary_barrier,
+    "Rewind unavailable: cannot cross a turn, checkpoint, or HQ transit boundary.");
 });
 
 test("common.schema.json and effects.schema.json compile strictly under Ajv 2020-12 and validate Appendix A", () => {

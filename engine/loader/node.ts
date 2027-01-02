@@ -1,3 +1,4 @@
+import { canonicalStringify } from "../core/canonical.js";
 import path from "node:path";
 import type { CampaignManifest, CampaignPack } from "../core/campaign.js";
 import {
@@ -140,6 +141,7 @@ function loadMultiArrayDomainFiles(
   domainLabel: string,
   requiredArrayKey: string,
   optionalArrayKeys: readonly string[],
+  singletonKey?: string,
 ): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly errors: readonly string[] } {
   const discovered = discoverJsonFilesDeterministic(rootDir, relPath);
   if (!discovered.ok) {
@@ -154,7 +156,8 @@ function loadMultiArrayDomainFiles(
     return { ok: true, data: parsed.data };
   }
 
-  const allowedKeys = new Set([requiredArrayKey, ...optionalArrayKeys]);
+  const allowedKeys = new Set([requiredArrayKey, ...optionalArrayKeys, singletonKey]);
+  let singleton: unknown;
   const buckets = new Map<string, unknown[]>();
   buckets.set(requiredArrayKey, []);
   const presentOptional = new Set<string>();
@@ -183,7 +186,7 @@ function loadMultiArrayDomainFiles(
       if (!allowedKeys.has(key)) {
         errors.push(`${relFile}: unexpected top-level property "${key}" in ${domainLabel} fragment.`);
         fragmentValid = false;
-      } else if (!Array.isArray(rec[key])) {
+      } else if (key !== singletonKey && !Array.isArray(rec[key])) {
         errors.push(`${relFile}: property "${key}" must be an array.`);
         fragmentValid = false;
       }
@@ -192,6 +195,13 @@ function loadMultiArrayDomainFiles(
       continue;
     }
     for (const key of keys) {
+      if (key === singletonKey) {
+        if (singleton !== undefined && canonicalStringify(singleton) !== canonicalStringify(rec[key])) {
+          errors.push(`${relFile}: conflicting duplicate ${key}.`);
+        }
+        singleton = rec[key];
+        continue;
+      }
       if (key !== requiredArrayKey) {
         presentOptional.add(key);
       }
@@ -209,6 +219,7 @@ function loadMultiArrayDomainFiles(
   }
 
   const out: Record<string, unknown> = {
+    ...(singletonKey && singleton !== undefined ? { [singletonKey]: singleton } : {}),
     [requiredArrayKey]: buckets.get(requiredArrayKey) ?? [],
   };
   for (const optKey of optionalArrayKeys) {
@@ -223,7 +234,9 @@ function loadCharactersFiles(
   rootDir: string,
   relPath: string,
 ): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly errors: readonly string[] } {
-  return loadMultiArrayDomainFiles(rootDir, relPath, "characters", "characters", ["sovereigns"]);
+  return loadMultiArrayDomainFiles(
+    rootDir, relPath, "characters", "characters", ["sovereigns", "substituteTemplates"], "substituteCapsByRole",
+  );
 }
 
 function loadEventsFiles(
@@ -231,6 +244,7 @@ function loadEventsFiles(
   relPath: string,
 ): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly errors: readonly string[] } {
   return loadMultiArrayDomainFiles(rootDir, relPath, "events", "actionCards", [
+    "expandedDiceRows",
     "galacticEvents",
     "planetarySecrets",
     "strategicAssignments",

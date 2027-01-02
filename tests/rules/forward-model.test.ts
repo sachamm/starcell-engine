@@ -4108,7 +4108,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         currentPlayerTurnOrdinal: 1,
         isStartOfInsurgentCharacterMovement: true,
       },
-      false,
+      { kind: "undetected" },
     );
     assert.equal(res.ok, true, `Expected handleHqInitiateRelocation acceptance, got ${JSON.stringify(res)}`);
   });

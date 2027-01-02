@@ -1,6 +1,6 @@
+import { resolveCharacterDefById, type CharacterCatalog } from "../../../core/character-resolve.js";
 import { createContext } from "preact";
 import { useContext } from "preact/hooks";
-import type { CampaignPack } from "../../../core/campaign.js";
 
 const sheets = {
   insurgent: { columns: 5, url: new URL("../../media/insurgent-crew.webp", import.meta.url).href },
@@ -11,10 +11,14 @@ export const Artwork = createContext<ReadonlyMap<string, Cell> | null>(null);
 
 // Allocate from the complete, public campaign catalog. Filtering or revealing
 // the board must never reassign portraits, even across different scenarios.
-export function castPortraits(campaign: CampaignPack, assets: Readonly<Record<string, string>>) {
+export function castPortraits(campaign: CharacterCatalog | { readonly manifest: unknown }, assets: Readonly<Record<string, string>>) {
   const portraits = new Map<string, Cell>();
+  if (!("characters" in campaign)) return portraits;
   const count = { insurgent: 0, hegemony: 0 };
-  for (const character of campaign.characters) {
+  const { characters, substituteTemplates = [] } = campaign;
+  for (const { id } of [...characters, ...substituteTemplates]) {
+    const character = resolveCharacterDefById(campaign, id);
+    if (!character) continue;
     const index = count[character.role]++;
     const sheet = sheets[character.role];
     const portrait = character.assetRefs?.portrait;

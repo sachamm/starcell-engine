@@ -21,6 +21,7 @@ export function getProvincePhaseRailLabels(
   allowStationaryOrbitalInterception = false,
 ): readonly PhaseRailEntry[] {
   const entries: PhaseRailEntry[] = [
+    { phase: "reinforcements_and_fp", label: "Reinforcements and Force Points" },
     { phase: "active_healing", label: "Active Healing" },
     { phase: "interplanetary_movement", label: "Interplanetary Movement" },
   ];
@@ -46,11 +47,11 @@ export function getProvincePhaseRailLabels(
 
 export function createInitialProvinceClock(): ProvinceClock {
   return Object.freeze({
-    gameTurn: 0,
+    gameTurn: 1,
     strategicStage: "setup",
     playerTurnOrdinal: 0,
     turnSlot: 1,
-    activeRole: "insurgent",
+    activeRole: "hegemony",
     phase: "setup_purchase_deploy",
     segment: "setup",
     interruptStack: Object.freeze([]),
@@ -82,8 +83,7 @@ export function advanceProvinceClock(
   switch (clock.phase) {
     // --- Setup Sequence (§1.1) ---
     case "setup_purchase_deploy":
-      return Object.freeze({ ...clock, phase: "setup_pdb_init", segment: "setup" });
-    case "setup_pdb_init":
+      if (clock.activeRole === "hegemony") return Object.freeze({ ...clock, activeRole: "insurgent" });
       return Object.freeze({ ...clock, phase: "setup_characters_possessions", segment: "setup" });
     case "setup_characters_possessions":
       if (hqMode !== "disabled") {
@@ -94,22 +94,13 @@ export function advanceProvinceClock(
           segment: "setup",
         });
       }
-      return Object.freeze({
-        ...clock,
-        gameTurn: 1,
-        strategicStage: "reinforcements",
-        playerTurnOrdinal: 0,
-        turnSlot: 1,
-        activeRole: "insurgent",
-        phase: "reinforcements_and_fp",
-        segment: "reinforcements",
-      });
+      // With HQ disabled, proceed directly to the first reinforcement window.
     case "setup_hq_select":
       return Object.freeze({
         ...clock,
         gameTurn: 1,
         strategicStage: "reinforcements",
-        playerTurnOrdinal: 0,
+        playerTurnOrdinal: 1,
         turnSlot: 1,
         activeRole: "insurgent",
         phase: "reinforcements_and_fp",
@@ -121,11 +112,8 @@ export function advanceProvinceClock(
       return Object.freeze({
         ...clock,
         strategicStage: "player_turn",
-        playerTurnOrdinal: clock.playerTurnOrdinal + 1,
-        turnSlot: 1,
-        activeRole: "insurgent",
         phase: "active_healing",
-        segment: "insurgent_turn",
+        segment: clock.turnSlot === 1 ? "insurgent_turn" : "hegemony_turn",
       });
 
     case "active_healing":
@@ -175,12 +163,12 @@ export function advanceProvinceClock(
         // Transition to Hegemony Player Turn (turnSlot 2, playerTurnOrdinal + 1)
         return Object.freeze({
           ...clock,
-          strategicStage: "player_turn",
+          strategicStage: "reinforcements",
           playerTurnOrdinal: clock.playerTurnOrdinal + 1,
           turnSlot: 2,
           activeRole: "hegemony",
-          phase: "active_healing",
-          segment: "hegemony_turn",
+          phase: "reinforcements_and_fp",
+          segment: "reinforcements",
         });
       }
       // End of Hegemony Player Turn -> Control Checkpoint (strict sub-step order)
@@ -204,6 +192,7 @@ export function advanceProvinceClock(
       return Object.freeze({
         ...clock,
         gameTurn: clock.gameTurn + 1,
+        playerTurnOrdinal: clock.playerTurnOrdinal + 1,
         strategicStage: "reinforcements",
         turnSlot: 1,
         activeRole: "insurgent",
@@ -222,6 +211,7 @@ export function advanceProvinceClock(
  * - Resets per-phase orbital rescue usage flags.
  */
 export function resolveEndOfInsurgentPlayerTurn(state: ProvinceState): ProvinceState {
+  if (state.clock.turnSlot !== 1) return state;
   const nextHq = decrementHqCooldown(state.hq);
   const nextPlanets = Object.fromEntries(
     Object.entries(state.planets).map(([pid, planet]) => [
@@ -258,7 +248,7 @@ export function resolveEndOfHegemonyCheckpoint(
   readonly victoryResult: unknown;
   readonly expiredForcePoints: Readonly<Record<Role, number>>;
 } {
-  let expiredForcePoints: Readonly<Record<Role, number>> = {
+  const expiredForcePoints: Readonly<Record<Role, number>> = {
     insurgent: getAuthoritativeForcePoints(state, "insurgent"),
     hegemony: getAuthoritativeForcePoints(state, "hegemony"),
   };
@@ -280,6 +270,7 @@ export function resolveEndOfHegemonyCheckpoint(
         hq: hqAfterExpiry,
         economy: Object.freeze({
           ...state.economy,
+          pdbUpgradesThisTurn: {},
           forcePointsByRole: Object.freeze({ insurgent: 0, hegemony: 0 }),
         }),
       });
@@ -315,8 +306,18 @@ export function resolveEndOfHegemonyCheckpoint(
 
   return Object.freeze({
     state: finalState,
-    hqResult,
+    hqResult: { ...hqResult, state: finalHq },
     victoryResult: capturedVictoryResult,
     expiredForcePoints: Object.freeze(expiredForcePoints),
   });
+}
+
+/** Advance a full snapshot so leftover deployment points never enter turn one. */
+export function advanceProvincePhase(state: ProvinceState): ProvinceState {
+  const clock = advanceProvinceClock(state.clock, state);
+  if (state.clock.strategicStage !== "setup" || clock.strategicStage === "setup") return { ...state, clock };
+  return {
+    ...state, clock, hq: { ...state.hq, insurgentPrivateBalance: 0 },
+    economy: { ...state.economy, forcePointsByRole: { insurgent: 0, hegemony: 0 } },
+  };
 }

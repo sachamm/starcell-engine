@@ -1,0 +1,46 @@
+{
+  "missions": {
+    "insurgent": "7c1e3a263775cc326a077b7a86f5d2ae0da90b2cbab10943ddf72b221594d0da",
+    "hegemony": "d5f9e608d101fbb02665a72a11847394cccd63f2554a53d08fcbe6b0f1f05773"
+  },
+  "escort": {
+    "insurgent": "c39395793405b68a40e9254fb2bad5b454ae81922a6e7242df1a82a16c4f39ea",
+    "hegemony": "0515b2f7eacd2a0be3ae4b04180dc9500feb03b72e57ebfe1bfa73f6474ddfd3"
+  },
+  "purchase": {
+    "insurgent": "28349d13d3e9d08c035b6264e483050269097860a5332d75816374abd7295d85",
+    "hegemony": "de56d3a878b45ce6859da88a2df324669411e4a488dcce61e4dee97a6bf6001a"
+  },
+  "squad": {
+    "insurgent": "ba740cd9934bb01cb8ded95724fef1cf1ee13bdd59785e70ae90cfbfc6d73785",
+    "hegemony": "2b8f9728c7260b4201589f50025267c0db4a46151f7b7b4b9527f6268cc1dbe2"
+  },
+  "reaction": {
+    "insurgent": "c0e04afaf4badf5b20fc04bb153647321f5ba9201565c5c4c4a6ea2634965a0a",
+    "hegemony": "70a844af8ac92dce6a0496257b6e9bf6a8efcf5d7501f4790bd8e736787e55ec"
+  },
+  "escape": {
+    "insurgent": "0d0047867bc9d2f82ac47613c7abb4c4b6922d1807f979a53d1849a4203b327b",
+    "hegemony": "d97c6b52c48541fea221170bb9dbcc28a037ceac768f14626dcfbbd2dba091db"
+  },
+  "allocated": {
+    "insurgent": "46fd8a6c9316c11ef8d0de3f6240e24dd0b1f96b0c055601111c4d281503db44",
+    "hegemony": "f46a7134b5204e6aafbc51502f844ae83b30df9e846aa76e1a37e38c0d1a7e7a"
+  },
+  "mission-item": {
+    "insurgent": "b9150dc4005e009361f28c4106ac14d6bf0c411f89f3fb100ac9ca2c58d91784",
+    "hegemony": "e39d74798b25f6f1ab313ba99f782db3c0142eb033084f90a1f0ec12fa4874db"
+  },
+  "military-item": {
+    "insurgent": "c60fcaf45244913413d1558750dd0bc2cdbee8b31ffea173f33374de82a3a2f4",
+    "hegemony": "baeabca34390bb148c3cba35f98eecb8711fe0f8a03826f563efc3b40ddd65a4"
+  },
+  "wild": {
+    "insurgent": "f93c9318f4cc9df937da7d073303feff7f0977ffb38a66f29b21fae8c0109336",
+    "hegemony": "c3e0e73d4e678831c1b231b4f1e019a91e52743a1f8c1125a0d51faf52790e8f"
+  },
+  "urban": {
+    "insurgent": "03abd160cf1501e4cdcb8ba2f83d843bb8080af9c6d9ab84f5a05939b25a74c7",
+    "hegemony": "00c1a3c5b2336dd26ef3200d6db348cb553bcb06422dcdc1ecb068c92ff4f680"
+  }
+}

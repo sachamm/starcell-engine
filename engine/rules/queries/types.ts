@@ -18,6 +18,8 @@ import type {
 } from "../../core/ids.js";
 
 export interface Fraction {
+  readonly exactNumerator?: string;
+  readonly exactDenominator?: string;
   readonly numerator: number;
   readonly denominator: number;
 }
@@ -106,6 +108,8 @@ export interface SearchOddsPreview {
   readonly breakdown: CheckBreakdown;
   readonly foundProbability: Fraction;
   readonly consumesRng: boolean;
+  readonly publicBaseSearchStrength?: number;
+  readonly searcherBonusDelta?: number;
 }
 
 export interface ExposurePreview {
@@ -131,6 +135,7 @@ export interface OperativeCombatRoundPreview {
   readonly attackerWoundRange: readonly [number, number];
   readonly defenderWoundRange: readonly [number, number];
   readonly captureProbability: Fraction;
+  readonly captureMarkProbability?: Fraction;
 }
 
 export interface BreakOffPreview {
@@ -142,6 +147,7 @@ export interface BreakOffPreview {
 }
 
 export interface MissionSummaryPreview {
+  readonly exactFraction?: Fraction;
   readonly missionCode: MissionCode;
   readonly bonusDraws: number;
   readonly breakdown: CheckBreakdown;
@@ -220,6 +226,7 @@ export interface HealingExplanation {
 }
 
 export interface VictoryExplanation {
+  readonly winningPredicateId?: EntityId;
   readonly contributions?: {
     readonly worlds: number;
     readonly captives: number;
@@ -264,6 +271,8 @@ export interface RulesQuerySet {
       readonly searcherIds: readonly EntityId[];
       readonly leaderId?: OperativeId | null;
       readonly declaredItemIds?: readonly PossessionId[];
+      readonly declaredSearcherItemIds?: readonly PossessionId[];
+      readonly searcherBonusDelta?: number;
       readonly targetGroupId?: EntityId | null;
     },
   ): Preview<SearchOddsPreview>;
@@ -300,7 +309,13 @@ export interface RulesQuerySet {
       readonly activeDefenderIds: readonly OperativeId[];
       readonly declaredItemIds?: readonly PossessionId[];
       readonly attackerIds?: readonly OperativeId[];
+      readonly attackerComponents?: readonly (number | bigint)[];
+      readonly defenderComponents?: readonly (number | bigint)[];
       readonly source?: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
+      readonly breakOffAttempt?: "none" | "inactive_only" | "all";
+      readonly round?: number;
+      readonly creatureId?: CreatureId;
+      readonly creatureWounds?: number;
     },
   ): Preview<OperativeCombatRoundPreview>;
 
@@ -312,6 +327,8 @@ export interface RulesQuerySet {
       readonly attempt: "none" | "inactive_only" | "all";
       readonly activeDefenderIds?: readonly OperativeId[];
       readonly attackerIds?: readonly OperativeId[];
+      readonly attackerComponents?: readonly (number | bigint)[];
+      readonly defenderComponents?: readonly (number | bigint)[];
       readonly mode?: CombatMode;
       readonly objective?: CombatObjective;
       readonly source?: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
@@ -327,10 +344,25 @@ export interface RulesQuerySet {
     view: ObservedState,
     catalog: PublicCatalog,
     params: {
-      readonly environId: EnvironId;
+      readonly expandedDiceRows?: readonly import("../../core/campaign.js").ExpandedDiceRowDef[];
+      readonly evasion?: number;
+      readonly transportOffense?: number;
+      readonly environId?: EnvironId;
+      readonly planetId?: PlanetId;
       readonly missionCode: MissionCode;
       readonly memberIds: readonly OperativeId[];
       readonly declaredItemIds?: readonly PossessionId[];
+      readonly bonusDrawDelta?: number;
+      readonly bonusDrawsBlocked?: boolean;
+      readonly maxBonusDraws?: number;
+      readonly homeworldRoyaltyDrawDelta?: number;
+      readonly sovereignDiplomacyDrawDelta?: number;
+      readonly deckComposition?: {
+        readonly drawPileSize: number;
+        readonly drawPileHits: number;
+        readonly discardPileSize: number;
+        readonly discardPileHits: number;
+      };
     },
   ): Preview<MissionSummaryPreview>;
 

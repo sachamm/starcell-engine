@@ -1,10 +1,17 @@
 import { Portrait } from "./Artwork.js";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { resolveCharacterDef } from "../../../core/character-resolve.js";
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
+import type { ObservedStateV2 } from "../../../core/observation.js";
 import type { ObservedMilitaryEntry } from "../../../core/projection/types.js";
 import { explainPlanetControl, type RulesQuerySet } from "../../../rules/queries/index.js";
+import { resolveEffectiveMissionMinLetters } from "../../../rules/queries/tables.js";
+import { provinceObservation, provinceStacks } from "../../view-model/deployment.js";
 import { formatOperativeLaneLabel } from "../../view-model/list-view.js";
+import { previewLiveDomino } from "../../view-model/live-decision.js";
+import { forecastDestinationMissions } from "../../view-model/mission-dossier.js";
+import { DestinationMissionForecastCard } from "./MovementBoard.js";
 import {
   formatLoyaltyLevel,
   formatHealingReadinessBadge,
@@ -20,6 +27,7 @@ import {
   buildSpeciesTooltip,
   buildTransportTooltip,
   buildUnitTooltip,
+  formatControlConversionRule,
 } from "../../view-model/rules-glossary.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 import { Tooltip } from "./Tooltip.js";
@@ -32,6 +40,7 @@ export interface RightPanelProps {
   readonly fallbackFocusEl: HTMLElement | null;
   readonly showDeployTab?: boolean;
   readonly deploymentTabContent?: ComponentChildren;
+  readonly hqIntelSlot?: ComponentChildren;
   readonly openMobile: boolean;
   readonly activeTab: RightPanelTab;
   readonly onLocate: (planetId: string, environId: string) => void;
@@ -63,6 +72,7 @@ function groupVisibleUnits(entries: readonly ObservedMilitaryEntry[]) {
 export function RightPanel({
   showDeployTab = false,
   deploymentTabContent = null,
+  hqIntelSlot = null,
   onCloseMobile,
   returnFocusEl,
   fallbackFocusEl,
@@ -116,7 +126,6 @@ export function RightPanel({
   const environ =
     planet?.environs.find((e) => e.id === selectedEnvironId) ?? planet?.environs[0];
 
-  const charById = new Map(catalog.characters.map((c) => [c.id, c]));
   const posById = new Map(catalog.possessions.map((p) => [p.id, p]));
   const unitById = new Map(catalog.units.map((u) => [u.id, u]));
   const trpById = new Map(catalog.transports.map((t) => [t.id, t]));
@@ -125,10 +134,30 @@ export function RightPanel({
   const sysEnv = sysPlanet?.environs.find((e) => e.id === environ?.id);
   const backdropUrl = sysPlanet?.assetRefs?.backdrop ? assetMap[sysPlanet.assetRefs.backdrop] : undefined;
 
+  const isProvince = catalog.ruleset.tier === "province";
+  const observedV2 = observed as ObservedState & Partial<ObservedStateV2>;
+  const oncePerGameCreaturesUsed = observedV2.oncePerGameCreaturesUsed ?? [];
+  const permanentElim = catalog.ruleset.variantFlags.permanentOperativeEliminationWithCappedSubs === true;
+  const subCapDefault = observed.viewerRole === "insurgent" ? 5 : 3;
+  const retiredSubs = observedV2.retiredSubstituteCountByRole?.[observed.viewerRole] ?? 0;
+
   const preview = planet && (queries?.explainPlanetControl ?? explainPlanetControl)(observed, catalog, planet.id);
   const lifecycle = preview?.kind === "exact"
-    ? formatPlanetControlLifecycle(preview.value)
+    ? formatPlanetControlLifecycle(preview.value, planet?.popularSurgeEnvironId !== null, catalog.ruleset.tier)
     : null;
+  const controlConversionDomino =
+    isProvince && planet && planet.controlState === "rebellion"
+      ? previewLiveDomino(observed, catalog, {
+          sourcePlanetId: planet.id,
+          family: "insurgent_control_acquired",
+          direction: "toward_insurgent",
+          shiftMagnitude: 2,
+        })
+      : null;
+  const environMissionForecast =
+    activeTab === "inspect" && environ
+      ? forecastDestinationMissions(observed, catalog, environ.id, [], { allowLocationOnly: true })
+      : null;
 
   const creatureDef =
     sysEnv?.creatureId !== null && sysEnv?.creatureId !== undefined
@@ -139,25 +168,50 @@ export function RightPanel({
       ? catalog.speciesProfiles.find((s) => s.id === sysEnv.localPopulaceProfileId)
       : undefined;
 
-  const allOperatives = activeTab !== "roster" ? [] : planets.flatMap((p) =>
-    p.environs.flatMap((e) =>
-      e.operatives.map((op) => ({
+  const spaceStacks = provinceStacks(observed);
+  const allOperatives = activeTab !== "roster" ? [] : [
+    ...planets.flatMap((p) =>
+      p.environs.flatMap((e) =>
+        e.operatives.map((op) => ({
+          op,
+          planetId: p.id,
+          environId: e.id,
+          planetName: planetDefs.get(p.id)?.name ?? "World",
+          environName:
+            planetDefs.get(p.id)
+              ?.environs.find((se) => se.id === e.id)?.name ?? "Location",
+          spaceKind: null as "orbit" | "drift" | null,
+        })),
+      ),
+    ),
+    ...spaceStacks.flatMap(({ kind, id, stack }) =>
+      stack.operatives.map((op) => ({
         op,
-        planetId: p.id,
-        environId: e.id,
-        planetName: planetDefs.get(p.id)?.name ?? "World",
-        environName:
-          planetDefs.get(p.id)
-            ?.environs.find((se) => se.id === e.id)?.name ?? "Location",
+        planetId: kind === "orbit" ? id : "",
+        environId: "",
+        planetName: kind === "orbit" ? (planetDefs.get(id)?.name ?? id) : "Deep Space",
+        environName: kind === "orbit" ? "Orbit" : `Drift · ${id}`,
+        spaceKind: kind,
       })),
     ),
-  );
+  ];
+  const activeSubstituteCount = allOperatives.filter(
+    ({ op }) => op.role === observed.viewerRole && /^(?:vh_)?sub_/.test(op.id),
+  ).length;
+  const remainingSubstitutes = Math.max(0, subCapDefault - activeSubstituteCount - retiredSubs);
+  const spaceMilitarySummary = activeTab !== "roster" ? [] : spaceStacks
+    .filter(({ stack }) => stack.military.length > 0)
+    .map(({ kind, id, stack }) => ({
+      key: `${kind}:${id}`,
+      label: kind === "orbit" ? `${planetDefs.get(id)?.name ?? id} Orbit` : `Drift · ${id}`,
+      units: groupVisibleUnits(stack.military),
+    }));
 
   const words = search.trim().toLowerCase().split(/\s+/);
   const filteredOperatives = allOperatives.filter(({ op, planetName, environName, environId }) => {
     const own = op.role === observed.viewerRole;
     const terms = [
-      charById.get(op.id)?.name, planetName, environName, op.role,
+      resolveCharacterDef(catalog, op)?.name, planetName, environName, op.role,
       own && op.transportId ? trpById.get(op.transportId)?.name : "",
       ...(own ? op.ownedPossessionIds ?? [] : []).map((id) => posById.get(id)?.name),
     ].join(" ").toLowerCase();
@@ -175,8 +229,9 @@ export function RightPanel({
       Number(a.op.role !== observed.viewerRole) - Number(b.op.role !== observed.viewerRole));
   } else if (rank) {
     filteredOperatives.sort((a, b) =>
-      (charById.get(b.op.id)?.[rank] ?? -1) - (charById.get(a.op.id)?.[rank] ?? -1));
+      (resolveCharacterDef(catalog, b.op)?.[rank] ?? -1) - (resolveCharacterDef(catalog, a.op)?.[rank] ?? -1));
   }
+  const planetOrbit = planet ? provinceObservation(observed).orbits?.[planet.id] : undefined;
   const concealedIcon = assetMap["assets/icons/status_concealed_stack.svg"];
 
   return (
@@ -307,7 +362,7 @@ export function RightPanel({
                 )}
 
                 {environ.operatives.map((op) => {
-                  const character = charById.get(op.id);
+                  const character = resolveCharacterDef(catalog, op);
                   const portrait = character?.assetRefs?.portrait && assetMap[character.assetRefs.portrait];
                   return (
                     <Tooltip key={op.id} content={buildOperativeTooltip(op, character, catalog)} enabled={tooltipsEnabled}>
@@ -351,8 +406,11 @@ export function RightPanel({
                 <h3>Missions</h3>
                 {environ.missionGroups.map((group) => {
                   const mission = catalog.missions.find((m) => m.code === group.missionCode && m.role === group.role);
+                  const requiredLetters = mission
+                    ? resolveEffectiveMissionMinLetters(mission, planet.loyalty)
+                    : 1;
                   const members = environ.operatives.filter((op) => group.memberIds.includes(op.id))
-                    .map((op) => charById.get(op.id)?.name).filter(Boolean);
+                    .map((op) => resolveCharacterDef(catalog, op)?.name).filter(Boolean);
                   return (
                     <div key={group.id} class="sp-mission-line">
                       <div class="sp-inspector-line">
@@ -360,13 +418,58 @@ export function RightPanel({
                         <span data-side={group.role}>{group.role === "insurgent" ? "INS" : "HEG"}</span>
                       </div>
                       <span>{group.aborted ? "Aborted" : mission
-                        ? `Letters ${group.accumulatedLetters} · Minimum ${mission.minLetters}`
+                        ? `Letters ${group.accumulatedLetters} · Minimum ${requiredLetters}`
                         : `${group.accumulatedLetters} letters`}</span>
                       <p class="sp-muted">{group.isCamp ? "Camp" : members.join(", ")}</p>
                     </div>
                   );
                 })}
               </section>
+            )}
+
+            {planetOrbit && (planetOrbit.military.length > 0 || planetOrbit.operatives.length > 0) && (
+              <section class="sp-section" aria-label="Orbital forces">
+                <h3>Orbit</h3>
+                {planetOrbit.military.length > 0 && (
+                  <div class="sp-lane-box">
+                    {groupVisibleUnits(planetOrbit.military).map(({ entry, count }, idx) => (
+                      <div key={`orb_mil_${idx}`} class="sp-force-row">
+                        <span>
+                          {entry.kind === "concealed_stack"
+                            ? `${entry.role === "insurgent" ? "INS" : "HEG"} Concealed ×${count}`
+                            : `${entry.role === "insurgent" ? "INS" : "HEG"} · ${unitById.get(entry.templateId)?.name ?? "Unit"}${count > 1 ? ` ×${count}` : ""}`}
+                        </span>
+                        <span class="sp-pill">
+                          {entry.kind === "concealed_stack" ? "Unknown" : `${entry.environCombat * count} SP`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {planetOrbit.operatives.map((op) => {
+                  const def = resolveCharacterDef(catalog, op);
+                  return (
+                    <div key={op.id} class="sp-op-mini-row">
+                      <div>
+                        <strong>{def?.name ?? "Operative"}</strong>
+                        <div class="sp-muted">
+                          {op.role === "insurgent" ? "INS" : "HEG"} · Orbit · {formatOperativeLaneLabel(op.lane)}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+
+            {hqIntelSlot !== null && (
+              <section class="sp-section" aria-label="HQ Intelligence" data-testid="hq-intel-slot">
+                {hqIntelSlot}
+              </section>
+            )}
+
+            {environMissionForecast !== null && (
+              <DestinationMissionForecastCard forecast={environMissionForecast} />
             )}
 
             <section class="sp-section" aria-label="Planet Control Lifecycle">
@@ -377,7 +480,8 @@ export function RightPanel({
                 <dt>Loyalty</dt><dd>{formatLoyaltyLevel(planet.loyalty)}{lifecycle?.loyaltyLocked && planet.loyalty !== null && " (locked)"}</dd>
                 <dt>Defense base</dt><dd>Level {planet.pdbLevel} · {planet.pdbStatus.toUpperCase()}</dd>
               </dl>
-              {lifecycle && (
+              <p class="sp-muted" data-testid="control-conversion-rule">{formatControlConversionRule(catalog.ruleset)}</p>
+              {lifecycle ? (
                 <>
                   <div data-testid="rebellion-yield-readout">
                     Rebellion yield · {lifecycle.rebellionYieldLabel}
@@ -388,17 +492,31 @@ export function RightPanel({
                     )}
                   </div>
                   <details class="sp-inspector-rules">
-                    <summary>Control and repair</summary>
-                    <p>Base repair · {lifecycle.nextBaseRepairParityLabel}</p>
+                    <summary>{isProvince ? "Control and defense upgrades" : "Control and repair"}</summary>
+                    <p>{isProvince ? lifecycle.nextBaseRepairParityLabel : `Base repair · ${lifecycle.nextBaseRepairParityLabel}`}</p>
                     <ul>
                       {lifecycle.nextTransitionChecklist.map((req) => <li key={req}>{req}</li>)}
                     </ul>
                   </details>
                 </>
+              ) : (
+                <p class="sp-muted" data-testid="planet-control-unknown">Unknown</p>
+              )}
+              {controlConversionDomino?.kind === "exact" && controlConversionDomino.value.triggered && (
+                <div class="sp-inspector-domino" data-testid="domino-control-preview">
+                  <strong>Control conversion Domino preview</strong>
+                  <ul>
+                    {controlConversionDomino.value.affectedPlanets.map((ap) => (
+                      <li key={ap.planetId}>
+                        {`${planetDefs.get(ap.planetId)?.name ?? ap.planetId}: ${ap.beforeLoyalty} → ${ap.afterLoyalty}`}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </section>
 
-            {(creatureDef || speciesDef || sysEnv?.tacticalHint || sysPlanet?.description || sysEnv?.description) && (
+            {(creatureDef || speciesDef || oncePerGameCreaturesUsed.length > 0 || sysEnv?.tacticalHint || sysPlanet?.description || sysEnv?.description) && (
               <section class="sp-section" aria-label="Location details">
                 <h3>Field notes</h3>
                 {sysEnv?.tacticalHint && <p class="sp-inspector-hint">{sysEnv.tacticalHint}</p>}
@@ -412,7 +530,10 @@ export function RightPanel({
                           {assetMap[`assets/icons/${creatureDef.id}.svg`] && (
                             <img src={assetMap[`assets/icons/${creatureDef.id}.svg`]} alt="" aria-hidden="true" width="18" height="18" />
                           )}
-                          <span>{creatureDef.name}</span>
+                          <span>
+                            {creatureDef.name}
+                            {oncePerGameCreaturesUsed.includes(creatureDef.id) ? " (Used)" : ""}
+                          </span>
                           <span class="sp-chip sp-chip-alert">{`${creatureDef.combat}/${creatureDef.endurance}`}</span>
                         </div>
                       </Tooltip>
@@ -428,6 +549,14 @@ export function RightPanel({
                         </div>
                       </Tooltip>
                     )}
+                  </div>
+                )}
+                {oncePerGameCreaturesUsed.length > 0 && (
+                  <div class="sp-muted" data-testid="once-per-game-creatures-used">
+                    Once-per-game creatures used:{" "}
+                    {oncePerGameCreaturesUsed
+                      .map((cid) => catalog.creatures.find((c) => c.id === cid)?.name ?? cid)
+                      .join(", ")}
                   </div>
                 )}
                 {sysEnv?.description && <p class="sp-muted">{sysEnv.description}</p>}
@@ -449,6 +578,12 @@ export function RightPanel({
                   {ratings.map(([stat, label]) => <option key={stat} value={stat}>{label} ↓</option>)}
                 </select>
               </div>
+              {permanentElim && (
+                <div class="sp-chip-row" data-testid="permanent-elimination-status">
+                  <span class="sp-chip sp-chip-alert">Permanent Elimination</span>
+                  <span class="sp-pill">{`Substitutes remaining: ${remainingSubstitutes}/${subCapDefault}`}</span>
+                </div>
+              )}
               <input type="search" aria-label="Search roster" placeholder="Find a name, place, ship or item"
                 value={search} onInput={(event) => setSearch(event.currentTarget.value)} />
               <div class="sp-chip-row sp-inspector-filters">
@@ -479,7 +614,7 @@ export function RightPanel({
             )}
 
             {filteredOperatives.map(({ op, planetId, environId, planetName, environName }) => {
-              const charDef = charById.get(op.id);
+              const charDef = resolveCharacterDef(catalog, op);
               const portrait = charDef?.assetRefs?.portrait ? assetMap[charDef.assetRefs.portrait] : undefined;
               const trpDef =
                 op.transportId !== null && op.role === observed.viewerRole
@@ -571,14 +706,33 @@ export function RightPanel({
                       })}
                     </div>
                   )}
-                  <button type="button" class="sp-roster-locate"
-                    aria-label={`Locate ${charDef?.name ?? "operative"} at ${environName}`}
-                    onClick={() => onLocate(planetId, environId)}>
-                    Inspect {environName} →
-                  </button>
+                  {environId && (
+                    <button type="button" class="sp-roster-locate"
+                      aria-label={`Locate ${charDef?.name ?? "operative"} at ${environName}`}
+                      onClick={() => onLocate(planetId, environId)}>
+                      Inspect {environName} →
+                    </button>
+                  )}
                 </div>
               );
             })}
+            {spaceMilitarySummary.length > 0 && (
+              <div class="sp-lane-box" data-testid="roster-space-units">
+                <span class="sp-lane-title">Orbital &amp; Drift Units</span>
+                {spaceMilitarySummary.map(({ key, label, units }) => (
+                  <div key={key} class="sp-force-row">
+                    <strong>{label}</strong>
+                    <span>
+                      {units.map(({ entry, count }) =>
+                        entry.kind === "concealed_stack"
+                          ? `${entry.role === "insurgent" ? "INS" : "HEG"} ?×${count}`
+                          : `${unitById.get(entry.templateId)?.name ?? "Unit"}${count > 1 ? ` ×${count}` : ""}`,
+                      ).join(", ")}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
 

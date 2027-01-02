@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { assertNoRejection, commitButton } from "./helpers.js";
 
 test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bonus Order", () => {
   test("U3: inline declaredItemIds submission, explicit item.respond toggle, focus trap/return, shortcut suspension, disabled mode reason, ordered shield math", async ({
@@ -13,8 +14,10 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
     const dialog = page.getByRole("dialog", { name: "Item Response Window" });
     await expect(dialog).toBeVisible();
 
-    // Global single-key shortcuts ('l' for list view, '?' for help) MUST be suspended while drawer is open (R3-P2-9)
+    // Global single-key shortcuts ('v' for list view, '?' for help) MUST be suspended while drawer is open (R3-P2-9)
+    await page.keyboard.press("v");
     await page.keyboard.press("l");
+    await expect(page.getByTestId("causal-event-log")).toBeHidden();
     await expect(page.getByRole("table", { name: "Planets table" })).toHaveCount(0);
     await page.keyboard.press("?");
     await expect(page.getByRole("dialog", { name: "Help & Keyboard Shortcuts" })).toHaveCount(0);
@@ -53,7 +56,7 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
     await expect(dialog.getByLabel("Don't ask again this turn")).toBeChecked();
     await dialog.getByLabel("Personal Deflector Shield").check();
     await page.getByRole("button", { name: "Declare Selected Item" }).click();
-    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+    await assertNoRejection(page);
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
     // Open opcombat.engage and verify disabled mode reason + ordered shield math
@@ -68,12 +71,12 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
     // RC3-P2-5: Independent multi-trigger suppression test:
     // Advance through opcombat.engage -> opcombat.posture -> second item.respond with distinct triggerKey ("mission:hegemony_I").
     // Suppressing triggerKey A ("combat:round_gt_1") MUST NOT auto-pass or suppress triggerKey B!
-    await engageDialog.locator(".sp-odds-card button.sp-btn-primary").click();
+    await commitButton(engageDialog).click();
     await expect(engageDialog).toBeHidden();
     await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
     const postureDialog = page.getByRole("dialog");
     await expect(postureDialog).toBeVisible();
-    await postureDialog.locator(".sp-odds-card button.sp-btn-primary").click();
+    await commitButton(postureDialog).click();
     await expect(postureDialog).toBeHidden();
 
     const secondItemBtn = page.getByRole("button", { name: /Open Item Response Window/i });

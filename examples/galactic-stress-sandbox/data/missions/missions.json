@@ -1306,18 +1306,22 @@
       "id": "mis_e_insurgent",
       "code": "E",
       "role": "insurgent",
-      "name": "Resource Requisition",
-      "allowedForCamp": true,
+      "name": "Summon Sovereign",
+      "allowedForCamp": false,
       "minLetters": 1,
-      "maxLetters": 2,
-      "multiLetterBehavior": "bank_or_continue",
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
       "actionDrawMode": "environ_size",
-      "assignPrerequisites": [],
+      "assignPrerequisites": [
+        {
+          "kind": "sovereign_eligible"
+        }
+      ],
       "bonusDrawFormula": {
         "terms": [
           {
             "kind": "max_group_stat",
-            "stat": "leadership",
+            "stat": "diplomacy",
             "coefficient": 1
           }
         ]
@@ -1325,18 +1329,7 @@
       "outcomesByLetterCount": {
         "1": [
           {
-            "kind": "adjust_resource",
-            "target": "actor",
-            "currency": "resources",
-            "delta": 2
-          }
-        ],
-        "2": [
-          {
-            "kind": "adjust_resource",
-            "target": "actor",
-            "currency": "resources",
-            "delta": 4
+            "kind": "summon_sovereign"
           }
         ]
       },
@@ -1349,18 +1342,22 @@
       "id": "mis_e_hegemony",
       "code": "E",
       "role": "hegemony",
-      "name": "Resource Requisition",
+      "name": "Summon Sovereign",
       "allowedForCamp": false,
       "minLetters": 1,
-      "maxLetters": 2,
-      "multiLetterBehavior": "bank_or_continue",
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
       "actionDrawMode": "environ_size",
-      "assignPrerequisites": [],
+      "assignPrerequisites": [
+        {
+          "kind": "sovereign_eligible"
+        }
+      ],
       "bonusDrawFormula": {
         "terms": [
           {
             "kind": "max_group_stat",
-            "stat": "leadership",
+            "stat": "diplomacy",
             "coefficient": 1
           }
         ]
@@ -1368,18 +1365,7 @@
       "outcomesByLetterCount": {
         "1": [
           {
-            "kind": "adjust_resource",
-            "target": "actor",
-            "currency": "resources",
-            "delta": 2
-          }
-        ],
-        "2": [
-          {
-            "kind": "adjust_resource",
-            "target": "actor",
-            "currency": "resources",
-            "delta": 4
+            "kind": "summon_sovereign"
           }
         ]
       },
@@ -1425,7 +1411,6 @@
         ]
       },
       "availableTiers": [
-        "province",
         "galactic"
       ]
     },
@@ -1466,7 +1451,6 @@
         ]
       },
       "availableTiers": [
-        "province",
         "galactic"
       ]
     },
@@ -1507,7 +1491,6 @@
         ]
       },
       "availableTiers": [
-        "province",
         "galactic"
       ]
     },
@@ -1548,7 +1531,6 @@
         ]
       },
       "availableTiers": [
-        "province",
         "galactic"
       ]
     },
@@ -1556,73 +1538,75 @@
       "id": "mis_j_insurgent",
       "code": "J",
       "role": "insurgent",
-      "name": "Counter-Logistics Raid",
+      "name": "Orbital Prisoner Rescue",
       "allowedForCamp": false,
       "minLetters": 1,
       "maxLetters": 1,
       "multiLetterBehavior": "immediate_single",
-      "actionDrawMode": "direct_check",
-      "checkAttribute": "intelligence",
-      "assignPrerequisites": [],
+      "actionDrawMode": "bonus_only",
+      "assignPrerequisites": [
+        {
+          "kind": "friendly_prisoner_in_orbit"
+        }
+      ],
       "bonusDrawFormula": {
         "terms": [
           {
-            "kind": "max_group_stat",
-            "stat": "intelligence",
-            "coefficient": 1
+            "kind": "evasion_plus_transport_offense"
           }
         ]
       },
       "outcomesByLetterCount": {
         "1": [
           {
-            "kind": "adjust_resource",
-            "target": "opponent",
-            "currency": "resources",
-            "delta": -2
+            "kind": "free_prisoners",
+            "scope": "environ",
+            "maxCount": 1
           }
         ]
       },
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "locationScope": "orbit_prisoner"
     },
     {
       "id": "mis_j_hegemony",
       "code": "J",
       "role": "hegemony",
-      "name": "Counter-Logistics Raid",
+      "name": "Orbital Prisoner Rescue",
       "allowedForCamp": false,
       "minLetters": 1,
       "maxLetters": 1,
       "multiLetterBehavior": "immediate_single",
-      "actionDrawMode": "direct_check",
-      "checkAttribute": "intelligence",
-      "assignPrerequisites": [],
+      "actionDrawMode": "bonus_only",
+      "assignPrerequisites": [
+        {
+          "kind": "friendly_prisoner_in_orbit"
+        }
+      ],
       "bonusDrawFormula": {
         "terms": [
           {
-            "kind": "max_group_stat",
-            "stat": "intelligence",
-            "coefficient": 1
+            "kind": "evasion_plus_transport_offense"
           }
         ]
       },
       "outcomesByLetterCount": {
         "1": [
           {
-            "kind": "adjust_resource",
-            "target": "opponent",
-            "currency": "resources",
-            "delta": -2
+            "kind": "free_prisoners",
+            "scope": "environ",
+            "maxCount": 1
           }
         ]
       },
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "locationScope": "orbit_prisoner"
     }
   ]
 }

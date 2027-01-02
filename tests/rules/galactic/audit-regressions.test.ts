@@ -1476,6 +1476,8 @@ describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () =
       chosenOptionId: extracted.chosenOptionIdByEventId?.[eventDef.id] as string,
     }).state;
     assert.deepEqual(replayed.rng, finalState.rng);
+    assert.equal(replayed.rng.algorithm, "xoshiro128ss-v1");
+    assert.equal(state.rng.algorithm, "xoshiro128ss-v1");
     assert.ok(replayed.rng.streams.setup.draws > state.rng.streams.setup.draws);
     assert.deepEqual(replayed.units, finalState.units);
   });

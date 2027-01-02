@@ -15,15 +15,15 @@ import type { HqMode, RuleTableMap, RulesetConfig, RulesTier } from "../../core/
 import type { DecisionKind } from "../../core/decisions.js";
 import type { EnvironId, OperativeId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type {
+  ObservedEnvironV2,
   ObservedHqImmutableFactV2,
   ObservedStateV2,
 } from "../../core/observation.js";
-import type {
-  ObservedDeckSummary,
-  ObservedMissionGroup,
-  ObservedOperative,
-  ObservedTerminalOutcome,
-} from "../../core/projection/types.js";
+
+type ObservedDeckSummary = NonNullable<ObservedStateV2["deckSummary"]>;
+type ObservedMissionGroup = ObservedEnvironV2["missionGroups"][number];
+type ObservedOperative = ObservedEnvironV2["operatives"][number];
+type ObservedTerminalOutcome = NonNullable<ObservedStateV2["terminalOutcome"]>;
 
 /**
  * Opaque host-issued AI randomness interface (zero host RNG internals).
@@ -58,6 +58,19 @@ export interface RulesUnitState {
   /** Viewer-local handle preserved for projection consistency when unit is concealed. */
   readonly concealedHandle?: string;
   readonly concealedFirstObservedSeq?: number;
+  readonly planetId?: PlanetId | null;
+  readonly driftSystemId?: string | null;
+  readonly status?: string;
+  readonly orbitalStackKind?: string | null;
+  readonly spaceCombat?: number;
+  readonly unitClass?: string;
+  readonly creationOrdinal?: number;
+  readonly creationRank?: number;
+  readonly loadedGroundUnitIds?: readonly UnitId[];
+  readonly carrierUnitId?: UnitId | null;
+  readonly revealedThroughHyperjumpTransitId?: string;
+  readonly revealedThroughSearchScopeId?: string;
+  readonly revealedThroughCombatScopeId?: string;
 }
 
 export interface RulesEnvironState {
@@ -97,7 +110,64 @@ export interface RulesPlanetState {
   readonly taxScheduleSlot?: number;
 }
 
+export interface RulesProvinceState {
+  readonly clock: {
+    readonly turnSlot: 1 | 2;
+    readonly playerTurnOrdinal: number;
+    readonly strategicStage: "setup" | "reinforcements" | "player_turn" | "control_checkpoint" | "game_over";
+    readonly segment: string;
+    readonly phase: import("../../core/phases.js").ProvincePhase;
+    readonly activeRole: Role;
+  };
+  readonly orbits: NonNullable<ObservedStateV2["orbits"]>;
+  readonly driftStacks: NonNullable<ObservedStateV2["driftStacks"]>;
+  readonly sovereigns: NonNullable<ObservedStateV2["sovereigns"]>;
+  readonly concealedNav2DeclaredThisSegment?: boolean | null;
+  readonly hqSearchGroupsUsedThisPhase?: readonly string[];
+  readonly searchersConsumedThisPhase?: readonly OperativeId[];
+  readonly closedHqSweepEnvironIds?: readonly EnvironId[];
+  readonly retiredSubstituteCountByRole?: Readonly<Record<Role, number>>;
+  readonly currentTurnAccrualByRole?: Partial<Record<Role, number>>;
+  readonly pdbUpgradesThisTurn?: Readonly<Record<PlanetId, number>>;
+  readonly unitPoolRemaining?: Readonly<Record<UnitTemplateId, number>>;
+  readonly purchasedCaps?: NonNullable<ObservedStateV2["economy"]>["purchasedCaps"];
+  readonly publicEliminatedUnitCountsByTemplate?: ObservedStateV2["publicEliminatedUnitCountsByTemplate"];
+  readonly publicScheduledReinforcementsDeliveredByTemplate?: ObservedStateV2["publicScheduledReinforcementsDeliveredByTemplate"];
+  readonly pendingOffMapRoster?: Readonly<Record<Role, OffMapRoster>>;
+  readonly pendingOffMapEntryByRole?: Partial<Record<Role, OffMapRoster>>;
+  readonly inoperativePossessionIds?: readonly string[];
+  readonly itemRespondOptOutsByRole?: Partial<Record<Role, readonly string[]>>;
+  readonly disclosedPossessionsByRole?: ObservedStateV2["disclosedPossessionsByRole"];
+  readonly searchContinuation?: ObservedStateV2["searchContinuation"];
+  readonly operativeCombatContinuation?: ObservedStateV2["operativeCombatContinuation"];
+  readonly missionSelectionContinuation?: ObservedStateV2["missionSelectionContinuation"];
+  readonly consecutiveNonProgressRounds?: number;
+  readonly frozenParticipantBonuses?: import("../../core/frames.js").OperativeCombatFrame["frozenParticipantBonuses"];
+  readonly provinceSetup?: PublicCatalog["provinceSetup"];
+  readonly pendingDominoQueue?: readonly Readonly<Record<string, unknown>>[];
+  readonly repairedPossessionIdsThisTurn?: readonly string[];
+  readonly interceptionConsumedUnitIdsThisTurn?: readonly UnitId[];
+  readonly attackedPdbUnitIdsThisTurn?: readonly UnitId[];
+  readonly movedWithMilitaryThisOperationsPhaseIds?: readonly string[];
+  readonly openFleetBattleFoughtPlanetIds?: readonly PlanetId[];
+  readonly nextFactSeq?: number;
+}
+
+interface OffMapRoster {
+  readonly operativeIds: readonly OperativeId[];
+  readonly transportIds: readonly string[];
+  readonly heldOperativeIds?: readonly OperativeId[];
+  readonly heldTransportIds?: readonly string[];
+}
+
 export interface RulesHqState {
+  readonly nextFactSeq?: number;
+  readonly inTransitCourierPilotId?: OperativeId | null;
+  readonly inTransitCourierTransportId?: string | null;
+  readonly courierAlreadyDetected?: boolean;
+  readonly attemptBreakOffOnArrival?: boolean;
+  readonly interruptedPendingCheckpoint?: boolean;
+  readonly departureOutcome?: string | null;
   readonly mode: HqMode;
   readonly exists: boolean;
   readonly destroyed: boolean;
@@ -144,6 +214,9 @@ export interface RulesGalacticState {
  * Uses flat maps for copy-on-write structural sharing across Tier 1, Tier 2, and Tier 3 rollouts.
  */
 export interface RulesState {
+  readonly province?: RulesProvinceState | null;
+  readonly sovereignDefs?: PublicCatalog["sovereigns"];
+  readonly characters?: PublicCatalog["characters"];
   readonly campaignId: string;
   readonly scenarioId: string;
   readonly tier: RulesTier;
@@ -164,6 +237,7 @@ export interface RulesState {
   /** Internal continuation, never projected onto the deciding seat. */
   readonly pendingEffectChoice?: {
     readonly groupId: string;
+    readonly unitEffect?: Extract<Effect, { kind: "eliminate_enemy_units" | "subvert_enemy_units" }>;
     readonly choices: Extract<Effect, { kind: "choose_one" }>["options"];
     readonly remaining: readonly Effect[];
     readonly stage: "event" | "outcome" | "failure";
@@ -171,6 +245,7 @@ export interface RulesState {
   readonly pendingMissionSearch?: { environId: string; targetGroupId: string; remainingSearchTypes: string[] } | null;
   readonly pendingMissionCard?: string | null;
   readonly eventOptOuts?: readonly string[];
+  readonly missionPhaseExtraBonusDraws?: number;
   readonly missionEventHistory?: readonly string[];
   readonly missionDraw?: NonNullable<ObservedStateV2["missionDraw"]> | null;
   readonly movedOperativeIds?: readonly OperativeId[];
@@ -200,6 +275,7 @@ export interface RulesState {
         readonly combat: number;
         readonly endurance: number;
         readonly intelligence: number;
+        readonly navigation?: number;
         readonly diplomacy?: number;
         readonly leadership?: number;
       }
@@ -272,7 +348,12 @@ export interface RulesState {
   readonly reorganizationContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   /** Private to a simulated encounter. Only negation can restore confiscated possessions. */
-  readonly combatConfiscations?: Readonly<Record<string, Pick<ObservedOperative, "ownedPossessionIds" | "possessionCount">>>;
+  readonly combatConfiscations?: Readonly<Record<string, Pick<ObservedOperative, "ownedPossessionIds" | "possessionCount"> & {
+    readonly ownerMetadata?: Readonly<Record<string, {
+      readonly inoperative: boolean;
+      readonly usedThisPhaseCount: Readonly<Record<string, number>>;
+    }>>;
+  }>>;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly orderedCombatEnvironId?: string | null;
   readonly pendingBankGroupIds?: readonly string[];
@@ -298,6 +379,18 @@ export interface RulesState {
 export type SimState = Brand<RulesState, "determinized">;
 
 export interface BeliefParticle {
+  readonly hqInTransitCourierPilotId?: OperativeId | null;
+  readonly hqInTransitCourierTransportId?: string | null;
+  readonly hqDepartureDetected?: boolean;
+  readonly hqCourierAlreadyDetected?: boolean;
+  readonly hqAttemptBreakOffOnArrival?: boolean;
+  readonly hqInterruptedPendingCheckpoint?: boolean;
+  readonly currentTurnRelocationCount?: number;
+  readonly currentTurnTreasuryByHypothesis?: {
+    readonly gameTurn: number;
+    readonly relocationBoundaryCrossed: boolean;
+    readonly balanceByRelocationCount: Readonly<Record<number, number>>;
+  };
   readonly availablePossessionIds?: readonly string[];
   /** Pinned reserve samples for sides with known or inferred recruitment history. */
   readonly reserveOperativeIdsByRole?: Partial<Record<Role, readonly string[]>>;

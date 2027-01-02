@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { decisionSurface } from "./helpers.js";
 
 test("orbital sectors, location rows, list and inspector share one selection without submitting", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -58,13 +59,18 @@ test("roster shows only the tooltip for the current operative, ship or possessio
 test("compact inspector opens from a location and restores keyboard focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?mode=fixtures&preset=u1_orbital");
+  await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
+  await page.getByRole("button", { name: "Map View" }).click();
+  await expect(page.locator(".sp-map-stage")).toBeVisible();
   const row = page.locator('[data-environ-id="env_02"]');
   await row.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: "Close inspector" })).toBeFocused();
   await expect(page.locator(".sp-inspector-place h2")).toHaveText("Verdant Basin");
   const inspector = page.getByRole("dialog");
+  await page.keyboard.press("v");
   await page.keyboard.press("l");
+  await expect(page.getByTestId("causal-event-log")).toBeHidden();
   await expect(page.locator(".sp-map-stage")).toBeVisible();
   for (const key of ["Shift+Tab", "Tab", ...Array<string>(12).fill("Tab")]) {
     await page.keyboard.press(key);
@@ -78,7 +84,7 @@ test("compact inspector opens from a location and restores keyboard focus", asyn
 test("space entry has no ground targets and controlled placement previews the chosen world", async ({ page }) => {
   await page.goto("/?mode=live&scenario=scn_spark&role=insurgent");
   const review = page.locator("footer.sp-action-bar .sp-btn-primary");
-  const dialog = page.getByRole("dialog");
+  const dialog = decisionSurface(page);
   await review.click();
   await expect(dialog.getByTestId("deployment-review")).toHaveText("Entry from space");
   await expect(dialog.getByTestId("live-legal-options")).toHaveCount(0);
@@ -87,6 +93,14 @@ test("space entry has no ground targets and controlled placement previews the ch
   await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "1");
 
   await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony");
+  await page.getByRole("tab", { name: "Inspect" }).click();
+  const inspForecast = page.locator(".sp-right-panel").getByTestId("move-mission-forecast");
+  await expect(inspForecast).toContainText(/Mission Likelihoods Here/i);
+  const blockedToggle = inspForecast.locator("details.sp-move-forecast-blocked summary");
+  if (await blockedToggle.isVisible()) {
+    await blockedToggle.click();
+    await expect(inspForecast.locator(".sp-move-blocked-item").first()).toContainText(/\d+\/\d+ cards/);
+  }
   await review.click();
   await expect(dialog.getByRole("button", { name: "Deploy automatically" })).toBeEnabled();
   const options = dialog.getByTestId("live-legal-options");
@@ -94,6 +108,7 @@ test("space entry has no ground targets and controlled placement previews the ch
   await expect(options).not.toContainText("Alpha Minor");
   await options.getByRole("button", { name: /Verdant Fringe/ }).click();
   await expect(dialog.getByTestId("deployment-review")).toContainText("Verdant Fringe");
+  await expect(dialog.getByTestId("move-mission-forecast")).toContainText(/Verdant Fringe/i);
   await expect(dialog.locator(".sp-odds-card")).toContainText("Current control · Alpha Prime");
   await dialog.getByRole("button", { name: "Back" }).click();
   await expect(dialog.getByTestId("deployment-review")).toHaveText("Automatic deployment");
@@ -111,7 +126,7 @@ test("order review preserves staged forces across inspection, shortcuts and comp
   await inspect.click();
   await page.keyboard.press("d");
   await expect(progress).toContainText(/^1\//);
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(decisionSurface(page)).toHaveCount(0);
   await inspect.click();
   await page.setViewportSize({ width: 390, height: 844 });
   await review.click();
@@ -125,13 +140,14 @@ test("keyboard confirmation closes compact staging before the next prompt", asyn
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?mode=live&scenario=scn_spark&role=insurgent");
   await page.getByRole("button", { name: "Staging Tray" }).click();
-  const dialog = page.getByRole("dialog");
-  const confirm = dialog.getByTestId("deployment-confirm-btn");
+  const dialog = decisionSurface(page);
+  const staging = page.getByRole("dialog");
+  const confirm = staging.getByTestId("deployment-confirm-btn");
   await expect(confirm).toBeEnabled();
   await confirm.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "1");
-  await expect(dialog).toHaveCount(0);
+  await expect(staging).toHaveCount(0);
   await expect(page.locator(".sp-right-panel")).toBeHidden();
   await expect(page.locator("footer.sp-action-bar .sp-btn-primary")).toBeEnabled();
   await expect(page.locator("button:focus")).toHaveCount(1);

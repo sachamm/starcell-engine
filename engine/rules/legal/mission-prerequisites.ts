@@ -1,8 +1,58 @@
+import { resolveCharacterDef, resolveCharacterDefById } from "../../core/character-resolve.js";
+import { provinceObservation, provinceStacks } from "./province.js";
 import type { Condition, MissionDef } from "../../core/campaign.js";
 import type { ObservedState, PublicCatalog } from "../../core/client.js";
 import type { EnvironId, MissionCode, OperativeId, Role } from "../../core/ids.js";
 import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { isLoyaltyLocked, oppositeRole, shiftLoyaltyValue } from "../queries/tables.js";
+
+type Declaration = Readonly<Record<string, unknown>>;
+
+/** Partition legacy declarations by owner before applying manifest order to each group. */
+export function normalizeMissionAssignDeclarations(payload: Declaration, manifest: readonly { id: string }[],
+  owner: (item: string) => string | null | undefined): Declaration[] | null {
+  const groups = "assignments" in payload ? payload["assignments"] : [payload];
+  if (!Array.isArray(groups)) return null;
+  const assigned = new Set<string>();
+  function read(source: Declaration): string[] | null {
+    if ("declaredItemIds" in source && "declaredPossessionIds" in source) return null;
+    const raw = "declaredItemIds" in source ? source["declaredItemIds"] :
+      "declaredPossessionIds" in source ? source["declaredPossessionIds"] : [];
+    if (!Array.isArray(raw)) return null;
+    for (const id of raw) {
+      if (typeof id !== "string" || assigned.has(id) || !manifest.some(p => p.id === id)) return null;
+      assigned.add(id);
+    }
+    return raw;
+  }
+  const items = new Map<string, number>();
+  const members: string[][] = [];
+  for (const [index, g] of groups.entries()) {
+    if (!g || typeof g !== "object" || Array.isArray(g)) return null;
+    const ids = "memberIds" in g ? g.memberIds : [];
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== "string") || new Set(ids).size !== ids.length ||
+        (g.isCamp && ids.length)) return null;
+    members.push(ids);
+    const declarations = read(g);
+    if (!declarations) return null;
+    for (const id of declarations) {
+      if (!ids.includes(owner(id))) return null;
+      items.set(id, index);
+    }
+  }
+  const root = "assignments" in payload ? read(payload) : [];
+  if (!root) return null;
+  for (const id of root) {
+    const op = owner(id);
+    const indices = members.flatMap((ids, i) => op && ids.includes(op) ? [i] : []);
+    if (indices.length !== 1) return null;
+    items.set(id, indices[0]!);
+  }
+  return groups.map((g: Declaration, i) => {
+    const { declaredItemIds, ...rest } = g;
+    return { ...rest, declaredPossessionIds: manifest.filter(p => items.get(p.id) === i).map(p => p.id) };
+  });
+}
 
 const CAMP_ALLOWED_MISSION_CODES: ReadonlySet<MissionCode> = new Set([
   "D",
@@ -17,7 +67,10 @@ type ObservedPlanet = NonNullable<ObservedState["planets"]>[number];
 type ObservedEnviron = ObservedPlanet["environs"][number];
 
 export interface ObservedMissionAssignmentCandidate {
-  readonly environId: EnvironId;
+  readonly location?: { readonly kind: "orbit"; readonly planetId: string };
+  readonly sovereignEligible?: boolean;
+  readonly friendlyPrisonerInOrbit?: boolean;
+  readonly environId?: EnvironId;
   readonly missionCode: MissionCode;
   readonly role: Role;
   readonly memberIds: readonly OperativeId[];
@@ -56,16 +109,20 @@ function findObservedLocation(
   return null;
 }
 
-function evaluateObservedCondition(
+type ConditionArea = Pick<ObservedEnviron, "operatives" | "military" | "missionGroups" | "hasInsurgentCamp"> &
+  { readonly id: string | null };
+
+export function evaluateObservedCondition(
   cond: Condition,
   view: ObservedState,
   catalog: PublicCatalog,
   planet: ObservedPlanet,
-  environ: ObservedEnviron,
+  environ: ConditionArea,
   candidate: ObservedMissionAssignmentCandidate,
-): boolean {
+): boolean | "unknown" {
+  const province = catalog.ruleset.tier === "province";
   const enemyRole = oppositeRole(candidate.role);
-  const envDef = findEnvironInCatalog(catalog, environ.id);
+  const envDef = environ.id === null ? undefined : findEnvironInCatalog(catalog, environ.id);
   const actorKind = candidate.isCamp ? "camp" : "operative_group";
   const primaryOpId = candidate.memberIds[0];
 
@@ -140,13 +197,14 @@ function evaluateObservedCondition(
     }
 
     case "enemy_leader_with_military": {
+      if (province && enemyRole !== view.viewerRole) return "unknown";
       const hasEnemyMil = environ.military.some(
         (m) => m.role === enemyRole && (m.kind === "revealed_unit" || m.count > 0),
       );
       if (!hasEnemyMil) return false;
       return environ.operatives.some((o) => {
         if (o.role !== enemyRole || o.lane !== "military_stack") return false;
-        const c = catalog.characters.find((x) => x.id === o.id);
+        const c = resolveCharacterDef(catalog, o);
         return c !== undefined && c.leadership >= 1;
       });
     }
@@ -159,6 +217,34 @@ function evaluateObservedCondition(
       return true;
     }
 
+    case "sovereign_eligible": {
+      if (!province) return candidate.sovereignEligible === true;
+      if (planet.controlState === "rebellion" && !catalog.ruleset.variantFlags.expandedSovereignActivationAndPolitics)
+        return false;
+      const observed = provinceObservation(view).sovereigns;
+      return !!catalog.sovereigns?.some(s => {
+        const runtime = Object.entries(observed ?? {}).find(([key, value]) =>
+          ("sovereignId" in value ? value.sovereignId : key) === s.id)?.[1];
+        if (!runtime || ("status" in runtime ? runtime.status !== "unsummoned" :
+            runtime.activated || runtime.capturedOrRemoved || runtime.assassinated) ||
+            s.homePlanetId !== planet.id || s.homeEnvironId !== environ.id ||
+            !s.sovereignConfig.alignmentEligibility.includes(candidate.role)) return false;
+        const populations = catalog.systems.flatMap(sys => sys.planets).find(p => p.id === planet.id)?.starFaringPopulations ?? [];
+        if (populations.length > 1 && !s.homePopulationId) return false;
+        const home = s.homePopulationId ?? populations[0];
+        let regional = 0, matching = 0;
+        for (const sys of catalog.systems) for (const p of sys.planets) {
+          const state = view.planets?.find(v => v.id === p.id)?.controlState;
+          if (state !== "rebellion" && state !== "insurgent_controlled") continue;
+          if (sys.provinceId === s.provinceId) regional++;
+          if (home && p.starFaringPopulations?.includes(home)) matching++;
+        }
+        return Math.max(regional, matching) >= (s.sovereignConfig.activationThreshold ?? 2);
+      });
+    }
+    case "friendly_prisoner_in_orbit": return province ? provinceStacks(view).some(a =>
+      a.kind === "orbit" && a.id === planet.id && a.stack.operatives.some(o =>
+        o.role === candidate.role && o.lane === "prisoner")) : candidate.friendlyPrisonerInOrbit === true;
     case "friendly_prisoner_present": {
       const envsToCheck = cond.scope === "environ" ? [environ] : planet.environs;
       return envsToCheck.some((e) =>
@@ -175,6 +261,7 @@ function evaluateObservedCondition(
 
     case "pool_nonempty": {
       const targetRole: Role = cond.role === "actor" ? candidate.role : cond.role;
+      if (province && targetRole !== view.viewerRole) return "unknown";
       if (targetRole === candidate.role && candidate.reservePoolNonEmpty !== undefined) {
         return candidate.reservePoolNonEmpty;
       }
@@ -199,12 +286,15 @@ function evaluateObservedCondition(
       return true;
 
     case "possession_deck_nonempty":
+      if (province && (candidate.role !== "insurgent" || view.viewerRole !== "insurgent" ||
+          candidate.possessionDeckNonEmpty === undefined)) return "unknown";
       if (candidate.possessionDeckNonEmpty !== undefined) {
         return candidate.possessionDeckNonEmpty;
       }
       return catalog.possessions.length > 0;
 
     case "co_assigned_mission_can_reach_loyalty": {
+      if (province && candidate.coAssignedCodesInEnviron === undefined) return "unknown";
       if (planet.loyalty === null || isLoyaltyLocked(planet.controlState)) return false;
       const coCodes = new Set<MissionCode>();
       for (const grp of environ.missionGroups) {
@@ -229,9 +319,10 @@ function evaluateObservedCondition(
     case "group_any_min_stat": {
       const members = cond.kind === "actor_min_stat" ? candidate.memberIds.slice(0, 1) : candidate.memberIds;
       const effective = cond.kind === "actor_min_stat" || cond.useEffective;
+      if (province && effective && candidate.role !== view.viewerRole) return "unknown";
       return members.some((id) => {
         const op = environ.operatives.find((o) => o.id === id);
-        const character = catalog.characters.find((c) => c.id === id);
+        const character = op && resolveCharacterDef(catalog, op);
         if (op === undefined || character === undefined) return false;
         const value = effective
           ? getEffectiveOperativeStat(
@@ -244,7 +335,8 @@ function evaluateObservedCondition(
 
     case "actor_has_tag": {
       if (primaryOpId === undefined) return false;
-      const c = catalog.characters.find((x) => x.id === primaryOpId);
+      const op = environ.operatives.find(o => o.id === primaryOpId);
+      const c = resolveCharacterDefById(catalog, op?.characterDefId ?? primaryOpId);
       return c?.tags?.includes(cond.tag) ?? false;
     }
 
@@ -259,17 +351,20 @@ function evaluateObservedCondition(
       return cond.codes.includes(candidate.missionCode);
 
     case "all_of":
-      return cond.conditions.every((sub) =>
-        evaluateObservedCondition(sub, view, catalog, planet, environ, candidate),
-      );
-
-    case "any_of":
-      return cond.conditions.some((sub) =>
-        evaluateObservedCondition(sub, view, catalog, planet, environ, candidate),
-      );
-
-    case "not":
-      return !evaluateObservedCondition(cond.condition, view, catalog, planet, environ, candidate);
+    case "any_of": {
+      const decisive = cond.kind === "any_of";
+      let unknown = false;
+      for (const sub of cond.conditions) {
+        const value = evaluateObservedCondition(sub, view, catalog, planet, environ, candidate);
+        if (value === decisive) return decisive;
+        if (value === "unknown") unknown = true;
+      }
+      return unknown ? "unknown" : !decisive;
+    }
+    case "not": {
+      const value = evaluateObservedCondition(cond.condition, view, catalog, planet, environ, candidate);
+      return value === "unknown" ? value : !value;
+    }
   }
 }
 
@@ -287,6 +382,8 @@ function conditionLabel(cond: Condition, catalog: PublicCatalog): string {
     case "detected_enemy_operative_present": return "a detected enemy operative in this " + cond.scope;
     case "base_state": return (cond.owner === "actor" ? "a friendly" : "an enemy") + " defense base that is " +
       cond.status + (cond.minLevel === undefined ? "" : " at level " + cond.minLevel + " or higher");
+    case "sovereign_eligible": return "an eligible sovereign at home";
+    case "friendly_prisoner_in_orbit": return "a friendly prisoner in orbit";
     case "friendly_prisoner_present": return "a friendly prisoner in this " + cond.scope;
     case "enemy_prisoner_present": return "an enemy prisoner in this " + cond.scope;
     case "group_any_min_stat": return "a group member with " + cond.stat + " of at least " + cond.min;
@@ -304,7 +401,7 @@ function conditionLabel(cond: Condition, catalog: PublicCatalog): string {
     case "environ_type_in": return cond.types.join(" or ") + " terrain";
     case "enemy_leader_with_military": return "an enemy leader with troops here";
     case "active_operatives_lte_starting_count": return "no more than the starting number of active operatives";
-    case "co_located_with": return (catalog.characters.find(c => c.id === cond.operativeId)?.name ?? "a specific operative") + " here";
+    case "co_located_with": return (resolveCharacterDefById(catalog, cond.operativeId)?.name ?? "a specific operative") + " here";
     case "mission_code_in": return "mission " + cond.codes.join(" or ");
     case "not": return "the absence of " + conditionLabel(cond.condition, catalog);
     case "all_of":
@@ -333,12 +430,33 @@ export function evaluateObservedMissionPrerequisites(
   candidate: ObservedMissionAssignmentCandidate,
 ): MissionPrerequisiteEvaluation {
   const reasons: string[] = [];
-  const loc = findObservedLocation(view, candidate.environId);
+  const province = catalog.ruleset.tier === "province";
+  const orbit = province && candidate.location?.kind === "orbit" ? candidate.location.planetId : undefined;
+  const planet = view.planets?.find(p => p.id === orbit);
+  const box = orbit && provinceObservation(view).orbits?.[orbit];
+  const loc = orbit ? planet && box ? { planet, environ: { ...box, id: null, hasInsurgentCamp: false,
+    missionGroups: box.missionGroups ?? [] } } : null : findObservedLocation(view, candidate.environId ?? "");
+  if (province && (["H", "Q"].includes(candidate.missionCode) || (orbit && candidate.missionCode !== "J")))
+    reasons.push("Mission unavailable at this location.");
+  if (orbit && box) {
+    if (catalog.ruleset.corrections.enforceSingleOrbitalRescuePerOrbit && box.orbitalRescueUsedThisPhase)
+      reasons.push("Rescue already attempted in this orbit.");
+    if (!box.operatives.some(o => o.role === candidate.role && o.lane === "prisoner"))
+      reasons.push("A friendly orbital prisoner is required.");
+    if (!box.operatives.some(o => {
+      const def = resolveCharacterDef(catalog, o);
+      return candidate.memberIds.includes(o.id) && o.transportId && !o.transportDamaged &&
+        catalog.transports.some(t => t.id === o.transportId && t.passengers >= candidate.memberIds.length + 1) &&
+        !box.transports?.some(t => (t.id ?? t.transportId) === o.transportId && (t.damaged || t.ownerOperativeId !== o.id)) &&
+        def && getEffectiveOperativeStat({ wounds: o.wounds, activeModifiers: o.statModifiers ?? [] }, def, "navigation") >= 2;
+    })) reasons.push("Rescue requires an owner-pilot with navigation 2.");
+  }
   if (loc === null) {
     return { eligible: false, reasons: [`Unknown environ "${candidate.environId}".`] };
   }
   const missionDef: MissionDef | undefined = catalog.missions.find(
-    (m) => m.code === candidate.missionCode && m.role === candidate.role,
+    (m) => m.code === candidate.missionCode && m.role === candidate.role && (!province ||
+      (m.availableTiers.includes("province") && (m.locationScope ?? "environ") === (orbit ? "orbit_prisoner" : "environ"))),
   );
   if (missionDef === undefined) {
     return {
@@ -354,7 +472,7 @@ export function evaluateObservedMissionPrerequisites(
   const duplicateOnBoard = loc.environ.missionGroups.some(
     (g) => g.role === candidate.role && g.missionCode === candidate.missionCode && !g.aborted,
   );
-  if (duplicateOnBoard) {
+  if (duplicateOnBoard && (!orbit || catalog.ruleset.corrections.enforceSingleOrbitalRescuePerOrbit)) {
     reasons.push(`Mission "${candidate.missionCode}" is already assigned in this Environ.`);
   }
   if (candidate.excludedMissionCodes?.includes(candidate.missionCode)) {
@@ -401,7 +519,7 @@ export function evaluateObservedMissionPrerequisites(
     }
   }
 
-  const met = (cond: Condition) => evaluateObservedCondition(cond, view, catalog, loc.planet, loc.environ, candidate);
+  const met = (cond: Condition) => evaluateObservedCondition(cond, view, catalog, loc.planet, loc.environ, candidate) !== false;
   for (const cond of missionDef.assignPrerequisites) {
     if (!met(cond)) {
       const reason = describeConditionFailure(cond, met, catalog);

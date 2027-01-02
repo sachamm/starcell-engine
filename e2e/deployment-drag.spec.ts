@@ -79,6 +79,9 @@ test("a compact atlas exposes the selected force to drag, cancel or place withou
 test("compact deployment surfaces controlled worlds and blocks incompatible terrain", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?mode=live&scenario=scn_flashpoint&role=insurgent&seed=drag-affinity");
+  await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
+  await page.getByRole("button", { name: "Map View" }).click();
+  await expect(page.locator(".sp-map-stage")).toBeVisible();
   const active = page.getByTestId("map-deployment-banner").locator('[data-drag-piece="deploy"]');
   const cave = page.locator('[data-environ-id="env_04"]');
   const ridge = page.locator('[data-environ-id="env_05"]');

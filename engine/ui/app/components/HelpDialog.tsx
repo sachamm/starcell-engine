@@ -1,20 +1,16 @@
+import { ShortcutRows, type UpdateShortcut } from "./ShortcutRow.js";
 import { useRef } from "preact/hooks";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
-export interface ShortcutMap {
-  readonly toggleView: string;
-  readonly openDecision: string;
-  readonly undo: string;
-  readonly openHelp: string;
-  readonly skipPlayback: string;
-}
+export type { ShortcutMap } from "../preferences.js";
+import type { ShortcutMap } from "../preferences.js";
 
 export interface HelpDialogProps {
   readonly open: boolean;
   readonly shortcutsEnabled: boolean;
   readonly shortcuts: ShortcutMap;
   readonly onToggleShortcutsEnabled: (enabled: boolean) => void;
-  readonly onUpdateShortcut: (key: keyof ShortcutMap, value: string) => void;
+  readonly onUpdateShortcut: UpdateShortcut;
   readonly onClose: () => void;
   readonly returnFocusEl: HTMLElement | null;
   readonly fallbackFocusEl?: HTMLElement | null;
@@ -78,35 +74,7 @@ export function HelpDialog({
 
         <div class="sp-section">
           <h4>Remap Keys</h4>
-          {(
-            [
-              ["toggleView", "Toggle Map / List View"],
-              ["openDecision", "Open Decision Drawer"],
-              ["undo", "Undo Last Reversible Step"],
-              ["skipPlayback", "Skip Remaining Playback Beats"],
-              ["openHelp", "Open Help & Shortcuts"],
-            ] as const
-          ).map(([id, label]) => (
-            <label
-              key={id}
-              style="display:flex;justify-content:space-between;align-items:center;gap:8px;"
-            >
-              <span>{label}</span>
-              <input
-                type="text"
-                maxLength={1}
-                style="width:52px;text-align:center;"
-                aria-label={`${label} shortcut key`}
-                value={shortcuts[id]}
-                onInput={(e) => {
-                  const val = (e.currentTarget as HTMLInputElement).value.trim().slice(0, 1);
-                  if (val.length === 1) {
-                    onUpdateShortcut(id, val.toLowerCase());
-                  }
-                }}
-              />
-            </label>
-          ))}
+          <ShortcutRows shortcuts={shortcuts} update={onUpdateShortcut} />
         </div>
       </div>
     </div>

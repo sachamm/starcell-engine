@@ -1,4 +1,8 @@
-import { canonicalStringify } from "../../core/canonical.js";
+import type { SaveSlotMetadata } from "./save-slots.js";
+import type { PlayerSession, ConcedeResult } from "../../core/session.js";
+import type { ViewUpdate } from "../../core/client.js";
+import type { ObservationBatch } from "../../core/observation.js";
+import { deepCloneJson, canonicalStringify } from "../../core/canonical.js";
 import type {
   GameAction,
   ObservedState,
@@ -37,17 +41,20 @@ export type SoloPersistenceResult =
         | "STORAGE_UNAVAILABLE"
         | "NOT_FOUND"
         | "CORRUPT"
+        | "INCOMPATIBLE_RULESET_VERSION"
+        | "CAMPAIGN_VERSION_MISMATCH"
+        | "CAMPAIGN_FINGERPRINT_MISMATCH"
         | "IMPORT_FAILED";
       readonly message: string;
       readonly offerExport: boolean;
     };
 
 export interface SoloLocalPersistenceClient {
+  captureSlotSnapshot?(metadata: SaveSlotMetadata): Promise<{ metadata: SaveSlotMetadata; payload: string }>;
   saveToLocalSlot(slotKey: string, storage?: SoloStorageLike): Promise<SoloPersistenceResult>;
   loadFromLocalSlot(slotKey: string, storage?: SoloStorageLike): Promise<SoloPersistenceResult>;
   exportOpaqueDownloadPayload(): Promise<
-    | { readonly ok: true; readonly payload: string }
-    | { readonly ok: false; readonly message: string }
+    { readonly ok: true; readonly payload: string } | { readonly ok: false; readonly message: string }
   >;
   importOpaqueDownloadPayload(raw: string): Promise<SoloPersistenceResult>;
 }
@@ -96,21 +103,18 @@ export interface SoloAiDriverOptions {
   readonly aiRole: Role;
   readonly aiClient: SeatClient<Role>;
   readonly aiAgent: SoloAiAgentLike;
-  readonly legalFor: (
-    view: ObservedState,
-    prompt: VisiblePrompt,
-    catalog: PublicCatalog,
-  ) => LegalActionSet;
+  readonly legalFor: (view: ObservedState, prompt: VisiblePrompt, catalog: PublicCatalog) => LegalActionSet;
   readonly queries: RulesQuerySet;
   readonly scheduler: SoloTimerScheduler;
   readonly baseStepDelayMs?: number;
+  readonly workerPort?: AiWorkerPort;
+  readonly publication?: PublicationBarrier;
+  readonly reservedFallbackBudgetMs?: number;
+  readonly segmentMs?: number;
   readonly maxStepsPerBurst?: number;
   readonly maxConsecutiveFailures?: number;
   readonly maxStaleRevisionsPerBurst?: number;
-  readonly onActionCommitted?: (entry: {
-    readonly promptId: string;
-    readonly action: GameAction;
-  }) => void;
+  readonly onActionCommitted?: (entry: { readonly promptId: string; readonly action: GameAction }) => void;
 }
 
 export interface SoloAiDriver {
@@ -133,9 +137,7 @@ const SOLO_BLOB_PREFIX = "solo_v1:";
  * CSPRNG byte filler (e.g. browser `crypto.getRandomValues`), strictly decoupled
  * from `matchSeed` (ADR 0004 D3 / V9).
  */
-export function createIndependentAgentSeed(
-  fillRandomBytes: (bytes: Uint8Array) => Uint8Array,
-): string {
+export function createIndependentAgentSeed(fillRandomBytes: (bytes: Uint8Array) => Uint8Array): string {
   const bytes = new Uint8Array(16);
   fillRandomBytes(bytes);
   let hex = "";
@@ -149,8 +151,7 @@ export function exportAiContinuationEnvelope(
   agent: SoloAiAgentLike,
   agentSeed?: string,
 ): AiContinuationEnvelope | undefined {
-  const seedField =
-    typeof agentSeed === "string" && agentSeed.length > 0 ? { agentSeed } : {};
+  const seedField = typeof agentSeed === "string" && agentSeed.length > 0 ? { agentSeed } : {};
   if (typeof agent.exportState === "function") {
     return {
       format: "exportState",
@@ -411,10 +412,12 @@ export function createSoloSessionStorageWrapper(
   onAfterImport?: () => void,
   agentContinuationBridge?: SoloAgentContinuationBridge,
   agentSeed?: string | SoloAgentSeedBridge,
+  publication?: PublicationBarrier,
 ): SessionStorageClient {
   const seedBridge = toAgentSeedBridge(agentSeed);
   return {
     exportSave: async (): Promise<OpaqueSaveBlob> => {
+      if (publication?.pending()) await publication.waitForSave();
       const aiContinuation = exportAiContinuationEnvelope(aiAgent, seedBridge?.get());
       if (agentContinuationBridge !== undefined) {
         agentContinuationBridge.set(
@@ -424,6 +427,7 @@ export function createSoloSessionStorageWrapper(
         );
       }
       const hostBlob = await hostStorage.exportSave();
+      if (hostBlob.encoded.startsWith("scv3:")) return hostBlob;
       return {
         formatVersion: 1,
         encoded: `${SOLO_BLOB_PREFIX}${JSON.stringify({ hostBlob, aiContinuation })}`,
@@ -431,6 +435,7 @@ export function createSoloSessionStorageWrapper(
       };
     },
     importSave: async (blob: OpaqueSaveBlob): Promise<void> => {
+      publication?.cancelQueuedSaves();
       if (blob.encoded.startsWith(SOLO_BLOB_PREFIX)) {
         const rawParsed: unknown = JSON.parse(blob.encoded.slice(SOLO_BLOB_PREFIX.length));
         if (rawParsed === null || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
@@ -486,6 +491,8 @@ export function createSoloSessionStorageWrapper(
 }
 
 export function createTrustedLocalPersistence(options: {
+  readonly publication?: PublicationBarrier;
+  readonly releasedMetadata?: (metadata: SaveSlotMetadata) => SaveSlotMetadata;
   readonly hostStorage: SessionStorageClient;
   readonly aiAgent?: SoloAiAgentLike;
   readonly agentSeed?: string | SoloAgentSeedBridge;
@@ -493,7 +500,8 @@ export function createTrustedLocalPersistence(options: {
   readonly getDefaultStorage: () => SoloStorageLike | null;
   readonly onAfterImport?: () => void;
 }): SoloLocalPersistenceClient {
-  const { hostStorage, aiAgent, agentSeed, agentContinuationBridge, getDefaultStorage, onAfterImport } = options;
+  const { hostStorage, aiAgent, agentSeed, agentContinuationBridge, getDefaultStorage, onAfterImport } =
+    options;
   const seedBridge = toAgentSeedBridge(agentSeed);
 
   const resolveStorage = (override?: SoloStorageLike): SoloStorageLike | null => {
@@ -508,10 +516,14 @@ export function createTrustedLocalPersistence(options: {
   };
 
   return {
-    async saveToLocalSlot(
-      slotKey: string,
-      storage?: SoloStorageLike,
-    ): Promise<SoloPersistenceResult> {
+    async captureSlotSnapshot(metadata) {
+      if (options.publication?.pending()) await options.publication.waitForSave();
+      const released = options.releasedMetadata?.(metadata) ?? metadata;
+      const result = await this.exportOpaqueDownloadPayload();
+      if (!result.ok) throw new Error(result.message);
+      return { metadata: released, payload: result.payload };
+    },
+    async saveToLocalSlot(slotKey: string, storage?: SoloStorageLike): Promise<SoloPersistenceResult> {
       const target = resolveStorage(storage);
       if (target === null) {
         return {
@@ -522,6 +534,7 @@ export function createTrustedLocalPersistence(options: {
         };
       }
       try {
+        if (options.publication?.pending()) await options.publication.waitForSave();
         const aiContinuation =
           aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent, seedBridge?.get()) : undefined;
         // RC3-P2-4: Only overwrite agentContinuationBridge when aiAgent is present;
@@ -534,7 +547,9 @@ export function createTrustedLocalPersistence(options: {
           );
         }
         const hostBlob = await hostStorage.exportSave();
-        const envelope = encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation);
+        const envelope = hostBlob.encoded.startsWith("scv3:")
+          ? hostBlob.encoded
+          : encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation);
         target.setItem(slotKey, envelope);
         return { ok: true };
       } catch (err) {
@@ -542,8 +557,7 @@ export function createTrustedLocalPersistence(options: {
           return {
             ok: false,
             code: "QUOTA_EXCEEDED",
-            message:
-              "Save failed: browser storage quota exceeded. Use Export Save to download your snapshot.",
+            message: "Save failed: browser storage quota exceeded. Use Export Save to download your snapshot.",
             offerExport: true,
           };
         }
@@ -557,10 +571,7 @@ export function createTrustedLocalPersistence(options: {
       }
     },
 
-    async loadFromLocalSlot(
-      slotKey: string,
-      storage?: SoloStorageLike,
-    ): Promise<SoloPersistenceResult> {
+    async loadFromLocalSlot(slotKey: string, storage?: SoloStorageLike): Promise<SoloPersistenceResult> {
       const target = resolveStorage(storage);
       if (target === null) {
         return {
@@ -589,6 +600,7 @@ export function createTrustedLocalPersistence(options: {
           offerExport: false,
         };
       }
+      options.publication?.cancelQueuedSaves();
       const decoded = decodeTrustedSoloSaveEnvelope(raw);
       if (decoded === null) {
         return {
@@ -609,7 +621,15 @@ export function createTrustedLocalPersistence(options: {
         );
         onAfterImport?.();
         return { ok: true };
-      } catch {
+      } catch (error) {
+        const code = classifyImportFailure(error);
+        if (code)
+          return {
+            ok: false,
+            code,
+            message: "This save requires a matching campaign and rules version. Export it to keep a copy.",
+            offerExport: true,
+          };
         return {
           ok: false,
           code: "IMPORT_FAILED",
@@ -621,6 +641,7 @@ export function createTrustedLocalPersistence(options: {
 
     async exportOpaqueDownloadPayload() {
       try {
+        if (options.publication?.pending()) await options.publication.waitForSave();
         const aiContinuation =
           aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent, seedBridge?.get()) : undefined;
         // RC3-P2-4: Preserve existing bridge continuation when aiAgent is absent!
@@ -634,7 +655,9 @@ export function createTrustedLocalPersistence(options: {
         const hostBlob = await hostStorage.exportSave();
         return {
           ok: true as const,
-          payload: encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation),
+          payload: hostBlob.encoded.startsWith("scv3:")
+            ? hostBlob.encoded
+            : encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation),
         };
       } catch {
         return { ok: false as const, message: "Export failed: unable to serialize snapshot." };
@@ -642,6 +665,7 @@ export function createTrustedLocalPersistence(options: {
     },
 
     async importOpaqueDownloadPayload(raw: string): Promise<SoloPersistenceResult> {
+      options.publication?.cancelQueuedSaves();
       const decoded = decodeTrustedSoloSaveEnvelope(raw);
       if (decoded === null) {
         return {
@@ -662,7 +686,15 @@ export function createTrustedLocalPersistence(options: {
         );
         onAfterImport?.();
         return { ok: true };
-      } catch {
+      } catch (error) {
+        const code = classifyImportFailure(error);
+        if (code)
+          return {
+            ok: false,
+            code,
+            message: "This save requires a matching campaign and rules version. Export it to keep a copy.",
+            offerExport: true,
+          };
         return {
           ok: false,
           code: "IMPORT_FAILED",
@@ -691,6 +723,7 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
 
   let disposed = false;
   let aiBusy = false;
+  let epoch = 0;
   let consecutiveFailures = 0;
   // RC3-P3-1: Carry consecutive stale-revision count across bursts so small maxStepsPerBurst cannot loop indefinitely.
   let consecutiveStaleRevisions = 0;
@@ -718,26 +751,39 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
       return;
     }
     aiBusy = true;
+    const runEpoch = epoch;
     let shouldReschedule = false;
     let lastErrorReason: string | null = null;
     try {
       for (let step = 0; step < maxStepsPerBurst && !disposed; step += 1) {
         const aiView = await aiClient.getView();
-        if (disposed || aiView.observed.phase === "game_over") {
+        if (disposed || epoch !== runEpoch || aiView.observed.phase === "game_over") {
           break;
         }
         const prompt = aiView.observed.visiblePrompts?.find((p) => p.role === aiRole);
         if (prompt === undefined) {
           break;
         }
+        options.publication?.begin(options.segmentMs ?? 500);
         const legal = legalFor(aiView.observed, prompt, aiView.catalog);
-        const action = aiAgent.selectDecision({
+        const input = {
           observed: aiView.observed,
           prompt,
           legal,
           catalog: aiView.catalog,
           queries,
-        });
+        };
+        const action = options.workerPort
+          ? await decideWithFallback(
+              options.workerPort,
+              input,
+              scheduler,
+              options.publication?.remaining() ?? options.segmentMs ?? 500,
+              options.reservedFallbackBudgetMs ?? 50,
+              () => aiAgent.selectDecision(input),
+            )
+          : aiAgent.selectDecision(input);
+        if (disposed || epoch !== runEpoch) break;
         const res = await aiClient.submit({
           expectedView: aiView.view,
           promptId: prompt.promptId,
@@ -745,6 +791,7 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
         });
         if (res.ok) {
           resetRetryBudget();
+          if ("awaitingPeer" in res) return;
           onActionCommitted?.({ promptId: prompt.promptId, action });
           continue;
         }
@@ -767,6 +814,7 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
           });
           if (fallbackRes.ok) {
             resetRetryBudget();
+            if ("awaitingPeer" in fallbackRes) return;
             onActionCommitted?.({ promptId: prompt.promptId, action: fallbackPass });
             continue;
           }
@@ -777,7 +825,12 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
         break;
       }
 
-      if (!disposed && !shouldReschedule && consecutiveFailures < maxConsecutiveFailures) {
+      if (
+        runEpoch === epoch &&
+        !disposed &&
+        !shouldReschedule &&
+        consecutiveFailures < maxConsecutiveFailures
+      ) {
         const followUp = await aiClient.getView();
         if (
           !disposed &&
@@ -788,23 +841,26 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
         }
       }
     } catch {
+      if (epoch !== runEpoch || disposed) return;
       consecutiveFailures += 1;
       lastErrorReason = "Opponent AI encountered an unexpected error.";
       shouldReschedule = consecutiveFailures < maxConsecutiveFailures;
     } finally {
       aiBusy = false;
+      if (runEpoch !== epoch && !disposed) scheduleAiStep();
     }
 
-    if (disposed) {
+    if (disposed || runEpoch !== epoch) {
       return;
     }
 
     if (consecutiveFailures >= maxConsecutiveFailures) {
       emitStatus({
         state: "failed",
-        message:
-          lastErrorReason ??
-          "Opponent AI paused after repeated failures. Retry the AI turn or export your save.",
+        message: options.publication
+          ? "The opponent can't continue right now."
+          : (lastErrorReason ??
+            "Opponent AI paused after repeated failures. Retry the AI turn or export your save."),
         failures: consecutiveFailures,
       });
       return;
@@ -839,7 +895,11 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
 
   return {
     scheduleAiStep,
-    resetRetryBudget,
+    resetRetryBudget: () => {
+      epoch++;
+      options.workerPort?.reset?.();
+      resetRetryBudget();
+    },
     retryAiTurn: () => {
       if (disposed) return;
       resetRetryBudget();
@@ -855,12 +915,323 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
     getStatus: () => currentStatus,
     dispose: () => {
       disposed = true;
+      options.workerPort?.dispose?.();
       unsubscribeAi();
       listeners.clear();
       if (pendingTimer !== null) {
         scheduler.cancel(pendingTimer);
         pendingTimer = null;
       }
+    },
+  };
+}
+
+function classifyImportFailure(error: unknown) {
+  const code = error && typeof error === "object" && "code" in error ? error.code : String(error);
+  for (const id of [
+    "INCOMPATIBLE_RULESET_VERSION",
+    "CAMPAIGN_VERSION_MISMATCH",
+    "CAMPAIGN_FINGERPRINT_MISMATCH",
+  ] as const) {
+    if (String(code).includes(id)) return id;
+  }
+  return null;
+}
+
+export interface AiWorkerPort {
+  decide(input: SoloAiDecisionInput): Promise<GameAction>;
+  fallback?(input: SoloAiDecisionInput): GameAction | Promise<GameAction>;
+  reset?(): void;
+  dispose?(): void;
+}
+
+export async function decideWithFallback(
+  port: AiWorkerPort,
+  input: SoloAiDecisionInput,
+  scheduler: SoloTimerScheduler,
+  remainingMs: number,
+  reservedFallbackBudgetMs: number,
+  fallback: () => GameAction,
+): Promise<GameAction> {
+  const budget = remainingMs - reservedFallbackBudgetMs;
+  const recover = () => port.fallback?.(input) ?? fallback();
+  if (budget <= 0) return recover();
+  let timer: unknown;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = scheduler.schedule(() => reject(new Error("Worker cutoff")), budget);
+    });
+    return await Promise.race([port.decide(input), timeout]);
+  } catch {
+    port.reset?.();
+    return recover();
+  } finally {
+    scheduler.cancel(timer);
+  }
+}
+
+export interface PublicationBarrier {
+  begin(durationMs: number): void;
+  pending(): boolean;
+  remaining(): number;
+  waitForSave(): Promise<void>;
+  cancelQueuedSaves(): void;
+}
+
+/** The host is synchronous behind its promise-based local clients. Start every
+ * snapshot read in the same turn, before allowing any private work to run. */
+export function createHumanSeatPublicationAdapter<R extends Role>(options: {
+  client: SeatClient<R>;
+  session: PlayerSession<R>;
+  scheduler: SoloTimerScheduler;
+  now: () => number;
+  validate: (view: ObservedState, prompt: VisiblePrompt, action: GameAction, catalog: PublicCatalog) => boolean;
+}) {
+  const { client, session, scheduler, now } = options;
+  const views = new Set<(u: ViewUpdate<R>) => void>();
+  const batches = new Set<(b: ObservationBatch) => void>();
+  const statuses = new Set<(s: SoloAiTurnStatus) => void>();
+  let status: SoloAiTurnStatus = { state: "idle", message: null, failures: 0 };
+  let publicStatus = status;
+  const announce = (s: SoloAiTurnStatus) => {
+    publicStatus = s;
+    for (const f of statuses) f(s);
+  };
+  const capture = () => ({
+    view: client.getView(),
+    events: client.getEvents(-1),
+    undo: client.getUndoStatus(),
+    playback: client.getRetainedPlaybackWindow?.(),
+    snapshot: session.getSnapshot(),
+    batch: session.getObservationBatch(),
+    decision: session.getActiveDecision(),
+    disclosure: session.getPostMatchDisclosure(),
+  });
+  type Segment = ReturnType<typeof capture> & {
+    releaseAt: number;
+    consumed: boolean;
+    timer?: unknown;
+    focus?: GameAction["kind"];
+    updates: ViewUpdate<R>[];
+    batches: ObservationBatch[];
+    command?: () => Promise<unknown>;
+    concede?: { promise: Promise<ConcedeResult>; resolve: (result: ConcedeResult) => void };
+  };
+  let active: Segment | undefined;
+  const saves = new Set<{ resolve: () => void; reject: (e: Error) => void }>();
+  const offView = client.subscribe((u) => {
+    if (active) active.updates.push(deepCloneJson(u));
+    else for (const f of views) f(u);
+  });
+  const offBatch = session.subscribe((b) => {
+    if (active) active.batches.push(deepCloneJson(b));
+    else for (const f of batches) f(b);
+  });
+  const release = async (s: Segment) => {
+    if (active !== s) return;
+    if (now() < s.releaseAt) {
+      s.timer = scheduler.schedule(() => void release(s), s.releaseAt - now());
+      return;
+    }
+    try {
+      await s.command?.();
+      if (active !== s) return;
+      if (s.concede) {
+        const terminal = await session.getPostMatchDisclosure();
+        const result: ConcedeResult = terminal
+          ? { ok: true, outcome: terminal.outcome, batch: await session.getObservationBatch() }
+          : await session.concede();
+        s.concede.resolve(result);
+      } else if (s.focus) await client.focusHubTab?.(s.focus);
+    } catch {
+      s.concede?.resolve({ ok: false, code: "ENGINE_FAULT", message: "Concession failed." });
+      status = { state: "failed", failures: 1, message: "The opponent can't continue right now." };
+    } finally {
+      if (active === s) {
+        active = undefined;
+        for (const save of saves) save.resolve();
+        saves.clear();
+        for (const u of s.updates) for (const f of views) f(u);
+        for (const b of s.batches) for (const f of batches) f(b);
+        announce(status);
+      }
+    }
+  };
+  const barrier: PublicationBarrier = {
+    begin(ms) {
+      if (active || ms <= 0) return;
+      const s: Segment = { ...capture(), releaseAt: now() + ms, consumed: false, updates: [], batches: [] };
+      active = s;
+      s.timer = scheduler.schedule(() => void release(s), ms);
+    },
+    remaining: () => (active ? Math.max(0, active.releaseAt - now()) : 0),
+    pending: () => !!active,
+    waitForSave() {
+      if (!active) return Promise.resolve();
+      if (!active.concede) announce({ state: "running", failures: 0, message: "Save queued" });
+      return new Promise((resolve, reject) => saves.add({ resolve, reject }));
+    },
+    cancelQueuedSaves() {
+      if (saves.size && !active?.concede) announce({ state: "idle", message: "Save cancelled", failures: 0 });
+      for (const save of saves) save.reject(new Error("Save cancelled"));
+      saves.clear();
+    },
+  };
+  const stale = { ok: false, code: "STALE_REVISION", message: "The released view has changed." } as const;
+  const invalid = { ok: false, code: "INVALID_DECISION_TOKEN", message: "Decision unavailable." } as const;
+  const half = { ok: true, awaitingPeer: true } as const;
+  async function reserve(s: Segment, action: GameAction, send: () => Promise<unknown>, promptId?: string) {
+    const view = await s.view;
+    const prompt = view.observed.visiblePrompts?.find(
+      (p) =>
+        p.role === client.role && p.kind === action.kind && (promptId === undefined || p.promptId === promptId),
+    );
+    if (active !== s || s.consumed || !prompt || action.kind !== "space.allocateLosses") return false;
+    try {
+      if (!options.validate(view.observed, prompt, action, view.catalog)) return false;
+    } catch {
+      return false;
+    }
+    s.consumed = true;
+    s.command = send;
+    return true;
+  }
+  const published: SeatClient<R> = {
+    role: client.role,
+    async getView() {
+      const s = active;
+      if (!s) return client.getView();
+      const view = deepCloneJson(await s.view);
+      if (!s.focus) return view;
+      return {
+        ...view,
+        observed: {
+          ...view.observed,
+          visiblePrompts: (view.observed.visiblePrompts ?? []).map((p) =>
+            p.role === client.role ? { ...p, kind: s.focus! } : p,
+          ),
+        },
+      };
+    },
+    async getEvents(seq) {
+      return active ? deepCloneJson((await active.events).filter((e) => e.seq > seq)) : client.getEvents(seq);
+    },
+    async getUndoStatus() {
+      return active ? deepCloneJson(await active.undo) : client.getUndoStatus();
+    },
+    ...(client.getRetainedPlaybackWindow && {
+      async getRetainedPlaybackWindow() {
+        return active ? deepCloneJson(await active.playback!) : client.getRetainedPlaybackWindow!();
+      },
+    }),
+    async submit(cmd) {
+      const s = active;
+      if (!s) return client.submit(cmd);
+      const v = (await s.view).view;
+      const saved = deepCloneJson(cmd);
+      if (
+        v.role !== cmd.expectedView.role ||
+        v.revision !== cmd.expectedView.revision ||
+        v.sessionGeneration !== cmd.expectedView.sessionGeneration
+      )
+        return stale;
+      return (await reserve(s, saved.action, () => client.submit(saved), saved.promptId)) ? half : stale;
+    },
+    async undo(v) {
+      return active ? stale : client.undo(v);
+    },
+    async rewindPhase(v) {
+      return active || !client.rewindPhase ? stale : client.rewindPhase(v);
+    },
+    async focusHubTab(kind) {
+      const s = active;
+      if (!s) return client.focusHubTab?.(kind) ?? false;
+      const kinds = (await s.view).observed.visiblePrompts?.find((p) => p.role === client.role)?.context[
+        "availableKinds"
+      ];
+      if (!Array.isArray(kinds) || !kinds.includes(kind)) return false;
+      s.focus = kind;
+      return true;
+    },
+    subscribe(f) {
+      views.add(f);
+      return () => views.delete(f);
+    },
+  };
+  const playerSession: PlayerSession<R> = {
+    role: session.role,
+    async getSnapshot() {
+      return active ? deepCloneJson(await active.snapshot) : session.getSnapshot();
+    },
+    async getActiveDecision() {
+      return active ? deepCloneJson(await active.decision) : session.getActiveDecision();
+    },
+    async getPostMatchDisclosure() {
+      return active ? deepCloneJson(await active.disclosure) : session.getPostMatchDisclosure();
+    },
+    async getObservationBatch(from = 0) {
+      if (!active) return session.getObservationBatch(from);
+      const batch = deepCloneJson(await active.batch);
+      return from <= batch.fromSeq
+        ? batch
+        : { ...batch, fromSeq: from, events: batch.events.filter((e) => e.seq >= from) };
+    },
+    async submitDecision(cmd) {
+      const s = active;
+      if (!s) return session.submitDecision(cmd);
+      const d = await s.decision;
+      const saved = deepCloneJson(cmd);
+      if (!d || d.decisionToken !== saved.decisionToken || d.kind !== saved.action.kind) return invalid;
+      return (await reserve(s, saved.action, () => session.submitDecision(saved))) ? half : invalid;
+    },
+    concede() {
+      const s = active;
+      if (!s) return session.concede();
+      if (!s.concede) {
+        let resolve!: (result: ConcedeResult) => void;
+        const promise = new Promise<ConcedeResult>((r) => {
+          resolve = r;
+        });
+        s.concede = { promise, resolve };
+        announce({ state: "running", failures: 0, message: "Conceding..." });
+      }
+      return s.concede.promise;
+    },
+    subscribe(f) {
+      batches.add(f);
+      return () => batches.delete(f);
+    },
+  };
+  function reset() {
+    barrier.cancelQueuedSaves();
+    if (active) {
+      scheduler.cancel(active.timer);
+      active.concede?.resolve({ ok: false, code: "ENGINE_FAULT", message: "Session closed." });
+      active = undefined;
+      announce(status);
+    }
+  }
+  return {
+    barrier,
+    client: published,
+    playerSession,
+    reset,
+    onAiStatusChange(f: (s: SoloAiTurnStatus) => void) {
+      statuses.add(f);
+      f(publicStatus);
+      return () => statuses.delete(f);
+    },
+    updateStatus(next: SoloAiTurnStatus) {
+      status = next;
+      if (!active) announce(next);
+    },
+    dispose() {
+      reset();
+      offView();
+      offBatch();
+      views.clear();
+      batches.clear();
+      statuses.clear();
     },
   };
 }

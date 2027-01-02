@@ -1,9 +1,14 @@
 import { Portrait } from "./Artwork.js";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { resolveCharacterDefById } from "../../../core/character-resolve.js";
+import type { StatKey } from "../../../core/campaign.js";
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { ActionBuilder, DecisionOptions } from "../../../rules/legal/types.js";
 import { listBoardingCandidates } from "../../../rules/legal/boarding.js";
+import { buildMissionDossier } from "../../view-model/mission-dossier.js";
 import { dragSource, dropTarget } from "./drag.js";
+import { MissionDossierCard } from "./MissionConsole.js";
+import { ShipPilotSummary } from "./MovementBoard.js";
 import { buildPossessionTooltip, buildTransportTooltip } from "../../view-model/rules-glossary.js";
 import { Tooltip } from "./Tooltip.js";
 import "../../styles/assignments.css";
@@ -19,7 +24,7 @@ interface Common {
 }
 
 function names(catalog: PublicCatalog, ids: readonly string[]) {
-  return ids.map(id => catalog.characters.find(c => c.id === id)?.name ?? "Operative").join(", ");
+  return ids.map(id => resolveCharacterDefById(catalog, id)?.name ?? "Operative").join(", ");
 }
 
 function place(catalog: PublicCatalog, id: unknown) {
@@ -32,16 +37,37 @@ function place(catalog: PublicCatalog, id: unknown) {
   return "";
 }
 
-function Operative({ id, catalog, assetMap }: Pick<Common, "catalog" | "assetMap"> & { id: string }) {
-  const op = catalog.characters.find(c => c.id === id);
+function Operative({
+  id,
+  catalog,
+  assetMap,
+  highlightStats,
+}: Pick<Common, "catalog" | "assetMap"> & { id: string; highlightStats?: readonly StatKey[] | undefined }) {
+  const op = resolveCharacterDefById(catalog, id);
   if (!op) return <>Operative</>;
   const portrait = op.assetRefs?.portrait && assetMap[op.assetRefs.portrait];
+  const stats: readonly (readonly [StatKey, string, number])[] = [
+    ["combat", "CMB", op.combat],
+    ["intelligence", "INT", op.intelligence],
+    ["diplomacy", "DIP", op.diplomacy],
+    ["leadership", "LDR", op.leadership],
+    ["navigation", "NAV", op.navigation],
+  ];
   return (
     <span class="sp-assignment-id">
       {portrait && <Portrait src={portrait} size={36} />}
       <span>
         <strong>{op.name}</strong>
-        <small>{`CMB ${op.combat} · INT ${op.intelligence} · DIP ${op.diplomacy} · LDR ${op.leadership} · NAV ${op.navigation}`}</small>
+        <small>
+          {stats.map(([key, label, val], idx) => (
+            <span key={key}>
+              {idx > 0 ? " · " : ""}
+              <span class={highlightStats?.includes(key) ? "sp-op-stat-hi" : undefined}>
+                {label} {val}
+              </span>
+            </span>
+          ))}
+        </small>
       </span>
     </span>
   );
@@ -56,6 +82,7 @@ interface LaneProps extends Pick<Common, "catalog" | "assetMap" | "locked"> {
   lead?: (id: string) => void;
   block?: (id: string) => string | null;
   seats?: (id: string) => number;
+  highlightStats?: readonly StatKey[] | undefined;
 }
 
 // Both lanes have real buttons. Clicking a member does the same thing as
@@ -91,7 +118,7 @@ function Lanes({ scope, labels, left, right, move, lead, block, seats, ...props 
                   {...dragSource(scope, id, name, !props.locked && !reason)}
                   aria-label={`${name} · Move to ${labels[1 - i]}`}
                   onClick={() => toggle(id, i === 0)}>
-                  <Operative {...props} id={id} />
+                  <Operative {...props} id={id} highlightStats={props.highlightStats} />
                   <span aria-hidden="true">{i ? "−" : "+"}</span>
                 </button>
                 {seats && <small>{seats(id)} seat{seats(id) > 1 && "s"}{reason && " · " + reason}</small>}
@@ -132,10 +159,15 @@ export function StackBoard(props: Common & { builder: ActionBuilder }) {
 }
 
 export function BoardingParty(props: Common & { observed: ObservedState; prompt: VisiblePrompt }) {
-  const { observed, prompt, draft, catalog } = props;
+  const { observed, prompt, draft, catalog, assetMap } = props;
   const ship = catalog.transports.find(t => t.id === draft["transportId"]);
   const pilot = draft["pilotId"];
   if (!ship || typeof pilot !== "string") return null;
+  const pilotDef = resolveCharacterDefById(catalog, pilot);
+  const originEnv = typeof draft["originEnvironId"] === "string"
+    ? observed.planets?.flatMap(p => p.environs).find(e => e.id === draft["originEnvironId"])
+    : undefined;
+  const pilotObs = originEnv?.operatives.find(o => o.id === pilot);
   const candidates = listBoardingCandidates(observed, catalog, prompt, pilot);
   const aboard = draft["passengerIds"] as readonly string[];
   const seats = (id: string) => candidates.find(op => op.id === id)?.seats ?? 1;
@@ -143,9 +175,17 @@ export function BoardingParty(props: Common & { observed: ObservedState; prompt:
   const destination = place(catalog, draft["destinationEnvironId"]);
   return (
     <div class="sp-assignment" data-testid="boarding-party">
-      <strong>{ship.name} · {used}/{ship.passengers} seats</strong>
-      <p>Pilot · {names(catalog, [pilot])} · {seats(pilot)} seat{seats(pilot) > 1 && "s"}</p>
-      <p>Drag or tap to board passengers for {destination}. Companions may need extra seats.</p>
+      <ShipPilotSummary
+        ship={ship}
+        pilot={pilotDef}
+        observedOp={pilotObs}
+        assetMap={assetMap}
+        seatsText={`${used}/${ship.passengers} seats`}
+        damaged={pilotObs?.transportDamaged === true}
+      />
+      <p>
+        Pilot takes {seats(pilot)} seat{seats(pilot) > 1 && "s"}. Drag or tap passengers for <strong>{destination}</strong>. Companions may need extra seats.
+      </p>
       <Lanes {...props} scope="passengers" labels={["Staying", "Flying"]}
         left={candidates.map(c => c.id).filter(id => !aboard.includes(id))}
         right={aboard.filter(id => id !== pilot)}
@@ -174,6 +214,8 @@ export function MissionTeam(props: Common & {
   const previous = (draft["assignments"] ?? []) as readonly Draft[];
   const pool = (targetStep ? template["_memberIds"] : (template["assignments"] as Draft[]).at(-1)?.["memberIds"]) as string[];
   const mission = catalog.missions.find(m => m.code === draft["_code"] && m.role === role);
+  const envId = typeof draft["_envId"] === "string" ? draft["_envId"] : null;
+  const keyStats = mission ? buildMissionDossier(mission, catalog, envId).keyStats : [];
   const assignments = [...previous, { environId: draft["_envId"], missionCode: draft["_code"], memberIds: team }];
   // Ask the same builder that validates submission. This checks the actual
   // leader, teammates and co-assigned missions, even for a custom subset.
@@ -182,13 +224,20 @@ export function MissionTeam(props: Common & {
   return (
     <div class="sp-assignment" data-testid="mission-team">
       <strong>{mission?.name} · {place(catalog, draft["_envId"])}</strong>
+      {mission && <MissionDossierCard mission={mission} catalog={catalog} environId={envId} />}
       <p>Drag or tap to build your team. The first operative leads.</p>
       <Lanes {...props} scope="mission" labels={["Available", "On mission"]}
         left={pool.filter(id => !team.includes(id))} right={team}
+        highlightStats={keyStats}
         move={(id, add) => setTeam(add ? [...team, id] : team.filter(m => m !== id))}
         lead={id => setTeam([id, ...team.filter(m => m !== id)])} />
       <div role="status">
-        {team.length > 0 && !ready && <p class="sp-assignment-warning">{result.commitDisabledReason}</p>}
+        {team.length > 0 && !ready && (
+          <p class="sp-assignment-warning">
+            <span class="sp-alert-icon" aria-hidden="true">!</span>{" "}
+            <span>{result.commitDisabledReason ?? "Select an eligible mission team before continuing."}</span>
+          </p>
+        )}
       </div>
       <button type="button" class="sp-add-team" disabled={props.locked || !ready}
         onClick={() => choose("custom_team", names(catalog, team),
@@ -200,22 +249,116 @@ export function MissionTeam(props: Common & {
   );
 }
 
-export function MissionSummary({ draft, catalog, role }: Pick<Common, "draft" | "catalog"> & { role: VisiblePrompt["role"] }) {
+export function MissionSummary({
+  draft,
+  catalog,
+  role,
+  locked = false,
+  selectedIndex,
+  onSelect,
+  onEdit,
+  onDelete,
+}: Pick<Common, "draft" | "catalog"> & {
+  role: VisiblePrompt["role"];
+  locked?: boolean;
+  selectedIndex?: number | undefined;
+  onSelect?: ((index: number) => void) | undefined;
+  onEdit?: (index: number) => void;
+  onDelete?: (index: number) => void;
+}) {
   const assignments = draft["assignments"] as readonly Draft[];
+  const envId = draft["_envId"] ?? assignments[0]?.["environId"];
+  const location = place(catalog, envId);
   return (
-    <ol class="sp-orders-history" data-testid="composed-draft-summary">
-      {assignments.map((group, index) => {
-        const mission = catalog.missions.find(m => m.code === group["missionCode"] && m.role === role);
-        const target = group["targetOperativeId"];
-        return (
-          <li key={index}>
-            <strong>{mission?.name ?? "Mission"}</strong>{" · "}
-            {group["isCamp"] ? "Camp" : names(catalog, group["memberIds"] as string[])}
-            {typeof target === "string" && " → " + names(catalog, [target])}
-          </li>
-        );
-      })}
-    </ol>
+    <div class="sp-mission-review-block">
+      {location && (
+        <div class="sp-mission-review-meta">
+          <strong>{location}</strong>
+          <span>
+            {assignments.length} {assignments.length === 1 ? "mission" : "missions"}
+            {onSelect && assignments.length > 1 ? " · Click to preview" : ""}
+          </span>
+        </div>
+      )}
+      <ol class="sp-orders-history sp-mission-orders-list" data-testid="composed-draft-summary">
+        {assignments.map((group, index) => {
+          const code = typeof group["missionCode"] === "string" ? group["missionCode"] : "";
+          const mission = catalog.missions.find(m => m.code === code && m.role === role);
+          const missionName = mission?.name ?? "Mission";
+          const target = group["targetOperativeId"];
+          const memberIds = Array.isArray(group["memberIds"]) ? (group["memberIds"] as string[]) : [];
+          const isCamp = group["isCamp"] === true;
+          const isSelected = selectedIndex === index;
+          const bodyContent = (
+            <>
+              <span class="sp-mission-order-head">
+                {code && <b class="sp-mission-code-badge">{code}</b>}
+                <strong>{missionName}</strong>
+                {isSelected && assignments.length > 1 && (
+                  <span class="sp-mission-preview-tag">Previewing</span>
+                )}
+              </span>
+              <span class="sp-mission-order-team">
+                {isCamp ? "Camp" : names(catalog, memberIds)}
+                {typeof target === "string" && " → " + names(catalog, [target])}
+              </span>
+              {!isCamp && memberIds.length > 0 && (
+                <small class="sp-mission-order-lead">
+                  Lead: {names(catalog, [memberIds[0]!])}
+                </small>
+              )}
+            </>
+          );
+          return (
+            <li
+              key={index}
+              class="sp-mission-order-card"
+              data-mission-index={index}
+              data-selected={isSelected || undefined}
+            >
+              {onSelect ? (
+                <button
+                  type="button"
+                  class="sp-mission-order-select"
+                  aria-pressed={isSelected}
+                  onClick={() => onSelect(index)}
+                >
+                  {bodyContent}
+                </button>
+              ) : (
+                <div class="sp-mission-order-body">{bodyContent}</div>
+              )}
+              {(onEdit || onDelete) && (
+                <div class="sp-mission-order-actions">
+                  {onEdit && (
+                    <button
+                      type="button"
+                      class="sp-btn-xs"
+                      disabled={locked}
+                      aria-label={`Edit ${missionName} mission`}
+                      onClick={() => onEdit(index)}
+                    >
+                      Edit
+                    </button>
+                  )}
+                  {onDelete && (
+                    <button
+                      type="button"
+                      class="sp-btn-xs sp-btn-danger-subtle"
+                      disabled={locked}
+                      aria-label={`Delete ${missionName} mission`}
+                      onClick={() => onDelete(index)}
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
   );
 }
 

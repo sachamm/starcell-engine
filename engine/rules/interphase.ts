@@ -15,7 +15,11 @@ import {
   expireRevealGrants,
   requireBoard,
 } from "./politics/state-helpers.js";
-import { evaluateInstantVictory, evaluateTurnLimitVictory } from "./victory.js";
+import {
+  evaluateInstantVictory,
+  evaluateProvinceVictory,
+  evaluateTurnLimitVictory,
+} from "./victory.js";
 
 export interface InterphaseResult {
   readonly state: GameState;
@@ -79,51 +83,86 @@ export function runInterphase(
     }
   }
 
-  // 2. Instant Victory check (RUL-08, RUL-09)
-  const instantOutcome = evaluateInstantVictory(nextState, context, "interphase");
-  if (instantOutcome !== null) {
-    nextState = {
-      ...nextState,
-      phase: "game_over",
-      frameStack: [],
-      activeDecisionWindow: null,
-      board: {
-        ...requireBoard(nextState),
-        activeTurnPhase: "game_over",
-        outcome: instantOutcome,
-      },
-    };
-    nextState = appendDomainEvent(nextState, {
-      kind: "game.ended",
-      actorRole: null,
-      visibility: "public",
-      payload: { ...instantOutcome },
-    });
-    return { state: nextState, outcome: instantOutcome };
-  }
+  // 2 & 3. Victory checks: Province routes solely through victoryConditionAst; Tier 1 unchanged.
+  const preVictoryBoard = requireBoard(nextState);
+  if (preVictoryBoard.province !== undefined) {
+    const provinceOutcome = evaluateProvinceVictory(nextState, context, "end_of_game_turn");
+    if (provinceOutcome !== null) {
+      nextState = {
+        ...nextState,
+        phase: "game_over",
+        frameStack: [],
+        activeDecisionWindow: null,
+        board: {
+          ...preVictoryBoard,
+          activeTurnPhase: "game_over",
+          outcome: provinceOutcome,
+          province: {
+            ...preVictoryBoard.province,
+            clock: {
+              ...preVictoryBoard.province.clock,
+              phase: "game_over",
+              strategicStage: "game_over",
+              interruptStack: [],
+            },
+          },
+        },
+      };
+      nextState = appendDomainEvent(nextState, {
+        kind: "game.ended",
+        actorRole: null,
+        visibility: "public",
+        payload: { ...provinceOutcome },
+      });
+      return { state: nextState, outcome: provinceOutcome };
+    }
+  } else {
+    // 2. Instant Victory check (RUL-08, RUL-09)
+    const instantOutcome = evaluateInstantVictory(nextState, context, "interphase");
+    if (instantOutcome !== null) {
+      nextState = {
+        ...nextState,
+        phase: "game_over",
+        frameStack: [],
+        activeDecisionWindow: null,
+        board: {
+          ...requireBoard(nextState),
+          activeTurnPhase: "game_over",
+          outcome: instantOutcome,
+        },
+      };
+      nextState = appendDomainEvent(nextState, {
+        kind: "game.ended",
+        actorRole: null,
+        visibility: "public",
+        payload: { ...instantOutcome },
+      });
+      return { state: nextState, outcome: instantOutcome };
+    }
 
-  // 3. Turn Limit VP check
-  const currentBoard = requireBoard(nextState);
-  if (nextState.turn >= currentBoard.turnLimit) {
-    const vpOutcome = evaluateTurnLimitVictory(nextState, context);
-    nextState = {
-      ...nextState,
-      phase: "game_over",
-      frameStack: [],
-      activeDecisionWindow: null,
-      board: {
-        ...currentBoard,
-        activeTurnPhase: "game_over",
-        outcome: vpOutcome,
-      },
-    };
-    nextState = appendDomainEvent(nextState, {
-      kind: "game.ended",
-      actorRole: null,
-      visibility: "public",
-      payload: { ...vpOutcome },
-    });
-    return { state: nextState, outcome: vpOutcome };
+    // 3. Turn Limit VP check
+    const currentBoard = requireBoard(nextState);
+    if (nextState.turn >= currentBoard.turnLimit) {
+      const vpOutcome = evaluateTurnLimitVictory(nextState, context);
+      nextState = {
+        ...nextState,
+        phase: "game_over",
+        frameStack: [],
+        activeDecisionWindow: null,
+        board: {
+          ...currentBoard,
+          activeTurnPhase: "game_over",
+          outcome: vpOutcome,
+        },
+      };
+      nextState = appendDomainEvent(nextState, {
+        kind: "game.ended",
+        actorRole: null,
+        visibility: "public",
+        payload: { ...vpOutcome },
+      });
+      return { state: nextState, outcome: vpOutcome };
+    }
   }
 
   // 4. Advance Turn & expire turn-scoped reveal grants

@@ -1,3 +1,5 @@
+import type { PlayerSession } from "../../core/session.js";
+import type { AiWorkerPort } from "../view-model/solo-controller.js";
 import type {
   DecisionKind,
   ObservedState,
@@ -19,11 +21,7 @@ import type { ReferenceTableSection, RulesQuerySet } from "../../rules/queries/i
 export type SessionMode = "live" | "fixtures";
 
 export type DemoPresetId =
-  | "u1_orbital"
-  | "u2_movement_privacy"
-  | "u3_search_combat_items"
-  | "u4_rebellion_missions"
-  | "u5_full_loop";
+  "u1_orbital" | "u2_movement_privacy" | "u3_search_combat_items" | "u4_rebellion_missions" | "u5_full_loop";
 
 export type UiAiDifficulty = "novice" | "standard" | "veteran" | "expert";
 
@@ -72,6 +70,9 @@ export type LocalPersistenceResult =
         | "STORAGE_UNAVAILABLE"
         | "NOT_FOUND"
         | "CORRUPT"
+        | "INCOMPATIBLE_RULESET_VERSION"
+        | "CAMPAIGN_VERSION_MISMATCH"
+        | "CAMPAIGN_FINGERPRINT_MISMATCH"
         | "IMPORT_FAILED";
       readonly message: string;
       readonly offerExport: boolean;
@@ -82,11 +83,13 @@ export type LocalPersistenceResult =
  * and Solo AI continuation envelopes strictly out of UI view/ARIA/status text.
  */
 export interface LocalPersistenceClient {
+  captureSlotSnapshot?: NonNullable<
+    import("../view-model/solo-controller.js").SoloLocalPersistenceClient["captureSlotSnapshot"]
+  >;
   saveToLocalSlot(slotKey: string, storage?: StorageLike): Promise<LocalPersistenceResult>;
   loadFromLocalSlot(slotKey: string, storage?: StorageLike): Promise<LocalPersistenceResult>;
   exportOpaqueDownloadPayload(): Promise<
-    | { readonly ok: true; readonly payload: string }
-    | { readonly ok: false; readonly message: string }
+    { readonly ok: true; readonly payload: string } | { readonly ok: false; readonly message: string }
   >;
   importOpaqueDownloadPayload(raw: string): Promise<LocalPersistenceResult>;
 }
@@ -99,17 +102,15 @@ export interface AiTurnStatus {
 
 export interface SeatSession<R extends Role = Role> {
   readonly client: SeatClient<R>;
+  readonly playerSession?: PlayerSession<R>;
+  readonly cancelQueuedSaves?: () => void;
   readonly storage: SessionStorageClient | null;
   readonly localPersistence?: LocalPersistenceClient | null;
   readonly mode: SessionMode;
   readonly modeLabel: string;
   readonly aiDifficulty?: UiAiDifficulty;
   readonly aiPersonality?: UiAiPersonality;
-  readonly legalFor?: (
-    view: ObservedState,
-    prompt: VisiblePrompt,
-    catalog: PublicCatalog,
-  ) => LegalActionSet;
+  readonly legalFor?: (view: ObservedState, prompt: VisiblePrompt, catalog: PublicCatalog) => LegalActionSet;
   readonly queries?: RulesQuerySet;
   readonly concede?: () => Promise<boolean>;
   readonly onAiStatusChange?: (listener: (status: AiTurnStatus) => void) => () => void;
@@ -118,6 +119,8 @@ export interface SeatSession<R extends Role = Role> {
 }
 
 export interface SeatClientFactoryOptions {
+  readonly workerPort?: AiWorkerPort;
+  readonly reservedFallbackBudgetMs?: number;
   readonly mode: SessionMode;
   readonly role: Role;
   readonly scenarioId: string;
@@ -133,5 +136,17 @@ export type SeatClientFactory = (options: SeatClientFactoryOptions) => SeatSessi
 
 export interface AppStaticMetadata {
   readonly variantCatalog?: readonly UiVariantMeta[];
+  readonly referenceTablesByTier?: Partial<Record<RulesetConfig["tier"], readonly ReferenceTableSection[]>>;
   readonly referenceTables?: readonly ReferenceTableSection[];
+}
+
+export function checkRulesetCompatibility(overrides?: StarSystemRulesetOverrides): LocalPersistenceResult {
+  return overrides?.rebellionControlIgnoresPdb === true
+    ? {
+        ok: false,
+        code: "INCOMPATIBLE_RULESET_VERSION",
+        message: "This save uses an older control rule. Export it to keep a copy.",
+        offerExport: true,
+      }
+    : { ok: true };
 }

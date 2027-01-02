@@ -7,6 +7,7 @@ import type {
   EnvironId,
   GrantId,
   MissionCode,
+  MissionId,
   OperativeId,
   PdbLevel,
   PlanetId,
@@ -16,7 +17,9 @@ import type {
   UnitId,
 } from "./ids.js";
 
-export const ALL_FRAME_KINDS = [
+import type { ProvincePhase } from "./phases.js";
+
+export const TIER1_FRAME_KINDS = [
   "movement",
   "detection",
   "defense_fire",
@@ -35,9 +38,34 @@ export const ALL_FRAME_KINDS = [
   "stabilization",
 ] as const;
 
+export const TIER2_FRAME_KINDS = [
+  "province_setup_stage",
+  "province_turn_economy",
+  "province_drift_recovery",
+  "province_offmap_entry",
+  "province_interplanetary_move",
+  "province_orbital_intercept",
+  "province_transit_interrupt",
+  "province_space_combat",
+  "province_landing_blockade",
+  "province_repair_window",
+  "province_sovereign_grant",
+  "province_domino_cascade",
+  "province_hq_transit",
+  "province_control_checkpoint",
+] as const;
+
+export const ALL_FRAME_KINDS = [...TIER1_FRAME_KINDS, ...TIER2_FRAME_KINDS] as const;
+export type Tier1FrameKind = (typeof TIER1_FRAME_KINDS)[number];
+export type Tier2FrameKind = (typeof TIER2_FRAME_KINDS)[number];
 export type ResolutionFrameKind = (typeof ALL_FRAME_KINDS)[number];
 
+export type MissionLocation =
+  | { readonly kind: "environ"; readonly environId: EnvironId }
+  | { readonly kind: "orbit"; readonly planetId: PlanetId };
+
 export interface MovementFrame {
+  readonly frozenEscortedPrisonerIds?: readonly OperativeId[];
   readonly kind: "movement";
   readonly frameId: string;
   readonly role: Role;
@@ -140,6 +168,17 @@ export interface SearchFrame {
 }
 
 export interface OperativeCombatFrame {
+  readonly activatedCombatItemIds?: readonly [lo32: number, hi32: number];
+  readonly itemResponseResolvedThisRound?: boolean;
+  readonly consecutiveNonProgressRounds?: number;
+  readonly frozenParticipantBonuses?: readonly {
+    readonly side: "attacker" | "defender";
+    readonly participantId: EntityId;
+    readonly attackStatDelta: number;
+    readonly enduranceDelta: number;
+    readonly groupStatDelta: number;
+    readonly expiresAfterRound: number;
+  }[];
   readonly kind: "operative_combat";
   readonly frameId: string;
   readonly source: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
@@ -162,6 +201,9 @@ export interface OperativeCombatFrame {
 }
 
 export interface MissionEnvironFrame {
+  readonly missionDefId?: MissionId;
+  readonly location?: MissionLocation;
+  readonly sovereignIds?: readonly EntityId[];
   readonly kind: "mission_environ";
   readonly frameId: string;
   readonly phasingRole: Role;
@@ -191,6 +233,7 @@ export interface MissionCardFrame {
 }
 
 export interface MissionGroupResolutionFrame {
+  readonly missionDefId?: MissionId;
   readonly kind: "mission_group_resolution";
   readonly frameId: string;
   readonly groupId: EntityId;
@@ -204,6 +247,8 @@ export interface MissionGroupResolutionFrame {
 }
 
 export interface BonusDrawBatchFrame {
+  readonly missionDefId?: MissionId;
+  readonly location?: MissionLocation;
   readonly kind: "bonus_draw_batch";
   readonly frameId: string;
   readonly environId: EnvironId;
@@ -233,6 +278,8 @@ export interface RebellionCombatSequenceFrame {
 }
 
 export interface MissionCleanupFrame {
+  readonly missionDefId?: MissionId;
+  readonly location?: MissionLocation;
   readonly kind: "mission_cleanup";
   readonly frameId: string;
   readonly environId: EnvironId;
@@ -253,6 +300,80 @@ export interface StabilizationFrame {
   readonly instantVictoryCheckPending: boolean;
 }
 
+export interface ProvinceSetupStageFrame {
+  readonly kind: "province_setup_stage";
+  readonly frameId: string;
+}
+
+export interface ProvinceTurnEconomyFrame {
+  readonly kind: "province_turn_economy";
+  readonly frameId: string;
+}
+
+export interface ProvinceDriftRecoveryFrame {
+  readonly kind: "province_drift_recovery";
+  readonly frameId: string;
+}
+
+export interface ProvinceOffMapEntryFrame {
+  readonly kind: "province_offmap_entry";
+  readonly frameId: string;
+  readonly frozenEscortedPrisonerIds?: readonly OperativeId[];
+}
+
+export interface ProvinceInterplanetaryMoveFrame {
+  readonly kind: "province_interplanetary_move";
+  readonly frameId: string;
+  readonly frozenEscortedPrisonerIds?: readonly OperativeId[];
+}
+
+export interface ProvinceOrbitalInterceptFrame {
+  readonly kind: "province_orbital_intercept";
+  readonly frameId: string;
+}
+
+export interface ProvinceTransitInterruptFrame {
+  readonly kind: "province_transit_interrupt";
+  readonly frameId: string;
+  readonly frozenEscortedPrisonerIds?: readonly OperativeId[];
+}
+
+export interface ProvinceSpaceCombatFrame {
+  readonly kind: "province_space_combat";
+  readonly frameId: string;
+}
+
+export interface ProvinceLandingBlockadeFrame {
+  readonly kind: "province_landing_blockade";
+  readonly frameId: string;
+  readonly frozenEscortedPrisonerIds?: readonly OperativeId[];
+}
+
+export interface ProvinceRepairWindowFrame {
+  readonly kind: "province_repair_window";
+  readonly frameId: string;
+}
+
+export interface ProvinceSovereignGrantFrame {
+  readonly kind: "province_sovereign_grant";
+  readonly frameId: string;
+}
+
+export interface ProvinceDominoCascadeFrame {
+  readonly kind: "province_domino_cascade";
+  readonly frameId: string;
+}
+
+export interface ProvinceHqTransitFrame {
+  readonly kind: "province_hq_transit";
+  readonly frameId: string;
+}
+
+export interface ProvinceControlCheckpointFrame {
+  readonly kind: "province_control_checkpoint";
+  readonly frameId: string;
+}
+
 export type ResolutionFrame =
   | MovementFrame
   | DetectionFrame
@@ -269,7 +390,21 @@ export type ResolutionFrame =
   | RebellionSpawnFrame
   | RebellionCombatSequenceFrame
   | MissionCleanupFrame
-  | StabilizationFrame;
+  | StabilizationFrame
+  | ProvinceSetupStageFrame
+  | ProvinceTurnEconomyFrame
+  | ProvinceDriftRecoveryFrame
+  | ProvinceOffMapEntryFrame
+  | ProvinceInterplanetaryMoveFrame
+  | ProvinceOrbitalInterceptFrame
+  | ProvinceTransitInterruptFrame
+  | ProvinceSpaceCombatFrame
+  | ProvinceLandingBlockadeFrame
+  | ProvinceRepairWindowFrame
+  | ProvinceSovereignGrantFrame
+  | ProvinceDominoCascadeFrame
+  | ProvinceHqTransitFrame
+  | ProvinceControlCheckpointFrame;
 
 export interface FrameResult {
   readonly frameId: string;
@@ -279,6 +414,18 @@ export interface FrameResult {
 }
 
 export interface GameOutcome {
+  readonly winningPredicateId?: EntityId;
+  readonly endedAtPhase?: ProvincePhase;
+  readonly endedAtTurn?: number;
+  readonly endedAtTurnSlot?: 1 | 2;
+  readonly endedAtActiveTurnRole?: Role;
+  readonly terminalCapturedCountsByRole?: Readonly<Record<Role, number>>;
+  readonly terminalScoreContributions?: {
+    readonly worlds: number;
+    readonly captives: number;
+    readonly losses: number;
+    readonly intelligence: number;
+  };
   readonly winner: Role;
   readonly reason: "instant_victory" | "turn_limit_vp" | "concession";
   readonly insurgentVp: number;

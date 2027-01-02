@@ -1,0 +1,449 @@
+{
+  "header": {
+    "formatVersion": 1,
+    "stateSchemaVersion": 1,
+    "commandSchemaVersion": 1,
+    "rulesVersion": "0.1.0",
+    "rulesFingerprint": "02619a185b10e2959dc2e063b28d563a228a6da5f6101b2b82ee9cf743452ee0",
+    "campaignId": "minimal-sandbox",
+    "campaignVersion": "0.1.0",
+    "campaignFingerprint": "9c18bb3bb50ca1ed5f5d6c8b8b80c1bcd562d89618320678495433e6c195ba8a",
+    "scenarioId": "scn_spark",
+    "setup": {},
+    "rng": {
+      "algorithm": "xoshiro128ss-v1",
+      "initializationVersion": 1,
+      "seed": "dd56de4137951d9c92681b03416ec15f"
+    }
+  },
+  "actions": [
+    {
+      "revision": 1,
+      "turn": 1,
+      "phase": "setup",
+      "role": "hegemony",
+      "promptId": "prompt_1",
+      "gameAction": {
+        "kind": "setup.placeForces",
+        "payload": {
+          "place_starting_forces": "env_01",
+          "planetId": "planet_01",
+          "environId": "env_01"
+        }
+      },
+      "action": {
+        "type": "setup.placeForces",
+        "promptId": "prompt_1",
+        "data": {
+          "place_starting_forces": "env_01",
+          "planetId": "planet_01",
+          "environId": "env_01"
+        }
+      }
+    },
+    {
+      "revision": 2,
+      "turn": 1,
+      "phase": "setup",
+      "role": "insurgent",
+      "promptId": "prompt_2",
+      "gameAction": {
+        "kind": "setup.placeForces",
+        "payload": {
+          "place_starting_forces": "env_01",
+          "planetId": "planet_01",
+          "environId": "env_01"
+        }
+      },
+      "action": {
+        "type": "setup.placeForces",
+        "promptId": "prompt_2",
+        "data": {
+          "place_starting_forces": "env_01",
+          "planetId": "planet_01",
+          "environId": "env_01"
+        }
+      }
+    },
+    {
+      "revision": 3,
+      "turn": 1,
+      "phase": "movement",
+      "role": "insurgent",
+      "promptId": "prompt_3",
+      "gameAction": {
+        "kind": "ops.begin_movement",
+        "payload": {}
+      },
+      "action": {
+        "type": "ops.begin_movement",
+        "promptId": "prompt_3",
+        "data": {}
+      }
+    },
+    {
+      "revision": 4,
+      "turn": 1,
+      "phase": "movement",
+      "role": "insurgent",
+      "promptId": "prompt_4",
+      "gameAction": {
+        "kind": "ops.move",
+        "payload": {
+          "select_move": "env_04",
+          "planetId": "planet_02",
+          "environId": "env_04",
+          "destinationEnvironId": "env_04",
+          "sharedLanding": true
+        }
+      },
+      "action": {
+        "type": "ops.move",
+        "promptId": "prompt_4",
+        "data": {
+          "select_move": "env_04",
+          "planetId": "planet_02",
+          "environId": "env_04",
+          "destinationEnvironId": "env_04",
+          "sharedLanding": true
+        }
+      }
+    },
+    {
+      "revision": 5,
+      "turn": 1,
+      "phase": "movement",
+      "role": "insurgent",
+      "promptId": "prompt_5",
+      "gameAction": {
+        "kind": "ops.move",
+        "payload": {
+          "select_move": "end_movement",
+          "done": true
+        }
+      },
+      "action": {
+        "type": "ops.move",
+        "promptId": "prompt_5",
+        "data": {
+          "select_move": "end_movement",
+          "done": true
+        }
+      }
+    },
+    {
+      "revision": 6,
+      "turn": 1,
+      "phase": "reaction",
+      "role": "hegemony",
+      "promptId": "prompt_6",
+      "gameAction": {
+        "kind": "custody.reassignTransport",
+        "payload": {
+          "transportId": "tr_heg_standard",
+          "ownerOperativeId": "op_heg_02"
+        }
+      },
+      "action": {
+        "type": "custody.reassignTransport",
+        "promptId": "prompt_6",
+        "data": {
+          "transportId": "tr_heg_standard",
+          "ownerOperativeId": "op_heg_02"
+        }
+      }
+    },
+    {
+      "revision": 7,
+      "turn": 1,
+      "phase": "military_combat",
+      "role": "hegemony",
+      "promptId": "prompt_7",
+      "gameAction": {
+        "kind": "reaction.move",
+        "payload": {
+          "select_reaction": "pass",
+          "pass": true
+        }
+      },
+      "action": {
+        "type": "reaction.move",
+        "promptId": "prompt_7",
+        "data": {
+          "select_reaction": "pass",
+          "pass": true
+        }
+      }
+    },
+    {
+      "revision": 8,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prompt_8",
+      "gameAction": {
+        "kind": "missions.rearrange",
+        "payload": {
+          "possessionAssignments": {
+            "diplomatic_droid": "op_ins_04",
+            "sensor_scanner": "op_ins_05"
+          },
+          "transportAssignments": {}
+        }
+      },
+      "action": {
+        "type": "missions.rearrange",
+        "promptId": "prompt_8",
+        "data": {
+          "possessionAssignments": {
+            "diplomatic_droid": "op_ins_04",
+            "sensor_scanner": "op_ins_05"
+          },
+          "transportAssignments": {}
+        }
+      }
+    },
+    {
+      "revision": 9,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "action": {
+        "type": "system.undo",
+        "data": {
+          "restoredCheckpointRevision": 7
+        }
+      }
+    },
+    {
+      "revision": 10,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prompt_undo_10",
+      "gameAction": {
+        "kind": "missions.rearrange",
+        "payload": {
+          "possessionAssignments": {
+            "field_medikit": "op_ins_01"
+          },
+          "transportAssignments": {}
+        }
+      },
+      "action": {
+        "type": "missions.rearrange",
+        "promptId": "prompt_undo_10",
+        "data": {
+          "possessionAssignments": {
+            "field_medikit": "op_ins_01"
+          },
+          "transportAssignments": {}
+        }
+      }
+    },
+    {
+      "revision": 11,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prompt_11",
+      "gameAction": {
+        "kind": "missions.assign",
+        "payload": {
+          "assignments": [
+            {
+              "environId": "env_04",
+              "missionCode": "C",
+              "memberIds": [
+                "op_ins_01"
+              ]
+            },
+            {
+              "environId": "env_04",
+              "missionCode": "R",
+              "memberIds": [
+                "op_ins_04"
+              ]
+            }
+          ]
+        }
+      },
+      "action": {
+        "type": "missions.assign",
+        "promptId": "prompt_11",
+        "data": {
+          "assignments": [
+            {
+              "environId": "env_04",
+              "missionCode": "C",
+              "memberIds": [
+                "op_ins_01"
+              ]
+            },
+            {
+              "environId": "env_04",
+              "missionCode": "R",
+              "memberIds": [
+                "op_ins_04"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "revision": 12,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_draw_or_stop_12",
+      "gameAction": {
+        "kind": "missions.drawOrStop",
+        "payload": {
+          "decision": "draw"
+        }
+      },
+      "action": {
+        "type": "missions.drawOrStop",
+        "promptId": "prm_draw_or_stop_12",
+        "data": {
+          "decision": "draw"
+        }
+      }
+    },
+    {
+      "revision": 13,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_draw_or_stop_13",
+      "gameAction": {
+        "kind": "missions.drawOrStop",
+        "payload": {
+          "decision": "draw"
+        }
+      },
+      "action": {
+        "type": "missions.drawOrStop",
+        "promptId": "prm_draw_or_stop_13",
+        "data": {
+          "decision": "draw"
+        }
+      }
+    },
+    {
+      "revision": 14,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_draw_or_stop_14",
+      "gameAction": {
+        "kind": "missions.drawOrStop",
+        "payload": {
+          "decision": "draw"
+        }
+      },
+      "action": {
+        "type": "missions.drawOrStop",
+        "promptId": "prm_draw_or_stop_14",
+        "data": {
+          "decision": "draw"
+        }
+      }
+    },
+    {
+      "revision": 15,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_bank_or_continue_15",
+      "gameAction": {
+        "kind": "missions.bankOrContinue",
+        "payload": {
+          "decision": "continue"
+        }
+      },
+      "action": {
+        "type": "missions.bankOrContinue",
+        "promptId": "prm_bank_or_continue_15",
+        "data": {
+          "decision": "continue"
+        }
+      }
+    },
+    {
+      "revision": 16,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_bonus_order_16",
+      "gameAction": {
+        "kind": "missions.bonusOrder",
+        "payload": {
+          "order_bonus_draws": "grp_insurgent_9",
+          "groupIds": [
+            "grp_insurgent_9",
+            "grp_insurgent_10"
+          ]
+        }
+      },
+      "action": {
+        "type": "missions.bonusOrder",
+        "promptId": "prm_bonus_order_16",
+        "data": {
+          "order_bonus_draws": "grp_insurgent_9",
+          "groupIds": [
+            "grp_insurgent_9",
+            "grp_insurgent_10"
+          ]
+        }
+      }
+    },
+    {
+      "revision": 17,
+      "turn": 1,
+      "phase": "mission",
+      "role": "insurgent",
+      "promptId": "prm_bonus_order_17",
+      "gameAction": {
+        "kind": "missions.bonusOrder",
+        "payload": {
+          "order_bonus_draws": "default_order",
+          "groupIds": [
+            "grp_insurgent_10"
+          ]
+        }
+      },
+      "action": {
+        "type": "missions.bonusOrder",
+        "promptId": "prm_bonus_order_17",
+        "data": {
+          "order_bonus_draws": "default_order",
+          "groupIds": [
+            "grp_insurgent_10"
+          ]
+        }
+      }
+    }
+  ],
+  "stateHashesByRevision": {
+    "0": "5fc98b68eaef3a64c28cc1f148fd1105e183e72f07fa22cb34e3a91e2b34993e",
+    "1": "54c3ff49f9d778fa0b1b90687c8f54f546e7fa736c2d81d4ef09f6de44925369",
+    "2": "4e3f1e986cccb17d8703034e7a1828c8465cf66288463f7406fd3a445d5d8e1e",
+    "3": "134f4cb8661df5a4389410f27297e5f6d429595c686cc87be9ffa9f0e8578fd7",
+    "4": "469bf4e9cca7d83977b5fd55f7e31c94abea3ee95b24c7b8b8871137a0ae9c4b",
+    "5": "a6ef63d41a4129e8afddfba958ff0752fa3cc04ffb9cc341fa1612e067174995",
+    "6": "5851819f9fa2464ce318fe874896997c6f7b7aa24ddf146b0e0b2068f98e9f37",
+    "7": "e8de949bc13497e8134913367b09ce9befe59ebde22946b8c404e7f445577483",
+    "8": "5379c7aac8af27271e7ed041ac435d1996e8aa2eb6f647321be40a570a5f4924",
+    "9": "243fdff5009104f85978dba4827e1e673bf9eb02edd1ec73e3cb965e7d2b9154",
+    "10": "1ba91b1844dddf1eb7dea5d4009e1f3c25712ea56e9cac88af55d75efbcf67fd",
+    "11": "a78c9a3e713fdfad4d6ffb91c02a04e3a4cba1600f827a331a9596c8c42eaa16",
+    "12": "f4f452e497a58b397fa47eb60b6fdfb9aa873f3b9533fd7a433e707ecc612b73",
+    "13": "30203e7da6878723a3c2cf1485a88d031f57c21f9656949a7bb823fcff2a2a26",
+    "14": "2cb0746a14321f060d808d6b029e1cfd253bf2c175d88f2535885edabf336bdb",
+    "15": "61cfa4650555f1987a86236b97c16ae5652573879a303abd6a31cc1cf9d8def9",
+    "16": "73edd472cdeee478009c88aae826aed5ab61f62a9436152fea621c51777c6e15",
+    "17": "a22b6d3f6a003280f4022c3feb8afa7df555c996d8f3f712ed09c1ec225e838b"
+  }
+}

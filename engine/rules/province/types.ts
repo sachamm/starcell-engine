@@ -22,30 +22,72 @@ export { TIER2_DECISION_KINDS, type Tier2DecisionKind };
 
 export type ProvinceTurnSlot = 1 | 2;
 
-export type ProvincePhase =
-  | "setup_purchase_deploy"
-  | "setup_pdb_init"
-  | "setup_characters_possessions"
-  | "setup_hq_select"
-  | "reinforcements_and_fp"
-  | "active_healing"
-  | "interplanetary_movement"
-  | "stationary_interception"
-  | "space_combat"
-  | "hq_transit_init"
-  | "character_movement"
-  | "surface_movement_and_landings"
-  | "enemy_reaction"
-  | "environ_military_combat"
-  | "orbit_reorganization"
-  | "opposing_search"
-  | "active_missions"
-  | "end_of_player_turn"
-  | "control_checkpoint_recheck"
-  | "control_checkpoint_cleanup"
-  | "control_checkpoint_victory"
-  | "control_checkpoint_cooldown"
-  | "game_over";
+import type { ProvincePhase } from "../../core/phases.js";
+export type { ProvincePhase } from "../../core/phases.js";
+import type { EnvironType } from "../../core/ids.js";
+import type { ProvinceProjectionInput } from "../../core/projection/province.js";
+import type { StarSystemBoardState } from "../../core/state.js";
+
+export type ProvinceBoard = Omit<StarSystemBoardState, "province"> & { readonly province: ProvinceState };
+
+export interface CommittedOffMapEntryOrder {
+  readonly unitIds: readonly UnitId[];
+  readonly escortOperativeIds?: readonly OperativeId[];
+  readonly escortTransportIds?: readonly TransportId[];
+  readonly entryRouteId: string;
+  readonly entrySystemId: SystemId;
+  readonly targetSystemId: SystemId;
+  readonly targetPlanetId: PlanetId;
+  readonly destination: { readonly kind: "orbit"; readonly planetId: PlanetId } |
+    { readonly kind: "environ"; readonly planetId: PlanetId; readonly environId: EnvironId };
+  readonly cargoAssignments?: readonly { readonly carrierUnitId: UnitId; readonly groundUnitId: UnitId }[];
+}
+
+export interface PersonalEntryOrder {
+  readonly transportId: TransportId;
+  readonly pilotId: OperativeId;
+  readonly passengerIds: readonly OperativeId[];
+}
+
+export interface PendingOffMapEntry {
+  readonly operativeIds: readonly OperativeId[];
+  readonly transportIds: readonly TransportId[];
+  readonly committedPersonalEntryOrders?: readonly PersonalEntryOrder[];
+  readonly heldOperativeIds?: readonly OperativeId[];
+  readonly heldTransportIds?: readonly TransportId[];
+}
+
+export interface PendingPurchaseBatch {
+  readonly id: EntityId;
+  readonly role: Role;
+  readonly source: "setup_fp" | "turn_fp" | "off_map_fp";
+  readonly unitIds: readonly UnitId[];
+  readonly fixed?: boolean;
+  readonly occurrenceId?: string;
+  readonly allowedEntrySystemIds?: readonly SystemId[];
+  readonly entryGroupCount?: number;
+  readonly minFpPerGroup?: number;
+  readonly requireDistinctRoutes?: boolean;
+  readonly committedEntryOrders?: readonly CommittedOffMapEntryOrder[];
+}
+
+export interface DeferredReinforcementRef {
+  readonly occurrenceId: string;
+  readonly reinforcementId: EntityId;
+  readonly triggeredTurn: number;
+  readonly remainingCount: number;
+}
+
+export interface DueReinforcementEntry {
+  readonly occurrenceId: string;
+  readonly id: EntityId;
+  readonly role: Role;
+  readonly turn: number;
+  readonly unitTemplateId: UnitTemplateId;
+  readonly count: number;
+  readonly environType?: EnvironType;
+  readonly allowedEntrySystemIds?: readonly SystemId[];
+}
 
 export interface ProvinceClock {
   readonly gameTurn: number;
@@ -77,7 +119,10 @@ export interface SpaceUnitState {
   readonly interceptionConsumedThisTurn: boolean;
   readonly interceptionGroupId: EntityId | null;
   readonly driftState: DriftState;
-  readonly driftedFromSystemId: SystemId | null;
+  readonly driftSystemId?: SystemId | null;
+  readonly enteredPlayerTurnOrdinal?: number;
+  readonly unitClass?: string;
+  readonly status?: string;
   readonly movedThisPhase: boolean;
   readonly attackedPdbThisTurn: boolean;
   readonly damaged: boolean;
@@ -99,6 +144,7 @@ export interface SpaceOperativeLink {
 }
 
 export interface ProvincePlanetState {
+  readonly isCentralGovernmentSeat?: boolean;
   readonly planetId: PlanetId;
   readonly systemId: SystemId;
   readonly provinceId: EntityId;
@@ -114,6 +160,20 @@ export interface ProvincePlanetState {
 }
 
 export interface ProvinceEconomyState {
+  readonly pendingPurchases?: readonly PendingPurchaseBatch[];
+  readonly dueReinforcements?: readonly DueReinforcementEntry[];
+  readonly deferredReinforcements?: readonly DeferredReinforcementRef[];
+  readonly currentTurnAccrualByRole?: Readonly<Record<Role, number>>;
+  readonly accruedPlayerTurnOrdinal?: number;
+  readonly purchasingComplete?: boolean;
+  readonly scheduledReserveUnitIds?: readonly UnitId[];
+  readonly unitPoolRemaining?: Readonly<Record<UnitTemplateId, number>>;
+  readonly purchasedCaps?: Partial<Record<Role, Partial<Record<import("../../core/campaign.js").SpecialPurchaseTag, number>>>>;
+  readonly pdbUpgradesThisTurn?: Readonly<Record<PlanetId, number | {
+    readonly placedUp: boolean;
+    readonly levelsRaised: number;
+    readonly fpSpent: number;
+  }>>;
   readonly forcePointsByRole: Readonly<Record<Role, number>>;
   readonly poolRemainingByTemplate: Readonly<Record<UnitTemplateId, number>>;
   readonly pendingOffMapReinforcements: readonly {
@@ -127,6 +187,19 @@ export interface ProvinceEconomyState {
 }
 
 export interface SovereignRuntimeState {
+  readonly status?: "unsummoned" | "summoned" | "assassinated" | "removed";
+  readonly controller?: Role | null;
+  readonly location?: { readonly kind: "environ"; readonly environId: EnvironId } |
+    { readonly kind: "orbit"; readonly planetId: PlanetId };
+  readonly movedThisTurn?: boolean;
+  readonly performedActiveActionThisTurn?: boolean;
+  readonly wounds?: number;
+  readonly detected?: boolean;
+  readonly currentMilitaryUnitId?: UnitId | null;
+  readonly orbitalStackKind?: "unintercepted" | "interception" | null;
+  readonly homeEnvironId?: EnvironId;
+  readonly homePopulationId?: EntityId;
+  readonly spaceLeadership?: number;
   readonly sovereignId: EntityId;
   readonly provinceId: EntityId;
   readonly homePlanetId: PlanetId;
@@ -140,6 +213,44 @@ export interface SovereignRuntimeState {
 }
 
 export interface ProvinceState {
+  readonly capitalLossLocksPdbPosture?: boolean;
+  readonly openFleetBattleFoughtPlanetIds?: readonly PlanetId[];
+  readonly concealedNav2DeclaredThisSegment?: boolean | null;
+  readonly preMoveLedger?: {
+    readonly loadedPairKeys: readonly string[];
+    readonly unloadedPairKeysAtBoundary: readonly string[];
+    readonly visitedTransferTargetsByOperative: Readonly<Record<EntityId, readonly string[]>>;
+  };
+  readonly committedEntryOrders?: readonly CommittedOffMapEntryOrder[];
+  readonly committedPersonalEntryOrders?: readonly PersonalEntryOrder[];
+  readonly pendingOffMapEntryByRole?: Partial<Record<Role, PendingOffMapEntry>>;
+  readonly driftRecoveryEligibleStackIds?: readonly EntityId[];
+  readonly blockingLedgerByPlanet?: Readonly<Record<PlanetId, {
+    readonly segment: "landing" | "reaction";
+    readonly blockingRole: Role;
+    readonly eligibleMovingOrbitalUnits: number;
+    readonly publicEnemyBlockCandidateCount: number;
+    readonly landingPriorityOrder: readonly UnitId[];
+    readonly availableBlockers: number;
+    readonly blockedUnitIds: readonly UnitId[];
+    readonly totalBlockade: boolean;
+  }>>;
+  readonly resolvingMissionEnvironId?: EnvironId | null;
+  readonly pendingDominoQueue?: readonly {
+    readonly id: EntityId;
+    readonly family: 1 | 2 | 3;
+    readonly actingRole: Role;
+    readonly sourcePlanetId: PlanetId;
+    readonly populationIds: readonly EntityId[];
+    readonly systemTargetsRemaining: number;
+    readonly colonyQuotasByPopulation: Readonly<Record<EntityId, number | "all">>;
+    readonly shiftedPlanetIds: readonly PlanetId[];
+  }[];
+  readonly orbits?: NonNullable<ProvinceProjectionInput["orbits"]>;
+  readonly driftStacks?: NonNullable<ProvinceProjectionInput["driftStacks"]>;
+  readonly cargoByCarrier?: Readonly<Record<UnitId, readonly UnitId[]>>;
+  readonly interceptionConsumedUnitIdsThisTurn?: readonly UnitId[];
+  readonly attackedPdbUnitIdsThisTurn?: readonly UnitId[];
   readonly clock: ProvinceClock;
   readonly hqMode: HqMode;
   readonly allowStationaryOrbitalInterception: boolean;

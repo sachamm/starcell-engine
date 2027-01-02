@@ -6,9 +6,10 @@
   --sp-surface: #17283A;
   --sp-surface-alt: #20364B;
   --sp-border: #314558;
+  --sp-border-control: #7895AE;
   --sp-border-strong: #4A637A;
   --sp-text: #F0F4F7;
-  --sp-text-muted: #B2C3D1;
+  --sp-text-muted: #B8C8D6;
   --sp-insurgent: #FFB656;
   --sp-hegemony: #74B4FF;
   --sp-alert: #FF6FA8;
@@ -24,7 +25,7 @@
   --sp-rail-h: 56px;
   --sp-bar-h: 64px;
   --sp-right-w: 336px;
-  --sp-left-w: 256px;
+  --sp-left-w: 264px;
   --sp-font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --sp-font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
 }
@@ -66,7 +67,7 @@ button {
   cursor: pointer;
   background-color: var(--sp-surface);
   color: var(--sp-text);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 4px;
   padding: 6px 12px;
   min-width: 36px;
@@ -83,7 +84,7 @@ button:hover:not(:disabled) {
 }
 
 button:disabled {
-  opacity: 0.55;
+  border-style: dashed;
   cursor: not-allowed;
 }
 
@@ -128,20 +129,21 @@ button.sp-btn-alert:hover:not(:disabled) {
 button.sp-btn-active {
   background-color: var(--sp-surface-alt);
   border-color: var(--sp-text);
-  box-shadow: inset 0 0 0 1px var(--sp-text);
+  --sp-shadow-state: inset 0 0 0 1px var(--sp-text);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 select,
 input[type="text"] {
   background-color: var(--sp-canvas);
   color: var(--sp-text);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 4px;
   padding: 4px 8px;
 }
 
 :focus-visible {
-  outline: 2px solid var(--sp-focus);
+  outline: 2px solid transparent;
   outline-offset: 2px;
 }
 
@@ -230,7 +232,7 @@ input[type="text"] {
   padding: 3px 8px;
   border-radius: 3px;
   background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   font-size: 12px;
   white-space: nowrap;
 }
@@ -264,7 +266,8 @@ input[type="text"] {
   background-color: var(--sp-hegemony);
   color: var(--sp-ink-dark);
   border: 2px solid var(--sp-ink-dark);
-  box-shadow: 0 0 0 2px var(--sp-hegemony);
+  --sp-shadow-state: 0 0 0 2px var(--sp-hegemony);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   border-radius: 0;
 }
 
@@ -278,7 +281,7 @@ input[type="text"] {
 .sp-chip-neutral {
   background-color: var(--sp-surface-alt);
   color: var(--sp-text);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 3px;
 }
 
@@ -329,7 +332,7 @@ input[type="text"] {
 
 .sp-phase-step {
   padding: 4px 10px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   background-color: var(--sp-panel);
   color: var(--sp-text-muted);
   font-size: 12px;
@@ -415,7 +418,8 @@ input[type="text"] {
     bottom: var(--sp-bar-h);
     width: min(336px, 92vw);
     z-index: 30;
-    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.65);
+    --sp-shadow-state: -8px 0 24px rgba(0, 0, 0, 0.65);
+    box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   }
 }
 
@@ -432,7 +436,7 @@ input[type="text"] {
   font-family: var(--sp-font-mono);
   padding: 2px 5px;
   border-radius: 3px;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   background-color: var(--sp-canvas);
   color: var(--sp-text);
   white-space: nowrap;
@@ -447,7 +451,7 @@ input[type="text"] {
 
 .sp-reaction-badge[data-status="used"] {
   border-color: var(--sp-alert);
-  color: var(--sp-alert);
+  color: var(--sp-text);
 }
 
 /* Right Panel Tabs & Sections */
@@ -460,8 +464,8 @@ input[type="text"] {
 
 .sp-tab {
   flex: 1 1 0;
-  border: none;
-  border-bottom: 2px solid transparent;
+  border: 1px solid var(--sp-border-control);
+  border-bottom-width: 2px;
   border-radius: 0;
   background: transparent;
   color: var(--sp-text-muted);
@@ -486,7 +490,7 @@ input[type="text"] {
 
 .sp-section {
   background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 4px;
   padding: 10px;
   display: flex;
@@ -511,7 +515,7 @@ input[type="text"] {
 
 .sp-lifecycle-step {
   padding: 4px 6px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 3px;
   font-size: 11px;
   color: var(--sp-text-muted);
@@ -532,7 +536,7 @@ input[type="text"] {
 
 .sp-lane-box {
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 4px;
   padding: 8px;
   display: flex;
@@ -550,7 +554,7 @@ input[type="text"] {
 /* 5-Part Odds Card */
 .sp-odds-card {
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 10px;
   display: flex;
@@ -562,7 +566,7 @@ input[type="text"] {
   width: 100%;
   height: 14px;
   background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 3px;
   overflow: hidden;
   display: flex;
@@ -601,7 +605,7 @@ input[type="text"] {
   border-radius: 3px;
   background-color: var(--sp-surface-alt);
   border: 1px solid var(--sp-insurgent);
-  color: var(--sp-insurgent);
+  color: var(--sp-text);
   font-size: 11px;
   font-weight: 700;
 }
@@ -645,10 +649,11 @@ input[type="text"] {
   gap: 10px;
   padding: 8px 12px;
   border-radius: 4px;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   background-color: var(--sp-surface-alt);
   color: var(--sp-text);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  --sp-shadow-state: 0 4px 16px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   font-size: 13px;
 }
 
@@ -748,7 +753,7 @@ input[type="text"] {
   width: 100%;
   overflow-x: auto;
   background-color: var(--sp-panel);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
 }
 
@@ -784,7 +789,7 @@ input[type="text"] {
 
 .sp-log-entry {
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 4px;
   padding: 8px;
   font-size: 12px;
@@ -892,7 +897,8 @@ input[type="text"] {
     background-color: Highlight;
     color: HighlightText;
     border: 2px solid Highlight;
-    box-shadow: none;
+    --sp-shadow-state: 0 0 0 0 transparent;
+    box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   }
 
   .sp-chip,
@@ -906,7 +912,8 @@ input[type="text"] {
     background-color: Canvas;
     color: CanvasText;
     border: 2px solid CanvasText;
-    box-shadow: none;
+    --sp-shadow-state: 0 0 0 0 transparent;
+    box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   }
 
   .sp-chip-hegemony {
@@ -941,7 +948,7 @@ input[type="text"] {
   padding: 2px 6px;
   min-height: 32px;
   height: 34px;
-  min-width: 0;
+  min-width: 32px;
   color: var(--sp-text);
   border-radius: 4px;
   white-space: nowrap;
@@ -949,7 +956,7 @@ input[type="text"] {
 
 .sp-brand-btn:hover:not(:disabled) {
   background-color: var(--sp-surface);
-  border-color: var(--sp-border-strong);
+  border-color: var(--sp-border-control);
 }
 
 .sp-btn-xs {
@@ -981,10 +988,11 @@ input[type="text"] {
   width: min(320px, calc(100vw - 16px));
   background-color: #131B23;
   color: var(--sp-text);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 6px;
   padding: 10px 12px;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  --sp-shadow-state: 0 12px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   pointer-events: none;
   display: flex;
   flex-direction: column;
@@ -1127,7 +1135,7 @@ input[type="text"] {
   object-fit: contain;
   border-radius: 6px;
   background-color: rgba(24, 33, 42, 0.85);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   padding: 6px;
 }
 
@@ -1171,7 +1179,6 @@ input[type="text"] {
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  opacity: 0.9;
 }
 
 .sp-home-actions-row {
@@ -1197,7 +1204,7 @@ input[type="text"] {
 
 .sp-home-faction-card {
   background-color: rgba(24, 33, 42, 0.9);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 6px;
   padding: 14px 16px;
   display: flex;
@@ -1227,7 +1234,7 @@ input[type="text"] {
   max-height: 210px;
   object-fit: cover;
   border-radius: 4px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   background-color: var(--sp-canvas);
 }
 
@@ -1245,7 +1252,7 @@ input[type="text"] {
 
 .sp-scenario-card {
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 12px;
   display: flex;
@@ -1261,11 +1268,11 @@ input[type="text"] {
 .sp-scenario-card.sp-selected {
   border-color: var(--sp-insurgent);
   background-color: #1A242F;
-  box-shadow: inset 0 0 0 1px var(--sp-insurgent);
+  --sp-shadow-state: inset 0 0 0 1px var(--sp-insurgent);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-scenario-locked {
-  opacity: 0.92;
   border-style: dashed;
 }
 
@@ -1274,13 +1281,13 @@ input[type="text"] {
   height: 112px;
   object-fit: cover;
   border-radius: 4px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   background-color: #0E141A;
 }
 
 .sp-roadmap-banner {
   background-color: #141D26;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-left: 4px solid var(--sp-hegemony);
   border-radius: 5px;
   padding: 12px;
@@ -1294,7 +1301,7 @@ input[type="text"] {
   max-height: 220px;
   object-fit: contain;
   border-radius: 4px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   background-color: #0C1116;
 }
 
@@ -1313,7 +1320,7 @@ input[type="text"] {
   gap: 4px;
   padding: 10px;
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   flex: 1 1 0;
   min-width: 0;
@@ -1323,7 +1330,8 @@ input[type="text"] {
 .sp-faction-pick.sp-btn-active {
   border-color: var(--sp-insurgent);
   background-color: #1A242F;
-  box-shadow: inset 0 0 0 1px var(--sp-insurgent);
+  --sp-shadow-state: inset 0 0 0 1px var(--sp-insurgent);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-codex-body {
@@ -1349,7 +1357,7 @@ input[type="text"] {
 
 .sp-save-slot-card {
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 10px;
   display: flex;
@@ -1371,7 +1379,8 @@ input[type="text"] {
   border: 2px solid var(--sp-insurgent);
   border-radius: 6px;
   padding: 10px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  --sp-shadow-state: 0 10px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1405,7 +1414,8 @@ input[type="text"] {
   min-height: 36px;
   font-size: 12px;
   font-weight: 700;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --sp-shadow-state: 0 6px 18px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-tutorial-pill:hover:not(:disabled) {
@@ -1438,7 +1448,7 @@ input[type="text"] {
   height: 10px;
   border-radius: 50%;
   background-color: var(--sp-border);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   display: inline-block;
 }
 
@@ -1498,7 +1508,8 @@ input[type="text"] {
 }
 
 .sp-tutorial-spot {
-  box-shadow: inset 0 0 0 2px var(--sp-insurgent);
+  --sp-shadow-state: inset 0 0 0 2px var(--sp-insurgent);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 /* Upgraded Star System Map & Right Panel */
@@ -1507,13 +1518,14 @@ input[type="text"] {
   height: 92px;
   object-fit: cover;
   border-radius: 4px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   display: block;
 }
 
 .sp-planet-rebellion {
   border-color: var(--sp-alert);
-  box-shadow: inset 0 0 0 1px rgba(255, 111, 168, 0.35);
+  --sp-shadow-state: inset 0 0 0 1px rgba(255, 111, 168, 0.35);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-inline-icon-pill {
@@ -1529,7 +1541,7 @@ input[type="text"] {
   padding: 2px 3px;
   border-radius: 4px;
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   width: fit-content;
 }
 
@@ -1569,7 +1581,8 @@ input[type="text"] {
 }
 
 .sp-loyalty-pip.sp-locked {
-  box-shadow: 0 0 0 1px var(--sp-text);
+  --sp-shadow-state: 0 0 0 1px var(--sp-text);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-creature-tag {
@@ -1580,7 +1593,7 @@ input[type="text"] {
   padding: 2px 6px;
   border-radius: 3px;
   background-color: #17283A;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   color: var(--sp-text);
 }
 
@@ -1592,7 +1605,7 @@ input[type="text"] {
   padding: 4px 6px;
   border-radius: 4px;
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   font-size: 12px;
 }
 
@@ -1610,7 +1623,7 @@ input[type="text"] {
   width: 24px;
   height: 24px;
   border-radius: 4px;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   object-fit: cover;
   flex-shrink: 0;
   background-color: var(--sp-canvas);
@@ -1620,7 +1633,7 @@ input[type="text"] {
   width: 46px;
   height: 46px;
   border-radius: 5px;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   object-fit: cover;
   flex-shrink: 0;
   background-color: var(--sp-canvas);
@@ -1628,7 +1641,7 @@ input[type="text"] {
 
 .sp-roster-card {
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 8px;
   display: flex;
@@ -1647,7 +1660,7 @@ input[type="text"] {
 
 .sp-stat-mini-grid > span {
   background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 3px;
   padding: 2px 5px;
   text-align: center;
@@ -1680,7 +1693,7 @@ input[type="text"] {
 
 .sp-deploy-tip {
   background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-left: 3px solid var(--sp-gold);
   border-radius: 4px;
   padding: 8px 10px;
@@ -1701,7 +1714,7 @@ input[type="text"] {
   flex-direction: column;
   gap: 6px;
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 8px 10px;
 }
@@ -1742,14 +1755,15 @@ input[type="text"] {
   max-width: 100%;
   overflow: hidden;
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 8px;
 }
 
 .sp-deploy-card.sp-selected {
   border-color: var(--sp-gold);
-  box-shadow: inset 0 0 0 1px var(--sp-gold);
+  --sp-shadow-state: inset 0 0 0 1px var(--sp-gold);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   background-color: var(--sp-surface);
 }
 
@@ -1759,13 +1773,13 @@ input[type="text"] {
 
 .sp-deploy-card-select-btn {
   width: 100%;
-  min-width: 0;
+  min-width: 32px;
   max-width: 100%;
   overflow: hidden;
   justify-content: space-between;
   min-height: 36px;
   background-color: var(--sp-surface);
-  border-color: var(--sp-border-strong);
+  border-color: var(--sp-border-control);
   padding: 6px 8px;
 }
 
@@ -1841,12 +1855,12 @@ input[type="text"] {
   font-size: 10.5px;
   font-weight: 700;
   background-color: var(--sp-canvas);
-  color: var(--sp-ready);
+  color: var(--sp-text);
   border: 1px solid var(--sp-ready);
 }
 
 .sp-deploy-meter-full {
-  color: var(--sp-alert);
+  color: var(--sp-text);
   border-color: var(--sp-alert);
 }
 
@@ -1880,12 +1894,13 @@ input[type="text"] {
 }
 
 .sp-planet-deploy-ineligible {
-  opacity: 0.72;
+  border-style: dashed;
 }
 
 .sp-environ-deploy-target {
   border-color: var(--sp-ready);
-  box-shadow: inset 0 0 0 1px rgba(92, 214, 146, 0.35);
+  --sp-shadow-state: inset 0 0 0 1px rgba(92, 214, 146, 0.35);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-environ-deploy-blocked {
@@ -1898,7 +1913,7 @@ input[type="text"] {
   flex-direction: column;
   gap: 8px;
   background-color: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-radius: 5px;
   padding: 10px;
 }
@@ -1915,7 +1930,7 @@ input[type="text"] {
   flex-direction: column;
   gap: 6px;
   background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-radius: 4px;
   padding: 8px;
 }
@@ -2024,4 +2039,83 @@ input[type="text"] {
     border-color: Highlight;
     color: HighlightText;
   }
+}
+
+@property --sp-shadow-focus {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 0 0 transparent;
+}
+@property --sp-shadow-state {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 0 0 transparent;
+}
+
+:where(button, input, select, textarea, summary, a, [role="button"], [role="option"], [role="tab"], [tabindex]) {
+  --sp-shadow-focus: 0 0 0 0 transparent;
+  --sp-shadow-state: 0 0 0 0 transparent;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
+}
+
+:focus-visible {
+  --sp-shadow-focus: 0 0 0 2px #0B0F14, 0 0 0 4px #F2B94B;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
+}
+
+:is(.sp-tab, .sp-orders-review, .sp-panel-body, .sp-drawer, .sp-modal, .sp-environ-card,
+    .sp-member-card button, .sp-mission-order-select, .sp-phase-step [tabindex]):focus-visible,
+.sp-right-panel :focus-visible {
+  --sp-shadow-focus: inset 0 0 0 2px #0B0F14, inset 0 0 0 4px #F2B94B;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+}
+
+:is(.sp-drawer-frame, .sp-orders-review-host, .sp-panel-body-host) {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+.sp-drawer-frame { display: flex; height: 100%; max-width: 100%; }
+.sp-panel-body-host { display: flex; flex: 1; flex-direction: column; }
+.sp-orders-review-host > .sp-orders-review { height: 100%; }
+.sp-drawer-frame:has(> .sp-drawer.sp-orders:focus-visible)::after,
+.sp-orders-review-host:has(> .sp-orders-review:focus-visible)::after,
+.sp-panel-body-host:has(> .sp-panel-body:focus-visible)::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  inset: 0;
+  z-index: 4;
+  box-shadow: inset 0 0 0 2px #0B0F14, inset 0 0 0 4px #F2B94B;
+}
+
+:is(button, input, select, textarea, summary, a[href], [role="button"], [role="tab"], [role="option"]) {
+  min-height: 32px;
+  min-width: 32px;
+  max-width: 100%;
+}
+summary { cursor: pointer; }
+[aria-disabled="true"] { cursor: not-allowed; border-style: dashed; }
+.sp-shortcut-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding-block: 4px;
+}
+.sp-shortcut-row span { flex: 1 1 110px; }
+.sp-shortcut-row input { width: 6.5em; text-align: center; }
+.sp-shortcut-row button { padding-inline: 6px; }
+
+:root[data-reduced-motion="true"] *,
+:root[data-reduced-motion="true"] *::before,
+:root[data-reduced-motion="true"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid transparent !important; outline-offset: -2px; }
 }

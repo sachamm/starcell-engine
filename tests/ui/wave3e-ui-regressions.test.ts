@@ -293,7 +293,15 @@ test("RC3-P3-1: Solo AI driver carries consecutive STALE_REVISION count across b
     getView: async () => promptView,
     submit: async () => ({ ok: false, code: "STALE_REVISION", message: "Stale" }),
     undo: async () => ({ ok: false, code: "INVALID_ACTION", message: "No undo" }),
-    getUndoStatus: async () => ({ available: false, checkpointRevision: null, blockedReason: "no_reversible_checkpoint" }),
+    rewindPhase: async () => ({ ok: false, code: "INVALID_ACTION", message: "No phase rewind" }),
+    getUndoStatus: async () => ({
+      available: false,
+      checkpointRevision: null,
+      blockedReason: "no_reversible_checkpoint",
+      phaseRewindAvailable: false,
+      phaseRewindTargetPhase: null,
+      phaseRewindBlockedReason: "no_reversible_checkpoint",
+    }),
     getEvents: async () => [],
     subscribe: () => () => {},
   };

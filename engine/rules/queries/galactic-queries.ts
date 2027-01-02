@@ -987,6 +987,9 @@ function evaluateQueryInstantPredicate(
       }
       return neutralized >= predicate.count;
     }
+    case "multi_named_planets_plus_others_controlled":
+    case "active_military_unit_count":
+      return false;
     case "hq_revealed":
       if (input.hqMode === "disabled") return false;
       if (hideLiveHq || input.knownHqRevealed === null) return null;
@@ -1157,6 +1160,10 @@ function evaluateQueryScoringScheduleEntry(
       raw = hqRevealedValue ? entry.weight : 0;
       break;
     }
+    case "planets_in_control_state":
+    case "planets_at_loyalty":
+      // These schedules are Province-only.
+      break;
     case "rebellions_active": {
       const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
       const count = planets.filter(
@@ -1165,6 +1172,8 @@ function evaluateQueryScoringScheduleEntry(
       raw = count * entry.weight;
       break;
     }
+    default:
+      return assertNever(entry.metric);
   }
 
   return capped({ min: raw, max: raw });
@@ -1458,4 +1467,8 @@ export function createGalacticRulesQuerySet(): GalacticRulesQuerySet {
     previewAtrocityBacklash,
     explainGalacticVictory,
   });
+}
+
+function assertNever(metric: never): never {
+  throw new RangeError("Unknown scoring metric " + metric);
 }

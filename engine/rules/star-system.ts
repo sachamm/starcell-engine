@@ -1,3 +1,4 @@
+import { resolveEffectiveUnitTemplate } from "../core/unit-resolve.js";
 import type { CampaignPack } from "../core/campaign.js";
 import { compareOrdinal, deepCloneJson } from "../core/canonical.js";
 import { publicProvinceSummary, publicScenarioSummary, type PublicCatalog } from "../core/catalog.js";
@@ -112,7 +113,7 @@ export function buildPublicCatalog(
       ...(scenario.reserveOperativeIds ?? []),
     ])].sort() }),
     characters: deepCloneJson(campaign.characters),
-    units: deepCloneJson(campaign.units),
+    units: deepCloneJson(campaign.units.map(unit => resolveEffectiveUnitTemplate(unit, (ruleset ?? scenario.ruleset).tier))),
     missions: deepCloneJson(campaign.missions),
     possessions: deepCloneJson(campaign.possessions.possessions),
     transports: deepCloneJson(campaign.possessions.transports),

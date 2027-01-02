@@ -35,16 +35,22 @@
     }
   },
   "scripts": {
+    "arena": "npm run build && node dist/scripts/run-arena.js",
+    "soak:province": "npm run build && node dist/scripts/smoke-tiers.js --campaign examples/galactic-stress-sandbox --scenario scn_stress_province --seeds 20 --multi-profile",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:sim": "tsc -p tsconfig.sim.json --noEmit",
     "typecheck:ui": "tsc -p engine/ui/tsconfig.json --noEmit",
+    "typecheck:worker": "tsc -p engine/ui/worker/tsconfig.json --noEmit",
     "build": "npm run clean && tsc -p tsconfig.json",
     "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
     "validate:campaign": "npm run build && node dist/scripts/validate-campaign.js",
     "check:boundaries": "npm run build && node dist/scripts/check-boundaries.js",
+    "check:css-focus-shadows": "node dist/scripts/check-css-focus-shadows.js",
     "check:clean-room": "npm run build && node dist/scripts/check-clean-room.js",
     "check:inventory": "npm run build && node dist/scripts/check-inventory.js",
+    "check:oracle-manifest": "npm run build && node dist/scripts/check-oracle-manifest.js",
+    "check:id-sort-invariance": "node dist/scripts/check-id-sort-invariance.js",
     "check:ledger": "npm run build && node dist/scripts/check-compliance-ledger.js --strict-engine",
     "check:licenses": "npm run build && node dist/scripts/check-licenses.js",
     "sanitize:svg": "npm run build && node dist/scripts/sanitize-svg.js",
@@ -55,7 +61,7 @@
     "dev:ui": "vite",
     "build:release": "npm run build && node dist/scripts/package-release.js",
     "test:e2e": "playwright test",
-    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js && node dist/scripts/check-inventory.js"
+    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run typecheck:worker && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js && node dist/scripts/check-inventory.js && node dist/scripts/check-oracle-manifest.js && node dist/scripts/check-id-sort-invariance.js && node dist/scripts/check-css-focus-shadows.js"
   },
   "dependencies": {
     "@preact/signals": "^2.12.0",

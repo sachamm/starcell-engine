@@ -31,11 +31,13 @@ import {
 import {
   ALL_ERRATA_IDS,
   evaluateArchiveTrapRemoval,
+  evaluateMissionRebellionGuard,
   evaluateOrbitalDetectionPosture,
   evaluateOrbitalSecretIntelTiming,
   evaluateProvincePdbPostureLockout,
   evaluateSpaceCharacterTransfer,
   evaluateSovereignActivationAndPolitics,
+  evaluateSpecialistAmbushTrigger,
   evaluateUncontestedDepartureDetection,
   evaluateVoluntaryPdbReduction,
   resolveUniqueCreatureEncounter,
@@ -204,7 +206,7 @@ test("ERR-07: Uncontested departure from a planet clears detectionState to undet
   assert.equal(contested.clearedToUndetected, false);
 });
 
-test("ERR-08: All-in military search commits all friendly units in environ; ambush only on character search", () => {
+test("ERR-08: All-in military search commits all friendly units; specialist_ambush triggers on any successful military or character search", () => {
   const ctx = createTestRuleContext();
   const base = createTestGameState();
   const tmpl = ctx.campaign.units.find((u) => u.role === "hegemony");
@@ -244,9 +246,48 @@ test("ERR-08: All-in military search commits all friendly units in environ; ambu
   // Both hegemony units in env_urban are committed automatically (all-in military search)
   assert.equal(milProfile.searchValue, tmpl.environCombat * 2);
   assert.ok(base.board !== undefined);
+
+  // specialist_ambush mutual wipeout applies on BOTH military_search and character_search
+  assert.equal(
+    evaluateSpecialistAmbushTrigger({
+      context: "military_search",
+      searchSucceeded: true,
+      foundOpposingOperatives: true,
+      hasSpecialistAmbushInEnviron: true,
+    }).triggersMutualWipeout,
+    true,
+  );
+  assert.equal(
+    evaluateSpecialistAmbushTrigger({
+      context: "character_search",
+      searchSucceeded: true,
+      foundOpposingOperatives: true,
+      hasSpecialistAmbushInEnviron: true,
+    }).triggersMutualWipeout,
+    true,
+  );
+  // Excluded from random_event_squad and hq_sweep
+  assert.equal(
+    evaluateSpecialistAmbushTrigger({
+      context: "random_event_squad",
+      searchSucceeded: true,
+      foundOpposingOperatives: true,
+      hasSpecialistAmbushInEnviron: true,
+    }).triggersMutualWipeout,
+    false,
+  );
+  assert.equal(
+    evaluateSpecialistAmbushTrigger({
+      context: "hq_sweep",
+      searchSucceeded: true,
+      foundOpposingOperatives: true,
+      hasSpecialistAmbushInEnviron: true,
+    }).triggersMutualWipeout,
+    false,
+  );
 });
 
-test("ERR-09: Aborted Diplomacy/Coup and Sovereign Summoning missions never trigger rebellion", () => {
+test("ERR-09: Aborted Diplomacy/Coup and standard/aborted Sovereign Summoning never trigger rebellion (VAR-EO-10 successful unrest exception)", () => {
   const campaign = createTestCampaign();
   const diplomacy = campaign.missions.find((m) => m.code === "D");
   const coup = campaign.missions.find((m) => m.code === "C");
@@ -263,19 +304,72 @@ test("ERR-09: Aborted Diplomacy/Coup and Sovereign Summoning missions never trig
     );
   }
 
-  // Sovereign Summoning never triggers rebellion under standard or VAR-EO-10
+  // Aborted Diplomacy/Coup never trigger rebellion
+  assert.equal(
+    evaluateMissionRebellionGuard({
+      missionKind: "diplomacy",
+      outcome: "aborted",
+      varEo10Active: true,
+    }).canTriggerRebellion,
+    false,
+  );
+  assert.equal(
+    evaluateMissionRebellionGuard({
+      missionKind: "coup",
+      outcome: "aborted",
+      varEo10Active: true,
+    }).canTriggerRebellion,
+    false,
+  );
+
+  // Standard Sovereign Summoning never triggers rebellion even on success
   const std = resolveVariants({ ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "province" });
-  const sov = evaluateSovereignActivationAndPolitics(
+  const sovStd = evaluateSovereignActivationAndPolitics(
     {
       summoningRole: "insurgent",
-      planetControlState: "insurgent_controlled",
-      planetLoyalty: -1,
-      regionalThresholdMet: true,
+      planetControlState: "hegemony_controlled",
+      planetLoyalty: -2,
       sovereignAlreadyActive: false,
+      summonOutcome: "succeeded",
     },
     std,
   );
-  assert.equal(sov.triggersRebellion, false);
+  assert.equal(sovStd.triggersRebellion, false);
+  assert.equal(
+    evaluateMissionRebellionGuard({
+      missionKind: "sovereign_summon",
+      outcome: "succeeded",
+      summoningRole: "insurgent",
+      planetLoyalty: -2,
+      planetControlState: "hegemony_controlled",
+      varEo10Active: false,
+    }).canTriggerRebellion,
+    false,
+  );
+
+  // VAR-EO-10 successful Insurgent summon on Unrest triggers Rebellion, while aborted remains protected
+  assert.equal(
+    evaluateMissionRebellionGuard({
+      missionKind: "sovereign_summon",
+      outcome: "succeeded",
+      summoningRole: "insurgent",
+      planetLoyalty: -2,
+      planetControlState: "hegemony_controlled",
+      varEo10Active: true,
+    }).canTriggerRebellion,
+    true,
+  );
+  assert.equal(
+    evaluateMissionRebellionGuard({
+      missionKind: "sovereign_summon",
+      outcome: "aborted",
+      summoningRole: "insurgent",
+      planetLoyalty: -2,
+      planetControlState: "hegemony_controlled",
+      varEo10Active: true,
+    }).canTriggerRebellion,
+    false,
+  );
 });
 
 test("ERR-10: Start-of-Insurgent-Mission-Phase atomic possession transfer window", () => {

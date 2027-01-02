@@ -1,230 +1,171 @@
-import type { EntityId, LoyaltyLevel, PlanetControlState, PlanetId } from "../../core/ids.js";
+// Resolution and observer previews share the same quota accounting.
+export {
+  evaluateDominoCascade, type DominoTriggerFamily, type DominoDirection, type DominoTriggerEvent,
+  type DominoPreviewPlanet as DominoPlanetNode, type DominoContext, type DominoShiftEntry,
+  type DominoSkippedEntry, type DominoCascadeResult, type DominoQuotaSource,
+} from "../queries/province-queries.js";
 
-/**
- * Three normative domino trigger families (RULES_SPEC_T2 §3.1):
- * 1. `diplomacy_or_coup_shift_gte_2`: Single qualifying Diplomacy/Coup mission shifting loyalty >= 2 spaces.
- * 2. `rebellion_start_or_stop`: Rebellion start (toward Insurgent) or stop (toward Hegemony).
- * 3. `insurgent_control_acquired`: Insurgent planet-control acquisition (toward Insurgent).
- */
-export type DominoTriggerFamily =
-  | "diplomacy_or_coup_shift_gte_2"
-  | "rebellion_start_or_stop"
-  | "insurgent_control_acquired";
+import type { Role } from "../../core/ids.js";
+import type { FrameHandler, RuleContext } from "../contracts.js";
+import { allocateFrameId, makePrompt } from "../politics/state-helpers.js";
+import { evaluateDominoCascade, type DominoQuotaSource, type DominoTriggerEvent } from "../queries/province-queries.js";
+import type { ProvinceBoard, ProvinceState } from "./types.js";
 
-export type DominoDirection = "toward_insurgent" | "toward_hegemony";
+export type PendingDomino = NonNullable<ProvinceState["pendingDominoQueue"]>[number] & {
+  readonly needsRebellionSpawn?: boolean;
+};
 
-export interface DominoTriggerEvent {
-  readonly family: DominoTriggerFamily;
-  readonly sourcePlanetId: PlanetId;
-  readonly direction: DominoDirection;
-  /** For Family 1 (`diplomacy_or_coup_shift_gte_2`), the loyalty shift magnitude (must be >= 2). */
-  readonly shiftMagnitude?: number;
-  /** Marks a queued delayed secondary cascade trigger (bypasses the initial Family 1 magnitude guard). */
-  readonly isSecondaryCascade?: boolean;
+const families = {
+  1: "diplomacy_or_coup_shift_gte_2",
+  2: "rebellion_start_or_stop",
+  3: "insurgent_control_acquired",
+} as const;
+
+function dominoPlanets(board: ProvinceBoard, context: RuleContext) {
+  return context.campaign.galaxy.systems.flatMap(system => system.planets.flatMap(def => {
+    const planet = board.planets[def.id];
+    if (!planet) return [];
+    return [{
+      planetId: def.id, loyalty: planet.loyalty, controlState: planet.controlState,
+      systemId: system.id, provinceId: system.provinceId ?? system.id,
+      isCentralSeat: !!def.isCentralGovernmentSeat,
+      isProvincialCapital: !!def.isProvincialCapital ||
+        !!context.campaign.galaxy.provinces?.some(p => p.capitalPlanetId === def.id),
+      starFaringPopulations: def.starFaringPopulations ?? [],
+    }];
+  }));
 }
 
-export interface DominoPlanetNode {
-  readonly planetId: PlanetId;
-  readonly loyalty: LoyaltyLevel;
-  readonly controlState: PlanetControlState;
-  readonly isProvincialCapital: boolean;
-  readonly starFaringPopulations: readonly EntityId[];
+export function createDominoTrigger(board: ProvinceBoard, context: RuleContext, id: string,
+  family: 1 | 2 | 3, actingRole: Role, sourcePlanetId: string): PendingDomino {
+  const planets = dominoPlanets(board, context);
+  const source = planets.find(p => p.planetId === sourcePlanetId);
+  if (!source || (family === 3 && actingRole !== "insurgent")) throw new Error("Invalid Domino source");
+  const populationIds = [...new Set(source.starFaringPopulations)];
+  const homes = context.campaign.galaxy.populationHomeworlds ?? {};
+  return { id, family, actingRole, sourcePlanetId, populationIds, shiftedPlanetIds: [],
+    systemTargetsRemaining: family === 1 ? 1 : planets.filter(p => p.systemId === source.systemId).length - 1,
+    colonyQuotasByPopulation: Object.fromEntries(populationIds.map(pop =>
+      [pop, homes[pop]?.includes(sourcePlanetId) ? "all" : family === 1 ? 1 : 2])),
+  };
 }
 
-export interface DominoContext {
-  readonly planets: readonly DominoPlanetNode[];
-  /**
-   * Maps each star-faring population ID to its homeworld planet IDs.
-   * Homeworld exception: a population's homeworld is NOT shifted by domino originating
-   * from a colony world (propagates outward from homeworlds or between non-homeworld peers,
-   * and provincial capitals are protected against standard domino shifts).
-   */
-  readonly populationHomeworlds: Readonly<Record<EntityId, readonly PlanetId[]>>;
+function withQueue(board: ProvinceBoard, pendingDominoQueue: readonly PendingDomino[]): ProvinceBoard {
+  return { ...board, province: { ...board.province, pendingDominoQueue } };
 }
 
-export interface DominoShiftEntry {
-  readonly targetPlanetId: PlanetId;
-  readonly sharedPopulations: readonly EntityId[];
-  readonly beforeLoyalty: LoyaltyLevel;
-  readonly afterLoyalty: LoyaltyLevel;
-  readonly delta: number;
-  readonly wave: number;
-  readonly sourcePlanetId: PlanetId;
+// Preserve interrupted progress, ordering simultaneous conversions and deferred spawns by campaign position.
+export function enqueueDominoTrigger(board: ProvinceBoard, context: RuleContext, trigger: PendingDomino) {
+  return orderedQueue(board, context, [...board.province.pendingDominoQueue ?? [], trigger]);
 }
 
-export interface DominoSkippedEntry {
-  readonly planetId: PlanetId;
-  readonly reason:
-    | "source_planet"
-    | "loyalty_locked"
-    | "provincial_capital_protected"
-    | "population_homeworld_exception"
-    | "no_shared_population"
-    | "already_targeted_deduplicated"
-    | "already_at_extreme";
+function orderedQueue(board: ProvinceBoard, context: RuleContext, entries: readonly PendingDomino[]) {
+  const order = dominoPlanets(board, context);
+  const ordered = (match: (entry: PendingDomino) => boolean) =>
+    order.flatMap(p => entries.filter(e => match(e) && e.sourcePlanetId === p.planetId));
+  return withQueue(board, [...ordered(e => e.family === 3),
+    ...entries.filter(e => e.family !== 3 && !e.needsRebellionSpawn),
+    ...ordered(e => !!e.needsRebellionSpawn)]);
 }
 
-export interface DominoCascadeResult {
-  readonly triggered: boolean;
-  readonly triggerRejectedReason: string | null;
-  readonly shifts: readonly DominoShiftEntry[];
-  readonly skipped: readonly DominoSkippedEntry[];
-  readonly delayedSecondaryTriggers: readonly DominoTriggerEvent[];
-}
-
-function clampLoyalty(val: number): LoyaltyLevel {
-  if (val <= -2) return -2;
-  if (val >= 2) return 2;
-  return Math.trunc(val) as LoyaltyLevel;
-}
-
-function isLoyaltyLocked(controlState: PlanetControlState): boolean {
-  return controlState === "rebellion" || controlState === "insurgent_controlled";
-}
-
-/**
- * Evaluates 3-family star-faring domino propagation (RULES_SPEC_T2 §3.1):
- * - Family 1 requires a single qualifying Diplomacy/Coup resolution with `shiftMagnitude >= 2`.
- * - Family 2 (rebellion start/stop) and Family 3 (Insurgent control acquisition) always qualify.
- * - Multi-population worlds share propagation across all matching `starFaringPopulations`,
- *   strictly deduplicated so each target planet receives at most 1 shift per wave.
- * - Enforces `populationHomeworlds` exceptions and provincial capital protection.
- * - Identifies delayed secondary cascades when a shifted planet reaches an extreme (`-2` unrest
- *   or `+2` patriotic) without causing infinite loops in the same wave.
- */
-export function evaluateDominoCascade(
-  trigger: DominoTriggerEvent,
-  context: DominoContext,
-): DominoCascadeResult {
-  if (
-    trigger.family === "diplomacy_or_coup_shift_gte_2" &&
-    trigger.isSecondaryCascade !== true &&
-    (trigger.shiftMagnitude === undefined || trigger.shiftMagnitude < 2)
-  ) {
-    return Object.freeze({
-      triggered: false,
-      triggerRejectedReason: "Diplomacy/Coup domino requires a single qualifying shift of >= 2 spaces.",
-      shifts: Object.freeze([]),
-      skipped: Object.freeze([]),
-      delayedSecondaryTriggers: Object.freeze([]),
+export function provinceDominoChoices(board: ProvinceBoard, context: RuleContext, entry: PendingDomino) {
+  const planets = dominoPlanets(board, context);
+  const homes = context.campaign.galaxy.populationHomeworlds ?? {};
+  const flags = context.ruleset.config.variantFlags;
+  const trigger: DominoTriggerEvent = { family: families[entry.family], sourcePlanetId: entry.sourcePlanetId,
+    direction: entry.actingRole === "insurgent" ? "toward_insurgent" : "toward_hegemony", shiftMagnitude: 2 };
+  const shifted = new Set(entry.shiftedPlanetIds);
+  function candidate(planetId: string, quotaSource: DominoQuotaSource, substitution = false) {
+    if (shifted.has(planetId)) return [];
+    // Substitution replaces the colony restriction only. Apply all ordinary target guards.
+    const result = evaluateDominoCascade(trigger, {
+      planets, populationHomeworlds: substitution && quotaSource !== "system"
+        ? { ...homes, [quotaSource.populationId]: [] } : homes,
+      rebellionPropagationEligibility: !!flags.rebellionPropagationEligibility,
+      selections: [{ planetId, quotaSource }],
     });
+    const shift = result.shifts[0];
+    return shift ? [{ shift, substitution, rebellion: !!result.delayedSecondaryTriggers.length }] : [];
   }
-
-  const sourcePlanet = context.planets.find((p) => p.planetId === trigger.sourcePlanetId);
-  if (sourcePlanet === undefined || sourcePlanet.starFaringPopulations.length === 0) {
-    return Object.freeze({
-      triggered: false,
-      triggerRejectedReason: "Source planet has no star-faring populations.",
-      shifts: Object.freeze([]),
-      skipped: Object.freeze([]),
-      delayedSecondaryTriggers: Object.freeze([]),
-    });
-  }
-
-  const sourcePops = new Set<EntityId>(sourcePlanet.starFaringPopulations);
-  const sign = trigger.direction === "toward_insurgent" ? -1 : 1;
-  const shifts: DominoShiftEntry[] = [];
-  const skipped: DominoSkippedEntry[] = [];
-  const delayedSecondaryTriggers: DominoTriggerEvent[] = [];
-  const targetedSet = new Set<PlanetId>([sourcePlanet.planetId]);
-
-  for (const candidate of context.planets) {
-    if (candidate.planetId === sourcePlanet.planetId) {
-      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "source_planet" }));
-      continue;
-    }
-
-    const sharedAll = candidate.starFaringPopulations.filter((pop) => sourcePops.has(pop));
-    if (sharedAll.length === 0) {
-      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "no_shared_population" }));
-      continue;
-    }
-
-    if (targetedSet.has(candidate.planetId)) {
-      skipped.push(
-        Object.freeze({ planetId: candidate.planetId, reason: "already_targeted_deduplicated" }),
-      );
-      continue;
-    }
-
-    // Provincial capital protection
-    if (candidate.isProvincialCapital) {
-      skipped.push(
-        Object.freeze({ planetId: candidate.planetId, reason: "provincial_capital_protected" }),
-      );
-      continue;
-    }
-
-    // Loyalty locked on rebellion / insurgent_controlled planets
-    if (isLoyaltyLocked(candidate.controlState)) {
-      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "loyalty_locked" }));
-      continue;
-    }
-
-    // Homeworld exception: if candidate is a homeworld for a shared population,
-    // a colony (non-homeworld) source does not domino-shift that population's homeworld.
-    const qualifyingPops = sharedAll.filter((pop) => {
-      const homeworlds = Object.hasOwn(context.populationHomeworlds, pop)
-        ? (context.populationHomeworlds[pop] ?? [])
-        : [];
-      const candidateIsHomeworld = homeworlds.includes(candidate.planetId);
-      const sourceIsHomeworld = homeworlds.includes(sourcePlanet.planetId);
-      if (candidateIsHomeworld && !sourceIsHomeworld) {
-        return false;
-      }
-      return true;
-    });
-
-    if (qualifyingPops.length === 0) {
-      skipped.push(
-        Object.freeze({ planetId: candidate.planetId, reason: "population_homeworld_exception" }),
-      );
-      continue;
-    }
-
-    const afterLoyalty = clampLoyalty(candidate.loyalty + sign);
-    if (afterLoyalty === candidate.loyalty) {
-      skipped.push(Object.freeze({ planetId: candidate.planetId, reason: "already_at_extreme" }));
-      continue;
-    }
-
-    // Deduplicated: at most 1 shift per target planet regardless of how many populations match
-    targetedSet.add(candidate.planetId);
-    shifts.push(
-      Object.freeze({
-        targetPlanetId: candidate.planetId,
-        sharedPopulations: Object.freeze(qualifyingPops),
-        beforeLoyalty: candidate.loyalty,
-        afterLoyalty,
-        delta: sign,
-        wave: trigger.isSecondaryCascade === true ? 2 : 1,
-        sourcePlanetId: sourcePlanet.planetId,
-      }),
-    );
-
-    // Delayed secondary cascade: if a planet with multiple populations reaches unrest (-2)
-    // via a homeworld-sourced wave, queue a delayed secondary trigger for subsequent resolution.
-    if (
-      trigger.isSecondaryCascade !== true &&
-      afterLoyalty === -2 &&
-      candidate.starFaringPopulations.length > 1
-    ) {
-      delayedSecondaryTriggers.push(
-        Object.freeze({
-          family: trigger.family,
-          sourcePlanetId: candidate.planetId,
-          direction: trigger.direction,
-          isSecondaryCascade: true,
-        }),
-      );
+  const options = entry.systemTargetsRemaining > 0 ? planets.flatMap(p => candidate(p.planetId, "system")) : [];
+  for (const populationId of entry.populationIds) {
+    const remaining = entry.colonyQuotasByPopulation[populationId];
+    if (!remaining) continue;
+    const colonies = planets.flatMap(p => candidate(p.planetId, { populationId }));
+    options.push(...colonies);
+    if (flags.alternateHomeworldPropagation && (remaining === "all" || remaining >= 2) && colonies.length >= 2) {
+      for (const home of homes[populationId] ?? []) options.push(...candidate(home, { populationId }, true));
     }
   }
+  return options;
+}
 
-  return Object.freeze({
-    triggered: true,
-    triggerRejectedReason: null,
-    shifts: Object.freeze(shifts),
-    skipped: Object.freeze(skipped),
-    delayedSecondaryTriggers: Object.freeze(delayedSecondaryTriggers),
+export const handleProvinceDominoCascadeFrame: FrameHandler<"province_domino_cascade"> = (state, frame, services, input) => {
+  const fault = { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } } as const;
+  if (!state.board?.province) return fault;
+  const original = state.board as ProvinceBoard;
+  const board = orderedQueue(original, services.context, original.province.pendingDominoQueue ?? []);
+  const [entry, ...rest]: PendingDomino[] = [...board.province.pendingDominoQueue ?? []];
+  const resume = (next: ProvinceBoard) => ({ state: { ...state, board: next }, step: { kind: "continue", frame } } as const);
+  if (!entry) return input.kind === "action" ? fault :
+    { state, step: { kind: "complete", result: { ...frame, status: "completed", payload: {} } } };
+  if (entry.needsRebellionSpawn) {
+    if (input.kind === "action") return fault;
+    const { needsRebellionSpawn, ...pending } = entry;
+    const planetId = entry.sourcePlanetId;
+    const planet = board.planets[planetId];
+    if (!planet || planet.controlState === "rebellion" || planet.controlState === "insurgent_controlled")
+      return resume(withQueue(board, rest));
+    const { frameId, allocators } = allocateFrameId(board, "rebellion_spawn");
+    return { state: { ...state, board: withQueue({ ...board, allocators }, [pending, ...rest]) },
+      step: { kind: "push", parent: frame, child: { kind: "rebellion_spawn", frameId, planetId,
+        remainingPlacementEnvironIds: planet.environIds, withheldUnitIds: [], placedCombatEnvironIds: [] } } };
+  }
+  const options = provinceDominoChoices(board, services.context, entry);
+  if (input.kind !== "action") {
+    if (!options.length) return resume(withQueue(board, rest));
+    const prompt = makePrompt({ ...state, board }, entry.actingRole, "missions.chooseTarget", {
+      targetKind: "domino_targets", canPass: true, triggerId: entry.id, family: entry.family,
+      sourcePlanetId: entry.sourcePlanetId, systemTargetsRemaining: entry.systemTargetsRemaining,
+      colonyQuotasByPopulation: entry.colonyQuotasByPopulation,
+      eligibleTargetIds: [...new Set(options.filter(o => !o.substitution).map(o => o.shift.targetPlanetId))],
+      homeworldSubstitutionEligiblePopIds: [...new Set(options.flatMap(o =>
+        o.substitution && o.shift.quotaSource !== "system" ? [o.shift.quotaSource.populationId] : []))],
+      continuationStage: board.province.clock.strategicStage === "control_checkpoint"
+        ? "control_checkpoint_domino" : "mission_domino",
+    });
+    return { state: prompt.state, step: { kind: "await", frame, decision: { mode: "single", prompt: prompt.prompt } } };
+  }
+  if (input.role !== entry.actingRole || input.action.kind !== "missions.chooseTarget") return fault;
+  const payload = input.action.payload;
+  const sub = payload["homeworldSubstitution"] as Record<string, unknown> | undefined;
+  const quota = payload["quotaSource"] as DominoQuotaSource | undefined;
+  if (payload["pass"] === true) return Object.keys(payload).length === 1 ? resume(withQueue(board, rest)) : fault;
+  if (sub && ("quotaSource" in payload || "targetId" in payload)) return fault;
+  const choice = options.find(({ shift, substitution }) => {
+    const source = shift.quotaSource;
+    if (substitution) return sub && source !== "system" && source.populationId === sub["populationId"] &&
+      shift.targetPlanetId === sub["homeworldPlanetId"];
+    return !sub && shift.targetPlanetId === payload["targetId"] && (source === "system" ? quota === "system" :
+      quota !== "system" && quota?.populationId === source.populationId);
   });
-}
+  if (!choice) return fault;
+  const { targetPlanetId: id, afterLoyalty: loyalty, quotaSource } = choice.shift;
+  const quotas = { ...entry.colonyQuotasByPopulation };
+  if (quotaSource !== "system") {
+    const count = quotas[quotaSource.populationId];
+    if (typeof count === "number") quotas[quotaSource.populationId] = count - (sub ? 2 : 1);
+  }
+  const updated = { ...entry, shiftedPlanetIds: [...entry.shiftedPlanetIds, id],
+    systemTargetsRemaining: entry.systemTargetsRemaining - Number(quotaSource === "system"),
+    colonyQuotasByPopulation: quotas };
+  let next = withQueue({ ...board, planets: { ...board.planets, [id]: { ...board.planets[id]!, loyalty } },
+    province: { ...board.province, planets: { ...board.province.planets,
+      [id]: { ...board.province.planets[id]!, loyalty } } } }, [updated, ...rest]);
+  if (choice.rebellion && !rest.some(e => e.needsRebellionSpawn && e.sourcePlanetId === id)) {
+    const allocated = allocateFrameId(next, "domino");
+    next = enqueueDominoTrigger({ ...next, allocators: allocated.allocators }, services.context,
+      { ...createDominoTrigger(next, services.context, allocated.frameId, 2, "insurgent", id), needsRebellionSpawn: true });
+  }
+  return resume(next);
+};

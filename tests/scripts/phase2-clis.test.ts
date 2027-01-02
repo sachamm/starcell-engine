@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import {
   CAMPAIGN_MODE_ALLOWLIST,
   ENGINE_MODE_ALLOWLIST,
@@ -18,6 +19,29 @@ import { runDeckBalanceCheck, validateDeckBalanceData } from "../../scripts/chec
 import { runInventoryCheck, validateRequirementsInventory } from "../../scripts/check-inventory.js";
 import { runProvenanceCheck } from "../../scripts/check-provenance.js";
 import { runSvgSanitizer, sanitizeSvgContent } from "../../scripts/sanitize-svg.js";
+import { parseCliArgs, runTierSmoke } from "../../scripts/smoke-tiers.js";
+
+test("Province smoke replays the stress scenario from genesis", async () => {
+  const loaded = loadCampaignPackFromDir("examples/galactic-stress-sandbox");
+  assert.ok(loaded.ok);
+  const report = await runTierSmoke(loaded.value, "scn_stress_province", { seeds: 2, multiProfile: true });
+  assert.equal(report.seedsRun, 2);
+  assert.equal(report.faults, 0, report.errors.join("\n"));
+  assert.equal(report.infiniteLoops, 0);
+  assert.equal(report.invariantViolations, 0);
+  assert.equal(report.replayMismatches, 0, report.errors.join("\n"));
+  assert.equal(report.replayParityPercent, 100);
+});
+
+test("Province multi-profile smoke is opt-in and preserves the seed count", () => {
+  const args = ["--campaign", "examples/galactic-stress-sandbox", "--scenario", "scn_stress_province"];
+  assert.equal(parseCliArgs(args).multiProfile, false);
+  for (const seeds of [20, 2000]) {
+    const parsed = parseCliArgs([...args, "--multi-profile", "--seeds", String(seeds)]);
+    assert.equal(parsed.multiProfile, true);
+    assert.equal(parsed.seeds, seeds);
+  }
+});
 
 function sha256(s: string): string {
   return createHash("sha256").update(s, "utf8").digest("hex");

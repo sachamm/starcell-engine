@@ -97,7 +97,8 @@
               "strike_vanguard"
             ]
           }
-        }
+        },
+        "provinceUnitPoolLimits": { "$ref": "#/$defs/Faction/properties/unitPoolLimits" }
       }
     }
   }

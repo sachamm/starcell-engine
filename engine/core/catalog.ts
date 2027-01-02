@@ -3,12 +3,18 @@ import type {
   CampaignManifest,
   CharacterDef,
   CreatureDef,
+  ExpandedDiceRowDef,
   FactionDef,
   MissionDef,
+  OffMapEntryRouteDef,
   PossessionDef,
   ProvinceDef,
+  ProvinceSetupDef,
+  ReinforcementDef,
   ScenarioBriefingDef,
   ScenarioDef,
+  SovereignDef,
+  SpecialPurchaseCaps,
   SpeciesProfileDef,
   StarSystemDef,
   TransportDef,
@@ -16,7 +22,15 @@ import type {
   VictoryScheduleDef,
 } from "./campaign.js";
 import type { HqMode, RulesetConfig, RulesTier } from "./config.js";
-import type { ScenarioId } from "./ids.js";
+import type {
+  EntityId,
+  EnvironType,
+  PlanetId,
+  Role,
+  ScenarioId,
+  SystemId,
+  UnitTemplateId,
+} from "./ids.js";
 
 /**
  * Strictly public scenario metadata safe for Scenario Setup & Roadmap UI.
@@ -56,7 +70,7 @@ export function publicScenarioSummary(scenario: ScenarioDef): PublicScenarioSumm
     ...(scenario.assetRefs !== undefined ? { assetRefs: { ...scenario.assetRefs } } : {}),
     activeSystemCount: scenario.activeSystemIds.length,
     activeProvinceCount: scenario.activeProvinceIds?.length ?? 0,
-    playable: scenario.ruleset.tier === "star_system",
+    playable: scenario.ruleset.tier === "star_system" || scenario.ruleset.tier === "province",
   };
 }
 
@@ -69,6 +83,18 @@ export function publicProvinceSummary({
   id, name, capitalPlanetId, taxScheduleSlot, adjacentProvinceIds,
 }: ProvinceDef): PublicProvinceSummary {
   return { id, name, capitalPlanetId, taxScheduleSlot, adjacentProvinceIds: [...adjacentProvinceIds] };
+}
+
+export interface PublicEntrySystemSummary {
+  readonly systemId: SystemId;
+  readonly routes: readonly OffMapEntryRouteDef[];
+}
+
+export interface PublicProvinceSetup {
+  readonly recurringFpSchedule: ProvinceSetupDef["recurringFpSchedule"];
+  readonly insurgentZeroControlledStartPolicy: ProvinceSetupDef["insurgentZeroControlledStartPolicy"];
+  readonly insurgentStartsOffMap: boolean;
+  readonly startingInsurgentDeploymentPlanetIds?: readonly PlanetId[];
 }
 
 /**
@@ -111,6 +137,24 @@ export interface PublicCatalog {
   readonly initialLoyaltyByPlanet?: Readonly<Record<string, number>>;
   readonly victorySchedule: VictoryScheduleDef;
   readonly instantVictory?: ScenarioDef["instantVictory"];
+  // Province-only public catalog fields (omitted on Tier 1/3)
+  readonly entrySystems?: readonly PublicEntrySystemSummary[];
+  readonly sovereigns?: readonly SovereignDef[];
+  readonly royalHomePlanetIds?: readonly PlanetId[];
+  readonly expandedDiceRows?: readonly ExpandedDiceRowDef[];
+  readonly substituteTemplates?: readonly CharacterDef[];
+  readonly substituteCapsByRole?: Readonly<Record<Role, {
+    readonly maxTotalOperatives: number;
+    readonly maxConcurrentSubstitutes: number;
+  }>>;
+  readonly populationHomeworlds?: Readonly<Record<EntityId, readonly PlanetId[]>>;
+  readonly provinceSetup?: PublicProvinceSetup;
+  readonly specialPurchaseCapsByRole?: Readonly<Record<Role, SpecialPurchaseCaps>>;
+  readonly startingForceCountsByRole?: Readonly<Record<Role, Readonly<Record<UnitTemplateId, number>>>>;
+  readonly startingForceAffinitiesByRole?: Readonly<
+    Record<Role, Readonly<Record<UnitTemplateId, Readonly<Partial<Record<EnvironType, number>>>>>>
+  >;
+  readonly scheduledReinforcements?: readonly ReinforcementDef[];
 }
 
 /** Aggregate effective-only base adjustments without exposing the declared inventory. */

@@ -595,6 +595,7 @@ test("C-P1-4: fault during event materialization rolls back atomically with zero
         ...modA,
         phaseDriver: {
           advance(state) {
+            assert.equal(state.rng.algorithm, "xoshiro128ss-v1");
             const rolled = rollDie(state.rng, 6, "dice");
             const b = state.board!;
             return {
@@ -686,6 +687,7 @@ test("C-P1-5: rejects RNG-consuming and simultaneous-commitment undo save-import
         ...modA,
         phaseDriver: {
           advance(state) {
+            assert.equal(state.rng.algorithm, "xoshiro128ss-v1");
             const rolled = rollDie(state.rng, 6, "dice");
             const b = state.board!;
             return {
@@ -963,6 +965,7 @@ test("C-P2-2: return result is snapshotted before listener callbacks and reentra
   // Outer command MUST return its own pre-listener snapshotted revision (1), NOT post-reentrant (2)!
   assert.equal(outer.ok, true);
   if (outer.ok) {
+    assert.ok(!("awaitingPeer" in outer));
     assert.equal(outer.view.revision, 1);
     assert.equal(outer.observed.knownSecretBaseLocationId, "env_step_1");
   }
@@ -1037,6 +1040,7 @@ test("C-P2-4 & C-P2-5: invariants validate missing actionDeck, deck shapes, RNG,
   assert.equal(checkStateInvariants(badDeck).ok, false);
 
   // Invalid RNG
+  assert.equal(base.rng.algorithm, "xoshiro128ss-v1");
   const badRng = makeState({
     rng: { ...base.rng, streams: { ...base.rng.streams, dice: { s: [0, 0, 0, 0], draws: 0 } } },
   });
@@ -3784,6 +3788,7 @@ test("Pre-review b3519b8 fixes: nested attribution, initial entity visibility, r
   assert.equal(replacedSubmit.ok, true);
   assert.equal(hostToReplace.getStateSnapshot().revision, 1);
   if (replacedSubmit.ok) {
+    assert.ok(!("awaitingPeer" in replacedSubmit));
     assert.equal(replacedSubmit.observed.lastKnown?.[0]?.observedEnviron, "env_02");
   }
 

@@ -1,3 +1,6 @@
+import type { ProvinceBoard } from "../province/types.js";
+import { resolveVariants } from "../variants/resolver.js";
+import { eligibleSubstitutes, findPlanetDef } from "./helpers.js";
 import type { Condition } from "../../core/campaign.js";
 import type { PlanetId } from "../../core/ids.js";
 import type { GameState } from "../../core/state.js";
@@ -31,7 +34,7 @@ function resolvePlanetId(state: GameState, ctx: EffectEvalContext): PlanetId | u
 export function evaluateCondition(
   condition: Condition,
   state: GameState,
-  ctx: EffectEvalContext,
+  ctx: EffectEvalContext & { readonly sovereignEligible?: boolean; readonly friendlyPrisonerInOrbit?: boolean },
 ): boolean {
   const board = requireBoard(state);
   const { campaign } = ctx.ruleContext;
@@ -146,6 +149,31 @@ export function evaluateCondition(
       return true;
     }
 
+    case "sovereign_eligible":
+      if (!board.province) return ctx.sovereignEligible === true;
+      if (!planetId || !planet || !ctx.environId || ctx.ruleContext.ruleset.config.tier !== "province") return false;
+      if (planet.controlState === "rebellion" && !resolveVariants(ctx.ruleContext.ruleset.config).active["VAR-EO-10"]) return false;
+      return (campaign.sovereigns ?? []).some(s => {
+        const runtime = (board as ProvinceBoard).province.sovereigns?.[s.id];
+        if (!runtime || (runtime.status !== undefined && runtime.status !== "unsummoned") ||
+            s.homeEnvironId !== ctx.environId || s.homePlanetId !== planetId ||
+            runtime?.activated || runtime?.assassinated || runtime?.capturedOrRemoved ||
+            board.activatedSovereignIds?.includes(s.id) || !s.sovereignConfig.alignmentEligibility.includes(ctx.actorRole)) return false;
+        const populations = findPlanetDef(campaign, planetId)?.starFaringPopulations ?? [];
+        const home = s.homePopulationId ?? populations[0];
+        if (populations.length > 1 && !s.homePopulationId) return false;
+        let regional = 0, matching = 0;
+        for (const sys of campaign.galaxy.systems) for (const p of sys.planets) {
+          const control = board.planets[p.id]?.controlState;
+          if (control !== "rebellion" && control !== "insurgent_controlled") continue;
+          if (sys.provinceId === s.provinceId) regional++;
+          if (home && p.starFaringPopulations?.includes(home)) matching++;
+        }
+        return Math.max(regional, matching) >= s.sovereignConfig.activationThreshold;
+      });
+    case "friendly_prisoner_in_orbit":
+      return board.province ? !!planetId && Object.values(board.operatives).some(o => o.lane === "prisoner" &&
+        o.role === ctx.actorRole && o.planetId === planetId && o.environId === null) : ctx.friendlyPrisonerInOrbit === true;
     case "friendly_prisoner_present": {
       if (condition.scope === "environ") {
         if (ctx.environId === undefined) return false;
@@ -170,7 +198,7 @@ export function evaluateCondition(
 
     case "pool_nonempty": {
       const targetRole = condition.role === "actor" ? ctx.actorRole : condition.role;
-      return Object.values(board.operatives).some(
+      return (targetRole === ctx.actorRole && eligibleSubstitutes(state, ctx).length > 0) || Object.values(board.operatives).some(
         (op) => op.role === targetRole && op.lane === "reserve",
       );
     }
@@ -187,7 +215,8 @@ export function evaluateCondition(
     }
 
     case "possession_deck_nonempty":
-      return Object.values(board.possessions).some((p) => p.zone === "deck");
+      return Object.values(board.possessions).some((p) => p.zone === "deck" && (!board.province ||
+        campaign.possessions.possessions.some(d => d.id === p.id)));
 
     case "co_assigned_mission_can_reach_loyalty": {
       if (planet === undefined || ctx.environId === undefined || isLoyaltyLocked(planet.controlState)) {
@@ -214,7 +243,7 @@ export function evaluateCondition(
       }
       let maxCombinedShift = 0;
       for (const code of combinedCodes) {
-        const def = findMissionDef(campaign, code as typeof condition.codes[number], ctx.actorRole);
+        const def = findMissionDef(campaign, code as typeof condition.codes[number], ctx.actorRole, ctx.ruleContext.ruleset.config.tier);
         const maxShift = def !== undefined ? def.maxLetters : 2;
         maxCombinedShift += maxShift;
       }

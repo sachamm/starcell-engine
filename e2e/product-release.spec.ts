@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("Product Release UX — Home, Setup, Tutorial, Codex, Settings & Responsive Viewports", () => {
-  test("full Home -> Codex (19 variants) -> Settings -> Setup (Tier 1/2/3) -> Briefing -> Tutorial flow", async ({
+  test("full Home -> Codex -> Settings -> Setup (Tier 1/2/3) -> Briefing -> Tutorial flow", async ({
     page,
   }) => {
     const consoleErrors: string[] = [];
@@ -29,8 +29,7 @@ test.describe("Product Release UX — Home, Setup, Tutorial, Codex, Settings & R
     await codex.getByRole("tab", { name: /Missions/i }).click();
     await codex.getByRole("tab", { name: /Tables/i }).click();
     await codex.getByRole("tab", { name: /Dossiers/i }).click();
-    await codex.getByRole("tab", { name: /Roadmap/i }).click();
-    await expect(codex).toContainText(/19|variant/i);
+    await expect(codex.getByRole("tab", { name: /Roadmap/i })).toHaveCount(0);
     await codex.getByRole("tab", { name: /Shortcuts/i }).click();
     await page.keyboard.press("Escape");
     await expect(codex).toBeHidden();

@@ -44,7 +44,7 @@ function makeSpaceUnit(overrides: Partial<SpaceUnitState> = {}): SpaceUnitState 
     interceptionConsumedThisTurn: false,
     interceptionGroupId: null,
     driftState: "none",
-    driftedFromSystemId: null,
+    driftSystemId: null,
     movedThisPhase: false,
     attackedPdbThisTurn: false,
     damaged: false,
@@ -234,17 +234,17 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
       routeDifficulty: route.totalDifficulty,
     });
     assert.equal(profile.minStackNavigation, 2);
-    assert.equal(resolveHyperjumpRoll(profile, 1).outcome, "arrived");
-    assert.equal(resolveHyperjumpRoll(profile, 4).outcome, "minor_drift");
-    assert.equal(resolveHyperjumpRoll(profile, 6).outcome, "deep_drift");
+    assert.equal(resolveHyperjumpRoll(profile, 1).outcome, "minor_drift");
+    assert.equal(resolveHyperjumpRoll(profile, 4).outcome, "arrived");
+    assert.equal(resolveHyperjumpRoll(profile, 6).outcome, "arrived");
 
     // Drifting unit cannot execute space.move before compulsory recovery
-    const minorUnit = makeSpaceUnit({ driftState: "minor_drift", driftedFromSystemId: "sys_alpha" });
+    const minorUnit = makeSpaceUnit({ driftState: "minor_drift", driftSystemId: "sys_alpha" });
     assert.equal(applyIntraSystemSpaceMove(minorUnit, "planet_b", systems).ok, false);
     assert.deepEqual(getLegalDriftRecoverySystems(systems, "minor_drift", "sys_alpha"), [
       "sys_alpha",
-      "sys_beta",
       "sys_gamma",
+      "sys_beta",
     ]);
 
     // Intra-system orbital move rejects planets in another system and allows same-system planets
@@ -261,12 +261,12 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
       assert.equal(sameSysMove.unit.movedThisPhase, true);
     }
 
-    // Deep drift restricts recovery strictly to origin system
-    const deepUnit = makeSpaceUnit({ driftState: "deep_drift", driftedFromSystemId: "sys_alpha" });
+    // Deep drift restricts recovery strictly to the target system
+    const deepUnit = makeSpaceUnit({ driftState: "deep_drift", driftSystemId: "sys_alpha" });
     assert.deepEqual(getLegalDriftRecoverySystems(systems, "deep_drift", "sys_alpha"), ["sys_alpha"]);
     assert.equal(applyDriftRecovery(deepUnit, "sys_beta", null, systems).ok, false);
     const samePhaseDrift = applyDriftRecovery(
-      makeSpaceUnit({ driftState: "minor_drift", driftedFromSystemId: "sys_alpha", movedThisPhase: true }),
+      makeSpaceUnit({ driftState: "minor_drift", driftSystemId: "sys_alpha", movedThisPhase: true }),
       "sys_beta",
       null,
       systems,
@@ -280,7 +280,7 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
     if (!badPlanetDrift.ok) {
       assert.equal(badPlanetDrift.code, "ILLEGAL_DRIFT_RECOVERY_PLANET");
     }
-    const recovered = applyDriftRecovery(deepUnit, "sys_alpha", "planet_a", systems);
+    const recovered = applyDriftRecovery(deepUnit, "sys_alpha", "planet_a", systems, 2, 2);
     assert.equal(recovered.ok, true);
     if (recovered.ok) {
       assert.equal(recovered.unit.driftState, "none");
@@ -406,7 +406,7 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
     }
 
     // One-sided raking fire & fleet detachment attack
-    const rake = resolveRakingFireRoll(buildRakingFireProfile(6, 3), 5);
+    const rake = resolveRakingFireRoll(buildRakingFireProfile(1, 3), 5);
     assert.equal(rake.firerLossBudget, 0);
     assert.equal(rake.survivorsContinueMovement, true);
     const detach = resolveFleetDetachAttack({

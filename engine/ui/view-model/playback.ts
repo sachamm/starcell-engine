@@ -1,3 +1,7 @@
+import type { Tier2DecisionKind } from "../../core/decisions.js";
+import type { RetainedPlaybackWindow } from "../../core/client.js";
+import { foldObservations } from "../../core/observation.js";
+import { resolveCharacterDef } from "../../core/character-resolve.js";
 import type {
   ObservedState,
   PresentationBeat,
@@ -44,6 +48,8 @@ export interface PlaybackLogEntry {
 }
 
 export interface PlaybackState {
+  readonly paused: boolean;
+  readonly historyCursor: number | null;
   readonly speed: PlaybackSpeed;
   readonly queue: readonly PresentationBeat[];
   readonly applied: readonly PlaybackLogEntry[];
@@ -90,7 +96,7 @@ function lookupEnvironName(catalog: PublicCatalog | null | undefined, environId:
 function lookupOperativeName(catalog: PublicCatalog | null | undefined, operativeId: string | null): string {
   if (operativeId === null) return "operative";
   if (catalog !== null && catalog !== undefined) {
-    const ch = catalog.characters.find((c) => c.id === operativeId);
+    const ch = resolveCharacterDef(catalog, { id: operativeId });
     if (ch !== undefined) return ch.name;
   }
   return operativeId;
@@ -152,6 +158,36 @@ function humanizeEventKind(kind: string): string {
     .join(" ");
 }
 
+const provinceOrders: Readonly<Record<Tier2DecisionKind, string>> = {
+  "province.purchaseUnits": "Unit purchases",
+  "province.upgradePdb": "Planetary defense upgrade",
+  "province.deployReinforcements": "Reinforcement deployment",
+  "province.repairPossession": "Repair order",
+  "province.summonSovereign": "Sovereign summons",
+  "province.orbitalRescue": "Orbital prisoner rescue",
+  "space.move": "Fleet movement",
+  "space.hyperjump": "Hyperjump order",
+  "space.recoverDrift": "Drift recovery",
+  "space.interceptEntryExit": "Transit interception",
+  "space.interceptStationary": "Stationary interception",
+  "space.declareBattle": "Space battle declaration",
+  "space.nameLeader": "Fleet leader selection",
+  "space.combatPosture": "Fleet combat posture",
+  "space.allocateLosses": "Fleet losses allocated",
+  "space.fleetDetachAttack": "Fleet detachment attack",
+  "space.rakeFire": "Raking fire",
+  "space.reorganizeOrbit": "Orbit reorganized",
+  "space.loadTransport": "Transport loading",
+  "space.unloadTransport": "Transport unloading",
+  "space.transferCharacters": "Character transfer",
+  "landing.surfaceMove": "Surface movement",
+  "landing.blockadeSelect": "Blockade selection",
+  "landing.determinedAssault": "Determined assault",
+  "hq.setupSelect": "HQ placement",
+  "hq.initiateRelocation": "HQ relocation order",
+  "hq.sweep": "HQ sweep",
+};
+
 /**
  * Pure human-readable formatter for PresentationBeats and EventLogEntries.
  * Surfaces die rolls, outcomes, wounds, and loyalty shifts with catalog-resolved
@@ -162,6 +198,7 @@ export function formatBeatSummary(
   detail: Readonly<Record<string, unknown>>,
   catalog?: PublicCatalog | null,
 ): string {
+  if (Object.hasOwn(provinceOrders, kind)) return provinceOrders[kind as Tier2DecisionKind];
   switch (kind) {
     case "search.resolved": {
       const env = lookupEnvironName(catalog, asString(detail["environId"]));
@@ -184,7 +221,7 @@ export function formatBeatSummary(
     case "detection.resolved": {
       const planet = lookupPlanetName(catalog, asString(detail["planetId"]));
       const die = asNumber(detail["die"]);
-      const col = asString(detail["column"]);
+      const col = asString(detail["column"]) ?? asString(detail["columnKey"]);
       const outcome = formatDetectionOutcomeLabel(asString(detail["outcome"]));
       const rollPart =
         die !== null
@@ -204,7 +241,7 @@ export function formatBeatSummary(
     case "defense_fire.resolved": {
       const planet = lookupPlanetName(catalog, asString(detail["planetId"]));
       const die = asNumber(detail["die"]);
-      const col = asString(detail["column"]);
+      const col = asString(detail["column"]) ?? asString(detail["columnKey"]);
       const losses = asNumber(detail["movingUnitLosses"]) ?? 0;
       const baseDmg = asString(detail["returnBaseDamage"]);
       const rollPart =
@@ -217,12 +254,13 @@ export function formatBeatSummary(
       const planet = lookupPlanetName(catalog, asString(detail["planetId"]));
       return `Defense fire held on ${planet}`;
     }
-    case "military_combat.rolled": {
+    case "military_combat.rolled":
+    case "combat.resolved": {
       const env = lookupEnvironName(catalog, asString(detail["environId"]));
-      const die = asNumber(detail["die"]);
-      const col = asString(detail["column"]);
-      const attLoss = asNumber(detail["attackerLoss"]) ?? 0;
-      const defLoss = asNumber(detail["defenderLoss"]) ?? 0;
+      const die = asNumber(detail["die"]) ?? asNumber(detail["combatRoll"]);
+      const col = asString(detail["column"]) ?? asString(detail["columnKey"]);
+      const attLoss = asNumber(detail["attackerLoss"]) ?? asNumber(detail["attackerLossPoints"]) ?? 0;
+      const defLoss = asNumber(detail["defenderLoss"]) ?? asNumber(detail["defenderLossPoints"]) ?? 0;
       const rollPart =
         die !== null ? `rolled ${die}${col !== null ? ` (${col})` : ""}` : "resolved";
       return `Military combat in ${env}: ${rollPart} — attacker ${attLoss} SP, defender ${defLoss} SP losses`;
@@ -230,6 +268,22 @@ export function formatBeatSummary(
     case "military_combat.mutual_elimination": {
       const env = lookupEnvironName(catalog, asString(detail["environId"]));
       return `Military combat in ${env}: mutual elimination`;
+    }
+    case "opcombat.rolled": {
+      const round = asNumber(detail["round"]);
+      const col = asString(detail["column"]);
+      const attRoll = asNumber(detail["attackerRoll"]);
+      const defRoll = asNumber(detail["defenderRoll"]);
+      const defWounds = asNumber(detail["defenderWounds"]) ?? 0;
+      const roundPart = round !== null ? `Round ${round}` : "Round";
+      const rollPart =
+        attRoll !== null && defRoll !== null
+          ? `rolls ${attRoll}/${defRoll}`
+          : attRoll !== null
+            ? `rolled ${attRoll}`
+            : "rolled";
+      const colPart = col !== null ? ` (${col})` : "";
+      return `Operative combat ${roundPart}${colPart}: ${rollPart} — allocate ${defWounds}W to defenders`;
     }
     case "opcombat.round_resolved": {
       const round = asNumber(detail["round"]);
@@ -315,6 +369,30 @@ export function formatBeatSummary(
       const envPart = envId !== null ? ` (${lookupEnvironName(catalog, envId)})` : "";
       return `Popular Surge on ${planet}${envPart}`;
     }
+    case "mission.action_card_drawn": {
+      const env = lookupEnvironName(catalog, asString(detail["environId"]));
+      const num = asNumber(detail["cardNumber"]);
+      const letters = Array.isArray(detail["letters"])
+        ? (detail["letters"] as readonly unknown[]).filter((v): v is string => typeof v === "string")
+        : [];
+      const letterPart = letters.length > 0 ? `[${letters.join(", ")}]` : "no letters";
+      const drawNum = asNumber(detail["drawNumber"]);
+      const drawLim = asNumber(detail["drawLimit"]);
+      const countPart = drawNum !== null && drawLim !== null ? ` (${drawNum}/${drawLim})` : "";
+      return `Action card${num !== null ? ` #${num}` : ""}${countPart} in ${env}: ${letterPart}`;
+    }
+    case "mission.bonus_draw_resolved": {
+      const env = lookupEnvironName(catalog, asString(detail["environId"]));
+      const code = asString(detail["missionCode"]) ?? "?";
+      const cards = Array.isArray(detail["cardIds"]) ? detail["cardIds"].length : 0;
+      const matched = asNumber(detail["matchedCount"]) ?? 0;
+      const total = asNumber(detail["newTotalLetters"]);
+      const blocked = detail["blockedByLoyalty"] === true;
+      if (blocked) {
+        return `Bonus draws for ${code} in ${env}: ${cards} drawn — blocked until Unrest (-2)`;
+      }
+      return `Bonus draws for ${code} in ${env}: ${cards} drawn, +${matched} match${matched === 1 ? "" : "es"}${total !== null ? ` (${total} total)` : ""}`;
+    }
     case "mission.letter_ignored_loyalty":
     case "mission.letter_ignored": {
       const loyalty = asNumber(detail["loyalty"]);
@@ -395,7 +473,53 @@ export function formatBeatSummary(
               : "Complete";
       return `Match ended — ${winnerLabel}${reason !== null ? ` (${reason})` : ""}`;
     }
+    case "space.hyperjump_resolved": return "Hyperjump resolved";
+    case "space.fleet_detach_resolved": return "Fleet detachment attack resolved";
+    case "space.raking_fire_resolved": return "Raking fire resolved";
+    case "space.transport_unloaded": return "Transport unloaded";
+    case "detection.orbital_resolved": return "Orbital detection resolved";
+    case "military.hyperjump_strength_revealed": return "Hyperjump force strength revealed";
+    case "military.hq_sweep_strength_revealed": return "HQ sweep strength revealed";
+    case "landing.blockade_resolved": return "Landing blockade resolved";
+    case "landing.completed": return "Landing completed";
+    case "landing.surface_moved": return "Surface move completed";
+    case "hq.automatic_exclusions": return "HQ search area narrowed";
+    case "hq.disclosed":
+    case "hq.mandatory_disclosure": return "HQ location disclosed";
+    case "hq.destroyed_tier3": return "HQ destroyed";
+    case "hq.relocation_confirmed": return "HQ relocation confirmed";
+    case "hq.relocation_initiated": return "HQ relocation started";
+    case "hq.setup_selected": return "HQ placement completed";
+    case "hq.swept": return "HQ sweep resolved";
+    case "economy.reinforcementDeferred": return "Reinforcement deferred";
+    case "economy.reinforcementWithheld": return "Reinforcement withheld";
+    case "economy.subversionReplacementWithheld": return "Replacement unit withheld";
+    case "rebellion.withheld_placed": return "Withheld units deployed";
+    case "mission.orbital_rescue": return "Orbital rescue resolved";
+    case "mission.dice_rolled": return "Mission dice rolled";
+    case "pdb.voluntary_reduction": return "Planetary defenses reduced";
+    case "sovereign.assassinated": return "Sovereign assassinated";
+    case "sovereign.summoned": return "Sovereign summoned";
+    case "possession.repaired": return "Possession repaired";
+    case "transport.destroyed_in_detection": return "Transport destroyed during detection";
+    case "transport.non_repairable_returned_to_deck": return "Unrepairable transport returned";
+    case "unit.eliminated": return "Military unit eliminated";
+    case "opcombat.break_off": return "Break-off resolved";
+    case "opcombat.captures_negated": return "Capture prevented";
+    case "possession.capture_negated": return "Possession prevented capture";
+    case "possession.activated": return "Possession activated";
+    case "possession.expended": return "Possession expended";
+    case "possession.destroyed": return "Possession destroyed";
+    case "operative.eliminated": return "Operative eliminated";
+    case "reinforcement.forfeited": return "Reinforcement forfeited";
+    case "reinforcement.placed": return "Reinforcement deployed";
+    case "game.conceded": return "Match conceded";
     default: {
+      // New seat events in these families must never echo arbitrary detail into the log.
+      if (kind.startsWith("hq.")) return "HQ activity";
+      if (kind.startsWith("space.")) return "Space operations";
+      if (kind.startsWith("landing.")) return "Landing operations";
+      if (kind.startsWith("province.")) return "Province operations";
       const label = humanizeEventKind(kind);
       const parts: string[] = [];
       const envId = asString(detail["environId"]) ?? asString(detail["destinationEnvironId"]);
@@ -492,6 +616,8 @@ export function createPlaybackState(
 ): PlaybackState {
   return {
     speed,
+    paused: false,
+    historyCursor: null,
     queue: [],
     applied: [],
     currentBeat: null,
@@ -507,6 +633,7 @@ export function skipAllPlaybackBeats(
   state: PlaybackState,
   catalog?: PublicCatalog | null,
 ): PlaybackState {
+  state = { ...state, paused: false, historyCursor: null };
   if (state.queue.length === 0) {
     return {
       ...state,
@@ -538,6 +665,7 @@ export function advancePlaybackBeat(
   state: PlaybackState,
   catalog?: PublicCatalog | null,
 ): PlaybackState {
+  if (state.paused) return state;
   const nextBeat = state.queue[0];
   if (nextBeat === undefined) {
     return {
@@ -567,6 +695,7 @@ export function setPlaybackSpeed(
   catalog?: PublicCatalog | null,
 ): PlaybackState {
   const updated: PlaybackState = { ...state, speed };
+  if (state.paused) return updated;
   if (speed === "Instant" || speed === "Skip") {
     return skipAllPlaybackBeats(updated, catalog);
   }
@@ -588,8 +717,43 @@ export function enqueueViewUpdate<R extends Role>(
     inputUnlocked: mergedQueue.length === 0,
   };
 
+  if (state.paused) return { ...nextState, displayedObserved: state.displayedObserved, inputUnlocked: false };
   if (state.speed === "Instant" || state.speed === "Skip") {
     return skipAllPlaybackBeats(nextState, catalog);
   }
   return nextState;
+}
+
+export function clampHistoryCursor(window: RetainedPlaybackWindow, seq: number): number {
+  return Math.min(window.latestObsSeq, Math.max(window.replayFloorObsSeq,
+    Number.isFinite(seq) ? Math.trunc(seq) : window.replayFloorObsSeq));
+}
+
+export function playbackCursorForBeat(window: RetainedPlaybackWindow, seq: number): number | null {
+  if (seq === -1) return window.latestObsSeq;
+  const match = window.timelineCursorMap.find(m => m.domainEventSeq === seq);
+  return match ? clampHistoryCursor(window, match.obsSeq) : null;
+}
+
+export function foldRetainedPlayback(window: RetainedPlaybackWindow, cursor: number | null) {
+  const end = clampHistoryCursor(window, cursor ?? window.latestObsSeq);
+  return foldObservations(window.baseObservation, window.v2Deltas
+    .filter(event => event.seq > window.replayFloorObsSeq && event.seq <= end)
+    .sort((a, b) => a.seq - b.seq));
+}
+
+export function formatRetainedHistory(window: RetainedPlaybackWindow): string {
+  return window.replayFloorObsSeq > 0 ? `Retained history from Turn ${window.replayFloorTurn}` : "";
+}
+
+export function setPlaybackPaused(state: PlaybackState, paused: boolean): PlaybackState {
+  const idle = !paused && state.queue.length === 0;
+  return { ...state, paused, historyCursor: paused ? state.historyCursor : null,
+    displayedObserved: idle ? state.latestObserved : state.displayedObserved, inputUnlocked: idle };
+}
+
+export function seekPlaybackHistory(state: PlaybackState, window: RetainedPlaybackWindow,
+  cursor: number | null): PlaybackState {
+  return cursor === null ? setPlaybackPaused(state, false) :
+    { ...setPlaybackPaused(state, true), historyCursor: clampHistoryCursor(window, cursor) };
 }

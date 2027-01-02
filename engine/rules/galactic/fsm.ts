@@ -15,7 +15,7 @@
 
 import type { EntityId, EnvironId, PlanetId, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import {
   buildOrbitalDetectionProfile,
   resolveOrbitalDetectionRoll,
@@ -156,7 +156,7 @@ function rollRelocationArrivalDetection(
       "HQ relocation arrival can be detected: supply relocationTransport or relocationArrivalDetected.",
     );
   }
-  const draw = rollDie(state.rng, 6, "dice");
+  const draw = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
   const { outcome } = resolveOrbitalDetectionRoll(
     profile,
     draw.value,

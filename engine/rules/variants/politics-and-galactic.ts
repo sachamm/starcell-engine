@@ -18,86 +18,102 @@ import type {
 import type { ResolvedVariants } from "./resolver.js";
 
 // ---------------------------------------------------------------------------
-// VAR-EO-09 — alternateHomeworldPropagation
+// VAR-EO-09 — alternateHomeworldPropagation (Homeworld Substitution)
 // ---------------------------------------------------------------------------
 
-export interface HomeworldDominoNode {
-  readonly planetId: PlanetId;
-  readonly starFaringPopulations: readonly EntityId[];
-  readonly isHomeworldForPopulations: readonly EntityId[];
-  readonly isProvincialCapital: boolean;
-}
-
-export interface HomeworldPropagationInput {
-  readonly sourcePlanetId: PlanetId;
+export interface HomeworldSubstitutionChoice {
   readonly populationId: EntityId;
-  readonly nodes: readonly HomeworldDominoNode[];
+  readonly homeworldPlanetId: PlanetId;
 }
 
-export interface HomeworldPropagationResult {
-  readonly mode: "standard" | "alternate_homeworld";
-  readonly targetPlanetIds: readonly PlanetId[];
-  readonly homeworldOriginAmplified: boolean;
+export interface HomeworldSubstitutionInput {
+  readonly populationId: EntityId;
+  readonly homeworldPlanetId: PlanetId | null;
+  readonly eligibleDistinctPlanetIds: readonly PlanetId[];
+  readonly grantedShiftCountForPopulation: number;
+  readonly homeworldIsProvincialCapital?: boolean;
+  readonly homeworldIsCentralSeat?: boolean;
+  readonly homeworldHasActiveLoyaltyTrack?: boolean;
+}
+
+export interface HomeworldSubstitutionResult {
+  readonly mode: "standard" | "homeworld_substitution";
+  readonly substitutionAllowed: boolean;
+  readonly consumesDistinctPlanetShifts: 0 | 2;
+  readonly homeworldSubstitution: HomeworldSubstitutionChoice | null;
+  readonly reason:
+    | "variant_inactive"
+    | "requires_two_distinct_planet_shifts"
+    | "no_homeworld_for_population"
+    | "homeworld_immune_or_inactive"
+    | "eligible";
 }
 
 /**
  * `VAR-EO-09` (`alternateHomeworldPropagation`):
- * Modifies star-faring domino propagation edges originating from or targeting
- * `populationHomeworlds`.
- * - Standard: a homeworld propagates to all non-capital colony worlds sharing its
- *   population; a non-homeworld colony does NOT propagate back into the homeworld.
- * - `VAR-EO-09`: allows bidirectional propagation to/from the population's homeworld
- *   (still respecting capital protection and deduplication) and marks homeworld-origin
- *   cascades as amplified.
+ * Whenever Domino grants shifting `2` distinct planets of the same star-faring
+ * population, the player may substitute shifting that population's homeworld
+ * instead (`{ homeworldSubstitution: { populationId, homeworldPlanetId } }` on
+ * `missions.chooseTarget` `targetKind: "domino_targets"`).
  */
-export function evaluateHomeworldPropagation(
-  input: HomeworldPropagationInput,
+export function evaluateHomeworldSubstitution(
+  input: HomeworldSubstitutionInput,
   resolved: ResolvedVariants,
-): HomeworldPropagationResult {
-  const alternate = resolved.active["VAR-EO-09"];
-  const sourceNode = input.nodes.find((n) => n.planetId === input.sourcePlanetId);
-  if (
-    sourceNode === undefined ||
-    !sourceNode.starFaringPopulations.includes(input.populationId)
-  ) {
+): HomeworldSubstitutionResult {
+  if (!resolved.active["VAR-EO-09"]) {
     return Object.freeze({
-      mode: alternate ? "alternate_homeworld" : "standard",
-      targetPlanetIds: Object.freeze([]),
-      homeworldOriginAmplified: false,
+      mode: "standard",
+      substitutionAllowed: false,
+      consumesDistinctPlanetShifts: 0,
+      homeworldSubstitution: null,
+      reason: "variant_inactive",
     });
   }
 
-  const sourceIsHomeworld = sourceNode.isHomeworldForPopulations.includes(input.populationId);
-  const targets = new Set<PlanetId>();
+  const distinctEligible = new Set(input.eligibleDistinctPlanetIds);
+  if (input.grantedShiftCountForPopulation < 2 || distinctEligible.size < 2) {
+    return Object.freeze({
+      mode: "homeworld_substitution",
+      substitutionAllowed: false,
+      consumesDistinctPlanetShifts: 0,
+      homeworldSubstitution: null,
+      reason: "requires_two_distinct_planet_shifts",
+    });
+  }
 
-  for (const node of input.nodes) {
-    if (node.planetId === input.sourcePlanetId) {
-      continue;
-    }
-    if (node.isProvincialCapital) {
-      continue;
-    }
-    if (!node.starFaringPopulations.includes(input.populationId)) {
-      continue;
-    }
-    const targetIsHomeworld = node.isHomeworldForPopulations.includes(input.populationId);
+  if (input.homeworldPlanetId === null) {
+    return Object.freeze({
+      mode: "homeworld_substitution",
+      substitutionAllowed: false,
+      consumesDistinctPlanetShifts: 0,
+      homeworldSubstitution: null,
+      reason: "no_homeworld_for_population",
+    });
+  }
 
-    if (!alternate) {
-      // Standard: colony does not propagate back into the population's homeworld
-      if (targetIsHomeworld && !sourceIsHomeworld) {
-        continue;
-      }
-      targets.add(node.planetId);
-    } else {
-      // VAR-EO-09: bidirectional homeworld <-> colony propagation enabled
-      targets.add(node.planetId);
-    }
+  if (
+    input.homeworldIsProvincialCapital === true ||
+    input.homeworldIsCentralSeat === true ||
+    input.homeworldHasActiveLoyaltyTrack === false
+  ) {
+    return Object.freeze({
+      mode: "homeworld_substitution",
+      substitutionAllowed: false,
+      consumesDistinctPlanetShifts: 0,
+      homeworldSubstitution: null,
+      reason: "homeworld_immune_or_inactive",
+    });
   }
 
   return Object.freeze({
-    mode: alternate ? "alternate_homeworld" : "standard",
-    targetPlanetIds: Object.freeze([...targets].sort()),
-    homeworldOriginAmplified: alternate && sourceIsHomeworld,
+    mode: "homeworld_substitution",
+    substitutionAllowed: true,
+    consumesDistinctPlanetShifts: 2,
+    homeworldSubstitution: Object.freeze({
+      populationId: input.populationId,
+      homeworldPlanetId: input.homeworldPlanetId,
+    }),
+    reason: "eligible",
   });
 }
 
@@ -105,45 +121,58 @@ export function evaluateHomeworldPropagation(
 // VAR-EO-10 — expandedSovereignActivationAndPolitics
 // ---------------------------------------------------------------------------
 
+export type SovereignSummonOutcome = "succeeded" | "aborted" | "failed";
+
 export interface SovereignActivationInput {
   readonly summoningRole: Role;
   readonly planetControlState: PlanetControlState;
   readonly planetLoyalty: LoyaltyLevel;
-  readonly regionalThresholdMet: boolean;
   readonly sovereignAlreadyActive: boolean;
+  readonly regionalThresholdMet?: boolean;
+  readonly summonOutcome?: SovereignSummonOutcome;
+  readonly sovereignRemovedOrCaptured?: boolean;
 }
 
 export interface SovereignActivationResult {
   readonly mode: "standard" | "expanded_sovereign";
   readonly activationEligible: boolean;
-  readonly immediateLoyaltyShift: number;
-  readonly triggersRebellion: false;
-  readonly preActivationAssassinationVisible: boolean;
+  readonly resultingControlState: PlanetControlState;
+  readonly reconcilesInactiveLoyalty: boolean;
+  readonly triggersRebellion: boolean;
+  readonly triggersF2StartRebellionDomino: boolean;
+  readonly triggersF2StopRebellionDomino: boolean;
+  readonly diplomacyModifierForController: 0 | 2;
+  readonly diplomacyModifierForOpponent: 0 | -2;
+  readonly alwaysDetectedForAssassination: boolean;
+  readonly unsearchableWhenAlone: boolean;
+  readonly exposedToPostEliminationSquadAttack: boolean;
+  readonly permanentlyRemovedOnCapture: boolean;
 }
 
 /**
  * `VAR-EO-10` (`expandedSovereignActivationAndPolitics`):
- * Expands Sovereign activation control-state eligibility (allowing activation on
- * contested/rebellion_stopped planets in addition to standard controlled states),
- * amplifies the immediate political loyalty shift (always without triggering
- * rebellion, preserving ERR-09), and makes pre-activation assassination targets
- * publicly visible.
+ * - Sovereigns are summonable in ANY planet control state.
+ * - A successful Insurgent summon on Unrest (`loyalty === -2` in
+ *   `hegemony_controlled` or `rebellion_stopped`) triggers Rebellion and Family 2
+ *   Start Rebellion Domino (aborted/failed summons remain protected per `ERR-09`).
+ * - A successful Hegemony summon on `rebellion` or `insurgent_controlled`
+ *   reconciles inactive loyalty tracks, flips directly to `rebellion_stopped`,
+ *   and triggers Family 2 Stop Rebellion Domino.
+ * - ALL summoned sovereigns (whether originally aligned or formerly neutral)
+ *   grant `+2` Diplomacy to their controlling side and `-2` to the opponent
+ *   (`0` when removed/captured/assassinated).
+ * - Always detected for Mission `A`, unsearchable when alone, faces enemy
+ *   post-elimination squad attacks when stacked military is wiped out, and is
+ *   permanently removed on capture.
  */
 export function evaluateSovereignActivationAndPolitics(
   input: SovereignActivationInput,
   resolved: ResolvedVariants,
 ): SovereignActivationResult {
   const expanded = resolved.active["VAR-EO-10"];
-
-  if (input.sovereignAlreadyActive || !input.regionalThresholdMet) {
-    return Object.freeze({
-      mode: expanded ? "expanded_sovereign" : "standard",
-      activationEligible: false,
-      immediateLoyaltyShift: 0,
-      triggersRebellion: false,
-      preActivationAssassinationVisible: expanded && !input.sovereignAlreadyActive,
-    });
-  }
+  const thresholdMet = input.regionalThresholdMet ?? true;
+  const outcome: SovereignSummonOutcome = input.summonOutcome ?? "succeeded";
+  const removed = input.sovereignRemovedOrCaptured === true;
 
   const standardEligible =
     (input.summoningRole === "insurgent" &&
@@ -152,20 +181,71 @@ export function evaluateSovereignActivationAndPolitics(
     (input.summoningRole === "hegemony" &&
       input.planetControlState === "hegemony_controlled");
 
-  const expandedEligible =
-    standardEligible || input.planetControlState === "rebellion_stopped";
+  const activationEligible =
+    !input.sovereignAlreadyActive && thresholdMet && (expanded ? true : standardEligible);
 
-  const activationEligible = expanded ? expandedEligible : standardEligible;
-  const dir = input.summoningRole === "hegemony" ? 1 : -1;
-  const magnitude = !activationEligible ? 0 : expanded ? 2 : 1;
-  const immediateLoyaltyShift = magnitude === 0 ? 0 : dir * magnitude;
+  if (!expanded) {
+    return Object.freeze({
+      mode: "standard",
+      activationEligible,
+      resultingControlState: input.planetControlState,
+      reconcilesInactiveLoyalty: false,
+      triggersRebellion: false,
+      triggersF2StartRebellionDomino: false,
+      triggersF2StopRebellionDomino: false,
+      diplomacyModifierForController: 0,
+      diplomacyModifierForOpponent: 0,
+      alwaysDetectedForAssassination: false,
+      unsearchableWhenAlone: false,
+      exposedToPostEliminationSquadAttack: false,
+      permanentlyRemovedOnCapture: false,
+    });
+  }
 
+  let resultingControlState: PlanetControlState = input.planetControlState;
+  let reconcilesInactiveLoyalty = false;
+  let triggersRebellion = false;
+  let triggersF2StartRebellionDomino = false;
+  let triggersF2StopRebellionDomino = false;
+
+  if (activationEligible && outcome === "succeeded") {
+    const activeLoyaltyTrack =
+      input.planetControlState === "hegemony_controlled" ||
+      input.planetControlState === "rebellion_stopped";
+    const inactiveLoyaltyTrack =
+      input.planetControlState === "rebellion" ||
+      input.planetControlState === "insurgent_controlled";
+
+    if (
+      input.summoningRole === "insurgent" &&
+      activeLoyaltyTrack &&
+      input.planetLoyalty === -2
+    ) {
+      resultingControlState = "rebellion";
+      triggersRebellion = true;
+      triggersF2StartRebellionDomino = true;
+    } else if (input.summoningRole === "hegemony" && inactiveLoyaltyTrack) {
+      resultingControlState = "rebellion_stopped";
+      reconcilesInactiveLoyalty = true;
+      triggersF2StopRebellionDomino = true;
+    }
+  }
+
+  const sovereignInPlay = !removed;
   return Object.freeze({
-    mode: expanded ? "expanded_sovereign" : "standard",
+    mode: "expanded_sovereign",
     activationEligible,
-    immediateLoyaltyShift,
-    triggersRebellion: false,
-    preActivationAssassinationVisible: expanded,
+    resultingControlState,
+    reconcilesInactiveLoyalty,
+    triggersRebellion,
+    triggersF2StartRebellionDomino,
+    triggersF2StopRebellionDomino,
+    diplomacyModifierForController: sovereignInPlay ? 2 : 0,
+    diplomacyModifierForOpponent: sovereignInPlay ? -2 : 0,
+    alwaysDetectedForAssassination: sovereignInPlay,
+    unsearchableWhenAlone: sovereignInPlay,
+    exposedToPostEliminationSquadAttack: sovereignInPlay,
+    permanentlyRemovedOnCapture: true,
   });
 }
 
@@ -201,10 +281,9 @@ export interface DistributedMilitiaResult {
 }
 
 /**
- * `VAR-EO-12` (`distributedMilitiaRecruitment`):
+ * `VAR-EO-12` (`distributedMilitiaRecruitment`, Galactic-only):
  * Enables distributed militia deployment across eligible friendly environs for
- * both Province FP (`province.purchaseUnits`) and Galactic Resource
- * (`galactic.purchaseUnits`) purchases.
+ * Galactic Resource (`galactic.purchaseUnits`) purchases.
  */
 export function evaluateDistributedMilitiaRecruitment(
   input: DistributedMilitiaInput,

@@ -1,5 +1,5 @@
 import type { CardId } from "../../core/ids.js";
-import { shuffle } from "../../core/rng.js";
+import { shuffleRouted } from "../../core/rng-adapter.js";
 import type { DeckZonesState, GameState } from "../../core/state.js";
 
 function requireDeck(state: GameState): DeckZonesState {
@@ -22,7 +22,7 @@ export function drawActionCard(
   let rng = state.rng;
 
   if (drawPile.length === 0 && discardPile.length > 0) {
-    const shuffled = shuffle(rng, discardPile, "deck");
+    const shuffled = shuffleRouted(rng, discardPile, { legacyStream: "deck", v3Domain: "action_deck" });
     rng = shuffled.next;
     drawPile = shuffled.value;
     discardPile = [];
@@ -91,7 +91,7 @@ export function reserveBonusDrawBatch(
       if (discardPile.length === 0) {
         break; // RUL-03: cap at available non-resolving cards
       }
-      const shuffled = shuffle(rng, discardPile, "deck");
+      const shuffled = shuffleRouted(rng, discardPile, { legacyStream: "deck", v3Domain: "action_deck" });
       rng = shuffled.next;
       drawPile = shuffled.value;
       discardPile = [];
@@ -155,7 +155,7 @@ export function restoreAndReshuffleEnvironDeck(state: GameState): GameState {
       allCards.push(...batch);
     }
   }
-  const shuffled = shuffle(state.rng, allCards, "deck");
+  const shuffled = shuffleRouted(state.rng, allCards, { legacyStream: "deck", v3Domain: "action_deck" });
   return {
     ...state,
     rng: shuffled.next,

@@ -229,6 +229,7 @@ test("ERR-01, ERR-13, RUL-11, Dd departure + U arrival losing damaged transport 
     action: { kind: "base.detect", payload: { attempt: false } },
   });
   assert.equal(declined.step.kind, "complete");
+  assert.equal(declined.state.rng.algorithm, "xoshiro128ss-v1");
   assert.equal(declined.state.rng.streams.dice.draws, 0);
   assert.equal(declined.state.board!.operatives["op_ins_pilot"]!.detected, false);
 });

@@ -1,6 +1,6 @@
 import type { RecordedAction } from "./actions.js";
 import type { UnitTemplateDef } from "./campaign.js";
-import { canonicalStringify, deepCloneJson } from "./canonical.js";
+import { canonicalStringify, compareOrdinal, deepCloneJson } from "./canonical.js";
 import type { OpaqueSaveBlob } from "./client.js";
 import { ALL_DECISION_KINDS, type DecisionKind } from "./decisions.js";
 import type { DomainEvent, EventLogEntry, RevealGrant } from "./events.js";
@@ -22,11 +22,25 @@ import type {
   ReplayHeader,
   ReplayRecord,
 } from "./replay-types.js";
-import { getTotalDraws, restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
+import { restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
+import { RNG_V2_ALGORITHM, RNG_V2_INITIALIZATION_VERSION } from "./rng-v2.js";
+import { getTotalDrawsAny, restoreAnyRng } from "./rng-adapter.js";
+import {
+  advanceEventPrefixDigest, computeCheckpointEnvelopeHash, createInitialEventPrefixDigest,
+  decodeScv3Header, encodeFixedGen, encodeScv3Header,
+  decodeProvinceCheckpointBinary, encodeProvinceCheckpointBinary, MAX_PUBLIC_PAYLOAD_BINARY_BYTES, MAX_SCV3_BINARY_BYTES,
+  MAX_SCV3_TEXT_BYTES, packPrivateBlock, PRIVATE_BLOCK_BYTES, PROVINCE_CHECKPOINT_RAW_MAX_BYTES,
+  RECENT_ACTION_SUFFIX_MAX_ACTIONS,
+  SCV3_TOP_KEYS, sha256Hex as hashBytes, TIER1_MAX_UTF8_BYTES, unpackPrivateBlock,
+  type EnvelopeBinding, type EventPrefixDigest, type Scv3Header,
+} from "./scv3-codec.js";
 import type { BarrierCommitments } from "./scheduler/types.js";
 import type { GameState, StarSystemBoardState } from "./state.js";
 import type { UndoBarrierReason } from "./undo.js";
-import { DEFAULT_UNDO_ALLOWLIST, type SerializedUndoState } from "./undo-runtime.js";
+import {
+  DEFAULT_UNDO_ALLOWLIST, MAX_PHASE_REWIND_CHECKPOINTS, compactRewindLineageSummaries,
+  type InterveningBarrierSummary, type PhaseRewindCheckpoint, type SerializedUndoState,
+} from "./undo-runtime.js";
 
 const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
 const ALLOWED_SYSTEM_RECORD_KEYS: ReadonlySet<string> = new Set([
@@ -247,11 +261,20 @@ const VALID_UNDO_REASONS: ReadonlySet<UndoBarrierReason> = new Set([
   "terminal_outcome",
   "irreversible_effect",
   "remote_session",
+  "phase_boundary_barrier",
 ]);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeCount(value: unknown, minimum = 0): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
+}
+
+function isRestoration(type: string): boolean {
+  return type === "system.undo" || type === "system.phaseRewind";
 }
 
 export interface RecordedActionValidationOptions {
@@ -333,8 +356,7 @@ export function validateRecordedAction(
     return { ok: true, record: rawRecord as unknown as RecordedAction };
   }
 
-  const isUndo = action["type"] === "system.undo";
-  if (isUndo) {
+  if (isRestoration(action["type"])) {
     for (const key of Object.keys(rawRecord)) {
       if (!ALLOWED_SYSTEM_RECORD_KEYS.has(key)) {
         return {
@@ -367,6 +389,17 @@ export function validateRecordedAction(
         code: "INVALID_ACTION",
         message: `Undo command record at revision ${revision} must include action.data object.`,
       };
+    }
+    if (action["type"] === "system.phaseRewind") {
+      if (![rawRecord, action, data].every((object) =>
+            Object.getPrototypeOf(object) === Object.prototype || Object.getPrototypeOf(object) === null) ||
+          Reflect.ownKeys(data).length !== 4 ||
+          !safeCount(data["restoredCheckpointRevision"]) || !safeCount(data["clearedCount"], 1) ||
+          !safeCount(data["targetTurn"], 1) ||
+          typeof data["targetPhase"] !== "string" || !data["targetPhase"].trim()) {
+        return { ok: false, code: "INVALID_ACTION", message: "Invalid phase rewind payload." };
+      }
+      return { ok: true, record: rawRecord as unknown as RecordedAction };
     }
     for (const key of Object.keys(data)) {
       if (key !== "restoredCheckpointRevision") {
@@ -667,6 +700,84 @@ export function computeStateHash(
   });
 }
 
+/** Hash gameplay state independently of how much replay history the host retains. */
+export function computeStateHashV3(
+  state: GameState,
+  options?: { readonly barrierCommitments?: unknown; readonly eventPrefixDigest?: EventPrefixDigest },
+): string {
+  const { events, eventVisibilityBySeq, actionLog: _history, ...core } = state;
+  let digest = options?.eventPrefixDigest ?? createInitialEventPrefixDigest();
+  for (const event of events ?? []) {
+    if (event.seq > (options?.eventPrefixDigest?.lastCompactedSeq ?? 0)) {
+      digest = advanceEventPrefixDigest(digest, event, eventVisibilityBySeq?.[event.seq] ?? {});
+    }
+  }
+  return computeCanonicalHash({
+    coreState: core.board?.province === undefined ? core : normalizeProvince(core, core.board),
+    barrierCommitments: options?.barrierCommitments ?? null,
+    eventChainTipHash: digest.prefixChainHash,
+    totalEventCount: digest.compactedEventCount,
+  });
+}
+
+function normalizeProvince(core: Omit<GameState, "actionLog">, board: StarSystemBoardState) {
+  const { units, operatives, ...otherBoard } = board;
+  const { revealGrants, board: _board, ...rest } = core;
+  const grants = revealGrants?.filter(({ expiry }) =>
+    expiry.kind !== "end_of_turn" || expiry.turn >= core.turn);
+
+  // Count references in both map keys and values, excluding only an entity's own identity.
+  const references = new Set<string>();
+  function visit(value: unknown): void {
+    if (typeof value === "string") references.add(value);
+    else if (Array.isArray(value)) value.forEach(visit);
+    else if (isPlainRecord(value)) {
+      for (const [key, item] of Object.entries(value)) {
+        references.add(key);
+        visit(item);
+      }
+    }
+  }
+  visit([rest, grants, otherBoard]);
+  for (const { id: _id, ...fields } of [...Object.values(units), ...Object.values(operatives)]) visit(fields);
+  const retainedUnits = Object.fromEntries(Object.entries(units).filter(([id, unit]) =>
+    unit.status !== "eliminated" || references.has(id)));
+  const retainedOperatives = Object.fromEntries(Object.entries(operatives).filter(([id, op]) =>
+    !op.isSubstitute || op.lane !== "eliminated" || references.has(id)));
+
+  // For entities without ordinals use their stable board position, never the ledger's order.
+  const positions = new Map<string, number>();
+  for (const table of [retainedUnits, retainedOperatives, board.missionGroups, board.transports]) {
+    Object.entries(table).forEach(([id, entity], index) => positions.set(id, entity.creationOrdinal ?? index));
+  }
+  const ordered = (ids: readonly string[]) => [...ids].sort((a, b) =>
+    (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity) || compareOrdinal(a, b));
+  const orderedMap = (map: Readonly<Record<string, readonly string[]>>) =>
+    Object.fromEntries(Object.entries(map).map(([id, ids]) => [id, ordered(ids)]));
+  const ledger = board.province!.preMoveLedger;
+  const normalized = ledger && Object.fromEntries(Object.entries(ledger).map(([key, value]) => {
+    if ((key === "loadedPairKeys" || key === "unloadedPairKeysAtBoundary") && Array.isArray(value))
+      return [key, ordered(value)];
+    if (key === "visitedTransferTargetsByOperative" && isPlainRecord(value))
+      return [key, orderedMap(value as Record<string, string[]>)];
+    return [key, value];
+  }));
+  return {
+    ...rest, revealGrants: grants,
+    board: {
+      ...otherBoard, ...(normalized && { province: { ...board.province, preMoveLedger: normalized } }),
+      units: retainedUnits, operatives: retainedOperatives,
+      hqSearchGroupsUsedThisPhase: board.hqSearchGroupsUsedThisPhase && ordered(board.hqSearchGroupsUsedThisPhase),
+      searchersConsumedThisPhase: board.searchersConsumedThisPhase && ordered(board.searchersConsumedThisPhase),
+      closedOrdinarySearchEnvironIds: board.closedOrdinarySearchEnvironIds && ordered(board.closedOrdinarySearchEnvironIds),
+      closedHqSweepEnvironIds: board.closedHqSweepEnvironIds && ordered(board.closedHqSweepEnvironIds),
+      oncePerGameCreaturesUsed: ordered(board.oncePerGameCreaturesUsed),
+      itemRespondOptOutsByRole: orderedMap(board.itemRespondOptOutsByRole),
+      startOfTurnMilitaryUnitIdsByActor: board.startOfTurnMilitaryUnitIdsByActor && orderedMap(board.startOfTurnMilitaryUnitIdsByActor),
+    },
+  };
+}
+
 export class ReplayValidationError extends Error {
   readonly code: string;
 
@@ -684,6 +795,302 @@ export class ReplayValidationError extends Error {
  *   reconstruction (`SaveValidationExpectations.reconstructLegacyEventVisibility`); otherwise import fails closed.
  */
 export const CURRENT_PROJECTION_POLICY_VERSION = 3 as const;
+
+export interface Scv3SaveHeaderInput {
+  readonly slotId: string;
+  readonly publicationId: string;
+  readonly generation: number;
+  readonly [key: string]: unknown;
+}
+
+interface ProvinceCheckpoint {
+  readonly checkpointBaseState: GameState;
+  readonly checkpointBaseContinuation: Readonly<Record<string, unknown>>;
+  readonly eventPrefixDigest: EventPrefixDigest;
+  readonly seatStreamBasesByRole: Readonly<Record<Role, unknown>>;
+  readonly agentContinuation: unknown;
+  readonly recentActionSuffix: readonly RecordedAction[];
+  readonly terminalUndoStateHash: string;
+  readonly terminalAuthoritativeStateHash: string;
+}
+
+export interface Scv3ProvinceSaveInput extends ProvinceCheckpoint {
+  readonly tierBodyKind: "province_checkpoint_suffix";
+  readonly header: Scv3SaveHeaderInput;
+  /** Already encoded viewer-public bytes. The envelope never projects private state. */
+  readonly publicPayload: Uint8Array;
+  readonly checkpointBaseHash?: string;
+}
+
+export interface Scv3StarSystemSaveInput {
+  readonly tierBodyKind: "star_system_full_genesis";
+  readonly header: Scv3SaveHeaderInput;
+  readonly scv2Blob: string;
+}
+
+interface BoundCheckpoint extends ProvinceCheckpoint {
+  readonly checkpointBaseHash: string;
+  readonly checkpointEnvelopeHash: string;
+  readonly envelopeBinding: EnvelopeBinding;
+}
+
+export type DecodedScv3Envelope =
+  | (BoundCheckpoint & { readonly tierBodyKind: "province_checkpoint_suffix";
+      readonly header: Scv3Header; readonly publicPayload: Uint8Array })
+  | { readonly tierBodyKind: "star_system_full_genesis"; readonly header: Scv3Header; readonly scv2Blob: string };
+
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function toBase64(bytes: Uint8Array): string {
+  let result = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i]! << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+    result += BASE64[n >>> 18]! + BASE64[(n >>> 12) & 63]! +
+      (i + 1 < bytes.length ? BASE64[(n >>> 6) & 63] : "=") +
+      (i + 2 < bytes.length ? BASE64[n & 63] : "=");
+  }
+  return result;
+}
+
+function fromBase64(text: unknown): Uint8Array {
+  requireSave(typeof text === "string" && text.length % 4 === 0);
+  const bytes = new Uint8Array(text.length / 4 * 3);
+  let n = 0, bits = 0, size = 0;
+  for (const char of text) {
+    if (char === "=") break;
+    const digit = BASE64.indexOf(char);
+    requireSave(digit >= 0);
+    n = (n << 6) | digit;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[size++] = n >>> bits;
+    }
+  }
+  const result = bytes.subarray(0, size);
+  requireSave(toBase64(result) === text);
+  return result;
+}
+
+function requireSave(condition: unknown): asserts condition {
+  if (!condition) throw new ReplayValidationError("INVALID_SAVE", "Invalid scv3 envelope.");
+}
+
+function checkSize(length: number, maximum: number): void {
+  if (length > maximum) throw new ReplayValidationError("SAVE_TOO_LARGE", "Save exceeds its size limit.");
+}
+
+function envelopeOperation<T>(operation: () => T): T {
+  try {
+    return operation();
+  } catch (error) {
+    if (error instanceof ReplayValidationError) throw error;
+    throw new ReplayValidationError("INVALID_SAVE", "Malformed scv3 envelope.");
+  }
+}
+
+function tierOneDigest(blob: unknown): string {
+  requireSave(typeof blob === "string" && blob.startsWith("scv2:") && blob.length > 5);
+  checkSize(blob.length, TIER1_MAX_UTF8_BYTES);
+  // The full-genesis payload is already Base64 text.
+  requireSave(/^[A-Za-z0-9+/]+={0,2}$/.test(blob.slice(5)));
+  return hashBytes(blob);
+}
+
+function baseHash(checkpoint: ProvinceCheckpoint): string {
+  return computeStateHashV3(checkpoint.checkpointBaseState, {
+    eventPrefixDigest: checkpoint.eventPrefixDigest,
+    barrierCommitments: checkpoint.checkpointBaseContinuation["barrierCommitments"],
+  });
+}
+
+function outerHash(checkpoint: ProvinceCheckpoint & { checkpointBaseHash: string }, publicPayloadDigest: string) {
+  return computeCheckpointEnvelopeHash({
+    ...checkpoint, publicPayloadDigest, recentActionSuffixHash: computeCanonicalHash(checkpoint.recentActionSuffix),
+  });
+}
+
+function validateSummary(raw: unknown, reversible: boolean): asserts raw is InterveningBarrierSummary {
+  if (!isPlainRecord(raw) || Object.keys(raw).length !== 5 ||
+      !safeCount(raw["rngDrawDelta"]) || !safeCount(raw["opponentVisibleEventDelta"]) ||
+      typeof raw["cardDrawn"] !== "boolean" || typeof raw["hiddenDisclosure"] !== "boolean" ||
+      typeof raw["phaseBoundaryCrossed"] !== "boolean") {
+    throw new ReplayValidationError("INVALID_UNDO_STATE", "Malformed intervening barrier summary.");
+  }
+  if (reversible && Object.values(raw).some(Boolean)) {
+    throw new ReplayValidationError("UNDO_BARRIER_VIOLATION", "Checkpoint crosses an irreversible transition.");
+  }
+}
+
+function validateRewindState(
+  undo: Record<string, unknown>, state: GameState, transitions?: unknown,
+): Pick<SerializedUndoState, "phaseRewindCheckpoints" | "interveningBarrierSummary"> {
+  const summary = undo["interveningBarrierSummary"];
+  const raw = undo["phaseRewindCheckpoints"];
+  const stack: PhaseRewindCheckpoint[] = [];
+  if (raw !== undefined) {
+    requireSave(Array.isArray(raw) && raw.length <= MAX_PHASE_REWIND_CHECKPOINTS);
+    for (const entry of raw) {
+      requireSave(isPlainRecord(entry) && isPlainRecord(entry["snapshot"]));
+      validateSummary(entry["barrierSummary"], true);
+      const cp = entry as unknown as PhaseRewindCheckpoint;
+      const snapshot = cp.snapshot;
+      requireSave(VALID_ROLES.has(cp.role) && (!stack.length || cp.role === stack[0]!.role) &&
+        safeCount(cp.checkpointAuthoritativeRevision) &&
+        cp.checkpointAuthoritativeRevision > (stack.at(-1)?.checkpointAuthoritativeRevision ?? -1) &&
+        cp.checkpointAuthoritativeRevision < state.revision && snapshot.revision === cp.checkpointAuthoritativeRevision &&
+        cp.targetTurn === state.turn && snapshot.turn === cp.targetTurn && snapshot.phase === cp.targetPhase &&
+        typeof cp.targetPhase === "string" && cp.targetPhase.length > 0 &&
+        snapshot.campaignId === state.campaignId && snapshot.scenarioId === state.scenarioId &&
+        canonicalStringify(snapshot.rng) === canonicalStringify(state.rng) &&
+        canonicalStringify(snapshot.actionDeck ?? null) === canonicalStringify(state.actionDeck ?? null));
+      stack.push(cp);
+    }
+  }
+  if (summary !== undefined) validateSummary(summary, stack.length > 0 || undo["checkpoint"] != null);
+  const steps = transitions === undefined ? stack.map((cp) => cp.transitionSummary) : transitions;
+  requireSave(Array.isArray(steps) && steps.length === stack.length);
+  for (const [index, step] of steps.entries()) {
+    const destination = stack[index + 1]?.snapshot ?? state;
+    requireSave(isPlainRecord(step) && Object.keys(step).length === 8 &&
+      step["toRevision"] === destination.revision && step["toTurn"] === destination.turn &&
+      step["toPhase"] === destination.phase && typeof step["passedDecisionKind"] === "string" &&
+      VALID_DECISION_KINDS.has(step["passedDecisionKind"]) &&
+      (!stack[index]!.transitionSummary || canonicalStringify(step) === canonicalStringify(stack[index]!.transitionSummary)));
+  }
+  try {
+    compactRewindLineageSummaries(steps, stack);
+  } catch {
+    throw new ReplayValidationError("UNDO_LINEAGE_MISMATCH", "Invalid phase rewind transitions.");
+  }
+  return {
+    ...(raw === undefined ? {} : { phaseRewindCheckpoints: stack }),
+    ...(summary === undefined ? {} : { interveningBarrierSummary: summary }),
+  };
+}
+
+function validateCheckpoint(cp: BoundCheckpoint, header: Scv3Header): void {
+  requireSave(Object.keys(cp).length === 11);
+  for (const key of ["slotId", "publicationId", "publicPayloadDigest"] as const) {
+    requireSave(cp.envelopeBinding[key] === header[key]);
+  }
+  requireSave(cp.envelopeBinding.generation === encodeFixedGen(header.generation));
+  requireSave(cp.checkpointEnvelopeHash === outerHash(cp, header.publicPayloadDigest));
+  requireSave(isPlainRecord(cp.checkpointBaseState) && isPlainRecord(cp.checkpointBaseContinuation) &&
+    isPlainRecord(cp.seatStreamBasesByRole) && Object.hasOwn(cp.seatStreamBasesByRole, "insurgent") &&
+    Object.hasOwn(cp.seatStreamBasesByRole, "hegemony") &&
+    typeof cp.terminalUndoStateHash === "string" && SHA256_HEX_RE.test(cp.terminalUndoStateHash) &&
+    typeof cp.terminalAuthoritativeStateHash === "string" && SHA256_HEX_RE.test(cp.terminalAuthoritativeStateHash));
+  const state = cp.checkpointBaseState;
+  const digest = cp.eventPrefixDigest;
+  restoreAnyRng(state.rng);
+  requireSave(safeCount(state.revision) && safeCount(digest.lastCompactedSeq) &&
+    safeCount(digest.compactedEventCount) && digest.compactedEventCount <= digest.lastCompactedSeq &&
+    typeof digest.prefixChainHash === "string" && SHA256_HEX_RE.test(digest.prefixChainHash) &&
+    Array.isArray(state.actionLog) && state.actionLog.length === 0 &&
+    (state.events ?? []).every((event) => event.seq > digest.lastCompactedSeq) &&
+    Object.keys(state.eventVisibilityBySeq ?? {}).every((key) => Number(key) > digest.lastCompactedSeq));
+  requireSave(cp.checkpointBaseHash === baseHash(cp));
+  requireSave(Array.isArray(cp.recentActionSuffix) && cp.recentActionSuffix.length <= RECENT_ACTION_SUFFIX_MAX_ACTIONS);
+  cp.recentActionSuffix.forEach((record, i) => {
+    requireSave(validateRecordedAction(record, {
+      expectedRevision: state.revision + i + 1, requirePhase1: state.board !== undefined,
+    }).ok);
+  });
+  const continuation = cp.checkpointBaseContinuation;
+  const undo = continuation["undoState"];
+  if (undo != null) {
+    requireSave(isPlainRecord(undo));
+    validateRewindState(undo, state, continuation["rewindTransitionSummaries"]);
+    if (undo["checkpoint"] != null) {
+      const action = validateRecordedAction(continuation["interveningAction"], {
+        expectedRevision: state.revision, requirePhase1: state.board !== undefined,
+      });
+      requireSave(action.ok && !isRestoration(action.record.action.type) &&
+        DEFAULT_UNDO_ALLOWLIST.has(action.record.action.type as DecisionKind) && isPlainRecord(undo["checkpoint"]) &&
+        undo["checkpoint"]["role"] === action.record.role &&
+        undo["checkpoint"]["checkpointAuthoritativeRevision"] === state.revision - 1);
+      if (digest.lastCompactedSeq > 0) validateSummary(undo["interveningBarrierSummary"], true);
+    }
+  }
+}
+
+export function encodeScv3SaveEnvelope(input: Scv3ProvinceSaveInput | Scv3StarSystemSaveInput): string {
+  return envelopeOperation(() => {
+    const { tierBodyKind, header } = input;
+    const province = tierBodyKind === "province_checkpoint_suffix";
+    if (province) {
+      requireSave(input.publicPayload instanceof Uint8Array);
+      checkSize(input.publicPayload.length, MAX_PUBLIC_PAYLOAD_BINARY_BYTES);
+    }
+    const publicPayloadDigest = province ? hashBytes(input.publicPayload) : tierOneDigest(input.scv2Blob);
+    requireSave((header["tierBodyKind"] === undefined || header["tierBodyKind"] === tierBodyKind) &&
+      (header["publicPayloadDigest"] === undefined || header["publicPayloadDigest"] === publicPayloadDigest));
+    const fullHeader = { ...header, tierBodyKind, publicPayloadDigest };
+    const headerText = encodeScv3Header(fullHeader);
+    const wireHeader: unknown = JSON.parse(headerText.slice(5));
+    if (!province) {
+      return "scv3:" + canonicalStringify({ formatVersion: 3, header: wireHeader,
+        publicPayload: input.scv2Blob, privateBlock: null });
+    }
+    checkSize(encodeUtf8(headerText).length + input.publicPayload.length + PRIVATE_BLOCK_BYTES, MAX_SCV3_BINARY_BYTES);
+    const checkpoint = {
+      checkpointBaseState: input.checkpointBaseState, checkpointBaseContinuation: input.checkpointBaseContinuation,
+      eventPrefixDigest: input.eventPrefixDigest, checkpointBaseHash: input.checkpointBaseHash ?? baseHash(input),
+      seatStreamBasesByRole: input.seatStreamBasesByRole, agentContinuation: input.agentContinuation,
+      recentActionSuffix: input.recentActionSuffix, terminalUndoStateHash: input.terminalUndoStateHash,
+      terminalAuthoritativeStateHash: input.terminalAuthoritativeStateHash,
+    };
+    const inner = {
+      ...checkpoint, checkpointEnvelopeHash: outerHash(checkpoint, publicPayloadDigest),
+      envelopeBinding: { slotId: header.slotId, generation: encodeFixedGen(header.generation),
+        publicationId: header.publicationId, publicPayloadDigest },
+    };
+    validateCheckpoint(inner, fullHeader);
+    const binary = encodeProvinceCheckpointBinary(inner);
+    let block;
+    try {
+      if (binary.length > PROVINCE_CHECKPOINT_RAW_MAX_BYTES) throw new RangeError();
+      block = packPrivateBlock(binary);
+    } catch (error) {
+      if (error instanceof RangeError) throw new ReplayValidationError("PRIVATE_CONTAINER_OVERFLOW", "Private block overflow.");
+      throw error;
+    }
+    const text = "scv3:" + canonicalStringify({ formatVersion: 3, header: wireHeader,
+      publicPayload: toBase64(input.publicPayload), privateBlock: toBase64(block) });
+    checkSize(encodeUtf8(text).length, MAX_SCV3_TEXT_BYTES);
+    return text;
+  });
+}
+
+export function decodeScv3SaveEnvelope(text: string): DecodedScv3Envelope {
+  return envelopeOperation(() => {
+    requireSave(text.startsWith("scv3:"));
+    checkSize(text.length, TIER1_MAX_UTF8_BYTES + 8192);
+    const wire: unknown = JSON.parse(text.slice(5));
+    requireSave(isPlainRecord(wire) && wire["formatVersion"] === 3 &&
+      Object.keys(wire).length === SCV3_TOP_KEYS.length && SCV3_TOP_KEYS.every((key) => Object.hasOwn(wire, key)) &&
+      canonicalStringify(wire) === text.slice(5));
+    const headerText = "scv3:" + canonicalStringify(wire["header"]);
+    const header = decodeScv3Header(headerText);
+    const tierBodyKind = header.tierBodyKind;
+    if (tierBodyKind === "star_system_full_genesis") {
+      const scv2Blob = wire["publicPayload"];
+      requireSave(wire["privateBlock"] === null && typeof scv2Blob === "string" &&
+        tierOneDigest(scv2Blob) === header.publicPayloadDigest);
+      return { tierBodyKind, header, scv2Blob };
+    }
+    checkSize(text.length, MAX_SCV3_TEXT_BYTES);
+    checkSize(encodeUtf8(text).length, MAX_SCV3_TEXT_BYTES);
+    const publicPayload = fromBase64(wire["publicPayload"]);
+    checkSize(publicPayload.length, MAX_PUBLIC_PAYLOAD_BINARY_BYTES);
+    checkSize(publicPayload.length + PRIVATE_BLOCK_BYTES + encodeUtf8(headerText).length, MAX_SCV3_BINARY_BYTES);
+    requireSave(hashBytes(publicPayload) === header.publicPayloadDigest);
+    const checkpoint = decodeProvinceCheckpointBinary(unpackPrivateBlock(fromBase64(wire["privateBlock"]))) as BoundCheckpoint;
+    validateCheckpoint(checkpoint, header);
+    return { ...checkpoint, tierBodyKind, header, publicPayload };
+  });
+}
+
 
 export interface ProjectedRoleHistorySnapshot {
   readonly projectionVersion: typeof CURRENT_PROJECTION_POLICY_VERSION;
@@ -823,7 +1230,7 @@ export function serializeSaveBlob(snapshot: AuthoritativeSaveSnapshot): OpaqueSa
   };
 }
 
-function validateHeader(
+export function validateReplayHeader(
   rawHeader: unknown,
   expected?: SaveValidationExpectations,
 ): ReplayHeader {
@@ -869,16 +1276,18 @@ function validateHeader(
     throw new ReplayValidationError("INVALID_RNG_HEADER", "Missing ReplayRngHeader.");
   }
   const rngRec = rng as Record<string, unknown>;
-  if (rngRec["algorithm"] !== RNG_ALGORITHM) {
+  const legacy = rngRec["algorithm"] === RNG_ALGORITHM;
+  if (!legacy && rngRec["algorithm"] !== RNG_V2_ALGORITHM) {
     throw new ReplayValidationError("RNG_ALGORITHM_MISMATCH", "Unsupported RNG algorithm in header.");
   }
-  if (rngRec["initializationVersion"] !== RNG_INITIALIZATION_VERSION) {
+  const version = rngRec["initializationVersion"];
+  if (legacy ? version !== RNG_INITIALIZATION_VERSION : version !== 2 && version !== RNG_V2_INITIALIZATION_VERSION) {
     throw new ReplayValidationError(
       "RNG_VERSION_MISMATCH",
       "Unsupported RNG initializationVersion in header.",
     );
   }
-  if (typeof rngRec["seed"] !== "string" || rngRec["seed"].length !== 32) {
+  if (typeof rngRec["seed"] !== "string" || !(legacy ? /^[0-9a-f]{32}$/i : /^[0-9a-f]{64}$/i).test(rngRec["seed"])) {
     throw new ReplayValidationError("INVALID_RNG_HEADER", "Invalid canonical seed in header.");
   }
 
@@ -966,7 +1375,7 @@ export function deserializeSaveBlob(
   }
 
   const snap = parsed as Record<string, unknown>;
-  const header = validateHeader(snap["header"], expected);
+  const header = validateReplayHeader(snap["header"], expected);
 
   const rawState = snap["state"];
   if (rawState === null || typeof rawState !== "object" || Array.isArray(rawState)) {
@@ -999,19 +1408,20 @@ export function deserializeSaveBlob(
   // Validate RNG protocol and seed parity with header, and normalize RNG BEFORE hashing (C-P2-8).
   let restoredRng;
   try {
-    restoredRng = restoreRng(state.rng);
+    restoredRng = restoreAnyRng(state.rng);
   } catch (err) {
     throw new ReplayValidationError(
       "INVALID_RNG_STATE",
       err instanceof Error ? err.message : "Invalid RNG state in snapshot.",
     );
   }
-  if (restoredRng.seed !== header.rng.seed) {
+  if (state.rng.algorithm !== header.rng.algorithm || state.rng.initializationVersion !== header.rng.initializationVersion ||
+      restoredRng.seed !== header.rng.seed) {
     throw new ReplayValidationError("RNG_SEED_MISMATCH", "State RNG seed does not match header.");
   }
   const normalizedState: GameState = {
     ...state,
-    rng: restoredRng,
+    rng: restoredRng as GameState["rng"],
   };
 
   // Validate state fingerprints match header if populated on state.
@@ -1693,7 +2103,8 @@ export function deserializeSaveBlob(
       throw new ReplayValidationError("INVALID_UNDO_STATE", "Save snapshot undoState must be an object.");
     }
     for (const key of Object.keys(rawUndo)) {
-      if (key !== "checkpoint" && key !== "blockedReason" && key !== "diagnosticReason") {
+      if (key !== "checkpoint" && key !== "blockedReason" && key !== "diagnosticReason" &&
+          key !== "phaseRewindCheckpoints" && key !== "interveningBarrierSummary") {
         throw new ReplayValidationError(
           "INVALID_UNDO_STATE",
           `Unexpected field "${key}" in undoState.`,
@@ -1715,6 +2126,12 @@ export function deserializeSaveBlob(
       (typeof rawDiagReason !== "string" || !VALID_UNDO_REASONS.has(rawDiagReason as UndoBarrierReason))
     ) {
       throw new ReplayValidationError("INVALID_UNDO_STATE", "Invalid undoState.diagnosticReason.");
+    }
+    const rewind = validateRewindState(rawUndo, finalNormalizedState);
+    for (const cp of rewind.phaseRewindCheckpoints ?? []) {
+      if (computeStateHash(cp.snapshot) !== finalStateHashesByRevision[cp.checkpointAuthoritativeRevision]) {
+        throw new ReplayValidationError("UNDO_LINEAGE_MISMATCH", "Phase checkpoint does not match historical hash.");
+      }
     }
     const rawCp = rawUndo["checkpoint"];
     if (rawCp !== null && rawCp !== undefined) {
@@ -1786,11 +2203,12 @@ export function deserializeSaveBlob(
       }
       let cpRng;
       try {
-        cpRng = restoreRng(cpStateRaw.rng);
+        cpRng = restoreAnyRng(cpStateRaw.rng);
       } catch {
         throw new ReplayValidationError("UNDO_LINEAGE_MISMATCH", "Undo checkpoint has invalid RNG state.");
       }
-      if (cpRng.seed !== header.rng.seed) {
+      if (cpStateRaw.rng.algorithm !== header.rng.algorithm ||
+          cpStateRaw.rng.initializationVersion !== header.rng.initializationVersion || cpRng.seed !== header.rng.seed) {
         throw new ReplayValidationError(
           "UNDO_LINEAGE_MISMATCH",
           "Undo checkpoint RNG seed does not match header.",
@@ -1798,7 +2216,7 @@ export function deserializeSaveBlob(
       }
       const cpRawState: GameState = {
         ...cpStateRaw,
-        rng: cpRng,
+        rng: cpRng as GameState["rng"],
       };
       const cpInv = checkStateInvariants(cpRawState, mergedInvariantOptions);
       if (!cpInv.ok) {
@@ -1853,7 +2271,7 @@ export function deserializeSaveBlob(
         }
         cpState = {
           ...deepCloneJson(upgradedLegacyCheckpointState),
-          rng: restoreRng(upgradedLegacyCheckpointState.rng),
+          rng: restoreAnyRng(upgradedLegacyCheckpointState.rng) as GameState["rng"],
         };
         if (
           finalStateHashesByRevision === undefined ||
@@ -1886,7 +2304,7 @@ export function deserializeSaveBlob(
       }
 
       const intervening = finalNormalizedState.actionLog[finalNormalizedState.actionLog.length - 1]!;
-      if (intervening.role !== cpRole || intervening.action.type === "system.undo") {
+      if (intervening.role !== cpRole || isRestoration(intervening.action.type)) {
         throw new ReplayValidationError(
           "UNDO_BARRIER_VIOLATION",
           "Undo checkpoint is invalid because the intervening command was not a reversible same-seat command.",
@@ -1924,10 +2342,10 @@ export function deserializeSaveBlob(
         );
       }
       // 3. RNG consumption
-      const finalRng = restoreRng(finalNormalizedState.rng);
-      const effectiveCpRng = restoreRng(cpState.rng);
+      const finalRng = restoreAnyRng(finalNormalizedState.rng);
+      const effectiveCpRng = restoreAnyRng(cpState.rng);
       if (
-        getTotalDraws(finalRng) !== getTotalDraws(effectiveCpRng) ||
+        getTotalDrawsAny(finalRng) !== getTotalDrawsAny(effectiveCpRng) ||
         canonicalStringify(finalRng) !== canonicalStringify(effectiveCpRng)
       ) {
         throw new ReplayValidationError(
@@ -1946,7 +2364,9 @@ export function deserializeSaveBlob(
         );
       }
       // 5. Event prefix & card/disclosure checks
-      const cpEvents = cpState.events ?? [];
+      const floor = mergedInvariantOptions.eventPrefixDigest?.lastCompactedSeq ?? 0;
+      if (floor > 0) validateSummary(rewind.interveningBarrierSummary, true);
+      const cpEvents = (cpState.events ?? []).filter((event) => event.seq > floor);
       const curEvents = finalNormalizedState.events ?? [];
       if (curEvents.length < cpEvents.length) {
         throw new ReplayValidationError(
@@ -2051,6 +2471,7 @@ export function deserializeSaveBlob(
 
       // Construct returned undo checkpoint from validated, RNG-normalized cpState (TA-P2-7).
       undoState = {
+        ...rewind,
         checkpoint: {
           role: cpRole,
           checkpointViewRevision: cpViewRev,
@@ -2064,6 +2485,7 @@ export function deserializeSaveBlob(
       };
     } else {
       undoState = {
+        ...rewind,
         checkpoint: null,
         blockedReason: (rawReason ?? null) as UndoBarrierReason | null,
         ...(rawDiagReason !== undefined
@@ -2233,7 +2655,7 @@ export function verifyReplay(
   }
 
   try {
-    validateHeader(replay.header, expected);
+    validateReplayHeader(replay.header, expected);
   } catch (err) {
     const code = err instanceof ReplayValidationError ? err.code : "INVALID_HEADER";
     return {
@@ -2309,7 +2731,7 @@ export function verifyReplay(
     let driverHeader: ReplayHeader;
     try {
       driverHeader = hostDriver.getReplayHeader();
-      validateHeader(driverHeader);
+      validateReplayHeader(driverHeader);
     } catch (err) {
       return {
         ok: false,
@@ -2421,7 +2843,7 @@ export function verifyReplay(
     }
 
     const preState = hostDriver.getStateSnapshot();
-    const isUndoRecord = record.action.type === "system.undo";
+    const isUndoRecord = isRestoration(record.action.type);
     if (!isUndoRecord) {
       if (record.turn !== preState.turn || record.phase !== preState.phase) {
         return {
@@ -2452,7 +2874,10 @@ export function verifyReplay(
         failedAtRevision: record.revision,
       };
     }
-    if (isUndoRecord && (record.turn !== currentState.turn || record.phase !== currentState.phase)) {
+    if (isUndoRecord && (record.turn !== currentState.turn || record.phase !== currentState.phase ||
+        (record.action.type === "system.phaseRewind" &&
+          (record.action.data?.["targetTurn"] !== currentState.turn ||
+           record.action.data?.["targetPhase"] !== currentState.phase)))) {
       return {
         ok: false,
         code: "REPLAY_METADATA_MISMATCH",

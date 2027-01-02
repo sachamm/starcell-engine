@@ -1,13 +1,19 @@
-import { isInteractiveDeploymentPrompt } from "../../view-model/deployment.js";
+import { isInteractiveDeploymentPrompt, provinceStacks } from "../../view-model/deployment.js";
+import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { resolveCharacterDef, resolveCharacterDefById } from "../../../core/character-resolve.js";
 import type {
+  DecisionKind,
+  EventLogEntry,
   GameAction,
   ObservedState,
   PublicCatalog,
   VisiblePrompt,
 } from "../../../core/client.js";
+import type { ObservedStateV2 } from "../../../core/observation.js";
 import type { LegalActionSet } from "../../../rules/legal/types.js";
 import type { RulesQuerySet } from "../../../rules/queries/types.js";
+import type { PlaybackLogEntry } from "../../view-model/playback.js";
 import {
   getDecisionCopy,
   getDecisionPresentation,
@@ -23,6 +29,8 @@ import {
   formatLegalActionLabel,
   isTriggerSuppressedForTurn,
   listEligibleDrawerItemIds,
+  previewLiveDomino,
+  readDeclaredItemIds,
   resetComposedDraft,
   resolveCommitButtonLabel,
   resolveComposedBuilder,
@@ -30,6 +38,7 @@ import {
   selectComposedOption,
   stepBackComposedDraft,
   type ComposedDraftState,
+  type DeclarationOptions,
   type SuppressedTriggerMap,
 } from "../../view-model/live-decision.js";
 import {
@@ -44,19 +53,52 @@ import {
 } from "../../view-model/odds-card.js";
 import { buildDecisionHint, buildPossessionTooltip } from "../../view-model/rules-glossary.js";
 import { orderGuide, orderInstruction, orderOptionLabel, requiresLanding } from "../../view-model/order-guide.js";
-import { GearBoard, MissionSummary, MissionTeam, StackBoard, BoardingParty } from "./AssignmentBoards.js";
 import {
-  MissionConsole, MissionSteps, assignmentForecast, continueDetail, eventChoiceLabel, missionDetail, missionReview,
+  forecastDestinationMissions,
+  formatMissionOptionSummary,
+} from "../../view-model/mission-dossier.js";
+import { GearBoard, MissionSummary, MissionTeam, StackBoard, BoardingParty } from "./AssignmentBoards.js";
+import { CombatStage, isCombatStagePrompt } from "./CombatStage.js";
+import {
+  DrawnCardBanner,
+  MissionConsole, MissionReferenceGuide, MissionSteps, continueDetail, eventChoiceLabel, missionReview,
 } from "./MissionConsole.js";
+import {
+  DestinationMissionForecastCard,
+  LandingManifest,
+  MoverSelector,
+  extractMovingOperativeIds,
+  moveDestinationDetail,
+  moverForRoute,
+  type MoverInfo,
+} from "./MovementBoard.js";
 import type { MoveTarget } from "./MoveTargets.js";
 import { dragSource, dropTarget } from "./drag.js";
 import { OddsCard } from "./OddsCard.js";
 import { Tooltip } from "./Tooltip.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
+export interface ProvinceBoardRenderContext {
+  readonly prompt: VisiblePrompt;
+  readonly observed: ObservedState;
+  readonly catalog: PublicCatalog;
+  readonly legal: LegalActionSet | null;
+  readonly queries: RulesQuerySet | null;
+  readonly draft: Readonly<Record<string, unknown>>;
+  readonly locked: boolean;
+  readonly assetMap: Readonly<Record<string, string>>;
+  readonly tooltipsEnabled: boolean;
+  readonly selectedItems: readonly string[];
+  readonly onSelectOption: (optionId: string, label: string, data: Readonly<Record<string, unknown>>) => void;
+  readonly onSubmitAction: (action: GameAction) => Promise<boolean> | boolean | void;
+}
+
 export interface DecisionDrawerProps {
   readonly open: boolean;
   readonly docked?: boolean;
+  readonly sessionKey?: string;
+  readonly onFocusHubTab?: (kind: DecisionKind) => Promise<boolean> | boolean | void;
+  readonly provinceBoardRenderer?: (ctx: ProvinceBoardRenderContext) => ComponentChildren;
   readonly onMoveTargets?: (targets: readonly MoveTarget[]) => void;
   readonly onOpenPanelTab?: (tab: "inspect" | "roster" | "log") => void;
   readonly prompt: VisiblePrompt | null;
@@ -74,6 +116,29 @@ export interface DecisionDrawerProps {
   readonly rejectionMessage?: string | null;
   readonly assetMap?: Readonly<Record<string, string>>;
   readonly tooltipsEnabled?: boolean;
+  readonly playbackLog?: readonly PlaybackLogEntry[];
+  readonly seededEvents?: readonly EventLogEntry[];
+}
+
+export function buildDrawerDraftKey(
+  sessionKey: string,
+  prompt: Pick<VisiblePrompt, "promptId" | "draftResumeKey" | "kind"> | null,
+): string {
+  if (!prompt) return `${sessionKey}::none`;
+  return `${sessionKey}::${prompt.draftResumeKey ?? prompt.promptId}::${prompt.kind}`;
+}
+
+interface DrawerDraftBucket {
+  readonly composedState: ComposedDraftState;
+  readonly selectedEnumeratedIdx: number;
+  readonly selectedItems: readonly string[];
+  readonly declaredItemModes: Readonly<Record<string, string>>;
+  readonly breakOff: "none" | "inactive_only" | "all";
+  readonly selectedMover: string | null;
+  readonly moverKindFilter: "all" | "transport" | "foot" | "military";
+  readonly pendingTeam: readonly string[];
+  readonly inspectedMissionIdx: number | null;
+  readonly itemsByAssignmentIndex: Readonly<Record<number, readonly string[]>>;
 }
 
 function buildFixturePreviewModelForPrompt(
@@ -206,45 +271,8 @@ function buildFixturePreviewModelForPrompt(
   );
 }
 
-interface Mover {
-  key: string;
-  label: string;
-  origin: string;
-}
-
-function moverForRoute(data: Readonly<Record<string, unknown>> | undefined, catalog: PublicCatalog, view: ObservedState): Mover | undefined {
-  const source = data?.["originEnvironId"];
-  if (typeof source !== "string") return;
-  const here = catalog.systems.flatMap(s => s.planets).flatMap(p => p.environs).find(e => e.id === source);
-  if (!here) return;
-  const origin = here.name;
-  switch (data?.["mode"]) {
-    case "transport": {
-      const ship = catalog.transports.find(t => t.id === data["transportId"]);
-      if (ship) return { key: "ship-" + ship.id, label: "Fly " + ship.name, origin };
-      break;
-    }
-    case "foot": {
-      const walkers = data["passengerIds"];
-      const op = catalog.characters.find(c => Array.isArray(walkers) && c.id === walkers[0]);
-      if (op) return { key: "walk-" + op.id, label: "Walk " + op.name, origin };
-      break;
-    }
-    case "military_escort": {
-      const ids = data["escortUnitIds"];
-      const group = view.planets?.flatMap(p => p.environs).find(e => e.id === source);
-      const unit = group?.military.find(u => u.kind === "revealed_unit" && Array.isArray(ids) && u.unitId === ids[0]);
-      if (unit?.kind === "revealed_unit") {
-        const template = catalog.units.find(t => t.id === unit.templateId);
-        const ordinal = group!.military.filter(u => u.kind === "revealed_unit" && u.templateId === unit.templateId).indexOf(unit);
-        return { key: "march-" + unit.unitId, label: (template?.name ?? "Unit") + " · " + (ordinal + 1), origin };
-      }
-    }
-  }
-}
-
 interface OrderChoice {
-  mover?: Mover | undefined;
+  mover?: MoverInfo | undefined;
   id: string;
   label: string;
   detail?: string | undefined;
@@ -323,6 +351,9 @@ const stepTitles: Readonly<Record<string, string>> = {
 export function DecisionDrawer({
   open,
   docked = false,
+  sessionKey = "default",
+  onFocusHubTab,
+  provinceBoardRenderer,
   onMoveTargets,
   onOpenPanelTab,
   prompt,
@@ -340,12 +371,23 @@ export function DecisionDrawer({
   rejectionMessage = null,
   assetMap = {},
   tooltipsEnabled = true,
+  playbackLog,
+  seededEvents,
 }: DecisionDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const [outerScroll, setOuterScroll] = useState(false);
   const isLiveMode = legal !== null;
+  const isProvince = catalog.ruleset.tier === "province";
   const [selectedItems, setSelectedItems] = useState<string[]>(() =>
     isLiveMode ? [] : ["item_personal_shield"],
   );
+  const [declaredItemModes, setDeclaredItemModes] = useState<Readonly<Record<string, string>>>({});
+  const [breakOff, setBreakOff] = useState<"none" | "inactive_only" | "all">("none");
+  const [itemsByAssignmentIndex, setItemsByAssignmentIndex] = useState<
+    Readonly<Record<number, readonly string[]>>
+  >({});
+  const [provinceOptOutDraft, setProvinceOptOutDraft] = useState(false);
   const [selectedMode, setSelectedMode] = useState<"firefight" | "hand_to_hand">("firefight");
   const [bonusOrder, setBonusOrder] = useState<string[]>(["D", "R"]);
   const [continueVariant, setContinueVariant] = useState<
@@ -353,23 +395,116 @@ export function DecisionDrawer({
   >("unlock_draws");
   const [submitting, setSubmitting] = useState<boolean>(false);
 
-  // Live legal action selection state (reset whenever promptId changes)
+  // Live legal action selection state isolated by (sessionKey, draftResumeKey ?? promptId, effectiveKind)
   const [selectedMover, setSelectedMover] = useState<string | null>(null);
+  const [moverKindFilter, setMoverKindFilter] = useState<"all" | "transport" | "foot" | "military">("all");
   // Inspecting the map temporarily unmounts the assignment lanes. Keep
   // their unconfirmed roster here, scoped to this prompt and builder step.
   const [pendingTeam, setPendingTeam] = useState<string[]>([]);
+  const [inspectedMissionIdx, setInspectedMissionIdx] = useState<number | null>(null);
+  const preserveTeamRef = useRef<string[] | null>(null);
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
   const [composedState, setComposedState] = useState<ComposedDraftState>(() =>
     createEmptyComposedDraftState(),
   );
 
+  const draftBucketsRef = useRef<Map<string, DrawerDraftBucket>>(new Map());
+  const activeDraftKey = buildDrawerDraftKey(sessionKey, prompt);
+  const prevDraftKeyRef = useRef<string>(activeDraftKey);
+  const prevResumeGroupRef = useRef<string | null>(prompt?.draftResumeKey ?? null);
+
+  const liveDraftSnapshotRef = useRef<DrawerDraftBucket>({
+    composedState,
+    selectedEnumeratedIdx,
+    selectedItems,
+    declaredItemModes,
+    breakOff,
+    selectedMover,
+    moverKindFilter,
+    pendingTeam,
+    inspectedMissionIdx,
+    itemsByAssignmentIndex,
+  });
+  liveDraftSnapshotRef.current = {
+    composedState,
+    selectedEnumeratedIdx,
+    selectedItems,
+    declaredItemModes,
+    breakOff,
+    selectedMover,
+    moverKindFilter,
+    pendingTeam,
+    inspectedMissionIdx,
+    itemsByAssignmentIndex,
+  };
+
   useLayoutEffect(() => {
-    setSelectedMover(null);
-    setSelectedEnumeratedIdx(0);
-    setComposedState(createEmptyComposedDraftState());
-    setSelectedItems(isLiveMode ? [] : ["item_personal_shield"]);
-    setSubmitting(false);
-  }, [prompt?.promptId, isLiveMode]);
+    const prevKey = prevDraftKeyRef.current;
+    const prevResumeGroup = prevResumeGroupRef.current;
+    const nextResumeGroup = prompt?.draftResumeKey ?? null;
+
+    if (prevKey !== activeDraftKey) {
+      if (prevResumeGroup !== null && prevResumeGroup === nextResumeGroup) {
+        draftBucketsRef.current.set(prevKey, liveDraftSnapshotRef.current);
+      } else if (prevResumeGroup !== nextResumeGroup) {
+        for (const key of [...draftBucketsRef.current.keys()]) {
+          if (!nextResumeGroup || !key.startsWith(`${sessionKey}::${nextResumeGroup}::`)) {
+            draftBucketsRef.current.delete(key);
+          }
+        }
+      }
+
+      const restored = draftBucketsRef.current.get(activeDraftKey);
+      if (restored) {
+        setSelectedMover(restored.selectedMover);
+        setMoverKindFilter(restored.moverKindFilter);
+        setInspectedMissionIdx(restored.inspectedMissionIdx);
+        setSelectedEnumeratedIdx(restored.selectedEnumeratedIdx);
+        setComposedState(restored.composedState);
+        setSelectedItems([...restored.selectedItems]);
+        setDeclaredItemModes(restored.declaredItemModes);
+        setBreakOff(restored.breakOff);
+        setPendingTeam([...restored.pendingTeam]);
+        setItemsByAssignmentIndex(restored.itemsByAssignmentIndex);
+      } else {
+        setSelectedMover(null);
+        setMoverKindFilter("all");
+        setInspectedMissionIdx(null);
+        setSelectedEnumeratedIdx(0);
+        setComposedState(createEmptyComposedDraftState());
+        setSelectedItems(isLiveMode ? [] : ["item_personal_shield"]);
+        setDeclaredItemModes({});
+        setBreakOff("none");
+        setPendingTeam([]);
+        setItemsByAssignmentIndex({});
+      }
+      setSubmitting(false);
+      prevDraftKeyRef.current = activeDraftKey;
+      prevResumeGroupRef.current = nextResumeGroup;
+    }
+  }, [activeDraftKey, isLiveMode, prompt?.draftResumeKey, sessionKey]);
+
+  useLayoutEffect(() => {
+    setProvinceOptOutDraft(false);
+  }, [prompt?.promptId, observed.turn]);
+
+  useEffect(() => {
+    if (!open || prompt === null) {
+      setOuterScroll(false);
+      return;
+    }
+    const updateScrollMode = () => {
+      const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+      const bodyHeight = bodyRef.current?.clientHeight ?? 240;
+      setOuterScroll(vh <= 480 || bodyHeight < 120);
+    };
+    updateScrollMode();
+    if (typeof ResizeObserver === "undefined" || !bodyRef.current) return;
+    const ro = new ResizeObserver(updateScrollMode);
+    ro.observe(bodyRef.current);
+    if (drawerRef.current) ro.observe(drawerRef.current);
+    return () => ro.disconnect();
+  }, [open, prompt]);
 
   // Shared modal focus trap, Escape close & focus return (Gate J accessibility)
   useModalFocusTrap(!docked && open && prompt !== null, drawerRef, onClose, returnFocusEl, fallbackFocusEl);
@@ -411,21 +546,51 @@ export function DecisionDrawer({
     return listEligibleDrawerItemIds(observed, catalog, prompt, baseLiveDraft);
   }, [isLiveMode, observed, catalog, prompt, baseLiveDraft]);
 
+  const assignedMissionsCount = Array.isArray(composedState.draft["assignments"])
+    ? composedState.draft["assignments"].length
+    : 0;
+  const activeAssignmentIndex =
+    prompt?.kind === "missions.assign" && assignedMissionsCount > 0
+      ? inspectedMissionIdx !== null && inspectedMissionIdx >= 0 && inspectedMissionIdx < assignedMissionsCount
+        ? inspectedMissionIdx
+        : assignedMissionsCount - 1
+      : undefined;
+
+  const activeDeclarationOptions = useMemo<DeclarationOptions>(
+    () => ({
+      observed,
+      catalog,
+      ...(Object.keys(declaredItemModes).length > 0 ? { declaredItemModes } : {}),
+      ...(prompt?.kind === "opcombat.posture" ? { breakOff } : {}),
+      ...(activeAssignmentIndex !== undefined ? { assignmentIndex: activeAssignmentIndex } : {}),
+    }),
+    [observed, catalog, declaredItemModes, breakOff, prompt?.kind, activeAssignmentIndex],
+  );
+
+  const activeAssignmentSelectedItems = useMemo<readonly string[]>(() => {
+    if (prompt?.kind === "missions.assign" && activeAssignmentIndex !== undefined) {
+      return itemsByAssignmentIndex[activeAssignmentIndex] ?? readDeclaredItemIds("missions.assign", composedState.draft, activeAssignmentIndex);
+    }
+    return selectedItems;
+  }, [prompt?.kind, activeAssignmentIndex, itemsByAssignmentIndex, composedState.draft, selectedItems]);
+
   const effectiveSelectedItems = useMemo<readonly string[]>(
     () =>
-      isLiveMode ? filterEligibleSelectedItems(selectedItems, eligibleLiveItemIds) : selectedItems,
-    [isLiveMode, selectedItems, eligibleLiveItemIds],
+      isLiveMode
+        ? filterEligibleSelectedItems(activeAssignmentSelectedItems, eligibleLiveItemIds)
+        : selectedItems,
+    [isLiveMode, activeAssignmentSelectedItems, selectedItems, eligibleLiveItemIds],
   );
 
   useEffect(() => {
-    if (!isLiveMode) {
+    if (!isLiveMode || prompt?.kind === "missions.assign") {
       return;
     }
     setSelectedItems((prev) => {
       const pruned = filterEligibleSelectedItems(prev, eligibleLiveItemIds);
       return pruned.length === prev.length ? prev : [...pruned];
     });
-  }, [isLiveMode, eligibleLiveItemIds]);
+  }, [isLiveMode, eligibleLiveItemIds, prompt?.kind]);
 
   const liveResolution = useMemo(() => {
     if (legal === null || prompt === null) {
@@ -441,6 +606,8 @@ export function DecisionDrawer({
         baseAction?.payload ?? {},
         effectiveSelectedItems,
         includeInlineItems,
+        prompt.kind,
+        activeDeclarationOptions,
       );
       return {
         mode: "enumerated" as const,
@@ -458,11 +625,13 @@ export function DecisionDrawer({
     const defaultBonus = prompt.kind === "missions.bonusOrder" && !composedState.draft["groupIds"]
       ? legal.builder.describe({}).options.find(o => o.id === "default_order" && o.enabled)?.data
       : undefined;
+    const baseState = defaultBonus ? { ...composedState, draft: defaultBonus } : composedState;
     const resolved = resolveComposedBuilder(
       legal.builder,
-      defaultBonus ? { ...composedState, draft: defaultBonus } : composedState,
+      baseState,
       effectiveSelectedItems,
       includeInlineItems,
+      activeDeclarationOptions,
     );
     return {
       mode: "composed" as const,
@@ -476,6 +645,7 @@ export function DecisionDrawer({
     composedState,
     effectiveSelectedItems,
     includeInlineItems,
+    activeDeclarationOptions,
   ]);
 
   const setupGear = isLiveMode && prompt?.kind === "setup.assignPossessions" &&
@@ -498,7 +668,18 @@ export function DecisionDrawer({
   const reviewRef = useRef<HTMLElement>(null);
   const previousDraft = useRef(composedState);
   useLayoutEffect(() => {
-    if (previousDraft.current !== composedState) setPendingTeam([]);
+    setInspectedMissionIdx(assignedMissionsCount > 0 ? assignedMissionsCount - 1 : null);
+  }, [assignedMissionsCount]);
+
+  useLayoutEffect(() => {
+    if (previousDraft.current !== composedState) {
+      if (preserveTeamRef.current !== null) {
+        setPendingTeam(preserveTeamRef.current);
+        preserveTeamRef.current = null;
+      } else {
+        setPendingTeam([]);
+      }
+    }
     if (open && previousDraft.current !== composedState && liveResolution?.mode === "composed") {
       const target = continueEditing ? null : liveResolution.desc.options.length ? stepRef.current : reviewRef.current;
       target?.focus({ preventScroll: true });
@@ -549,21 +730,44 @@ export function DecisionDrawer({
     );
     return available.map((opt) => {
       const raw = formatComposedOptionLabel(opt, observed, catalog);
-      const mission = step === "select_mission" && opt.enabled
+      const mission = step === "select_mission"
         ? catalog.missions.find(m => m.role === prompt?.role && m.code === opt.data?.["_code"])
         : undefined;
+      const missionEnvId = typeof liveResolution.draft["_envId"] === "string"
+        ? liveResolution.draft["_envId"]
+        : typeof prompt?.context["environId"] === "string"
+          ? prompt.context["environId"]
+          : null;
       const label = step === "select_mission" && opt.id === "commit" ? "Return to team review"
         : prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
-      const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
+      const location =
+        prompt?.kind === "setup.placeForces"
+          ? locations.get(opt.id)
+          : step === "select_environ"
+            ? locations.get(String(opt.data?.["environId"] ?? opt.data?.["_envId"] ?? opt.id))
+            : undefined;
+      const moveDetail = prompt?.kind === "ops.move" && opt.id !== "end_movement"
+        ? moveDestinationDetail(opt.data, observed, catalog, prompt)
+        : undefined;
+      const locationMissionBrief = (() => {
+        if (!location || moveDetail || !opt.enabled) return undefined;
+        const allowLocationOnly = prompt?.kind === "setup.placeForces";
+        const f = forecastDestinationMissions(observed, catalog, location.id, [], { allowLocationOnly });
+        const topParts = [
+          ...(f?.eligible.slice(0, 3).map(m => `${m.code} ${m.hitChancePct}%`) ?? []),
+          ...(f?.unknown.slice(0, 2).map(m => `${m.code} Unknown`) ?? []),
+        ];
+        return `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}` +
+          (topParts.length > 0 ? ` · Missions: ${topParts.join(" · ")}` : "");
+      })();
       return {
         id: opt.id,
         mover: prompt?.kind === "ops.move" ? moverForRoute(opt.data, catalog, observed) : undefined,
         label,
         detail: !opt.enabled
           ? opt.disabledReason
-          : mission ? missionDetail(mission) : location
-            ? `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}`
-            : undefined,
+          : mission ? formatMissionOptionSummary(mission, catalog, missionEnvId)
+          : moveDetail ?? locationMissionBrief,
         selected: liveResolution.activeOptionId === opt.id,
         enabled: opt.enabled,
         choose: () =>
@@ -572,12 +776,16 @@ export function DecisionDrawer({
     });
   }, [open, liveResolution, catalog, observed, prompt, deployment, hidingResponse, gearBoard, bonusPrompt]);
 
-  const movers = new Map<string, Mover>();
+  const movers = new Map<string, MoverInfo>();
   for (const choice of choices) {
     if (choice.mover && choice.enabled) movers.set(choice.mover.key, choice.mover);
   }
   const activeMover = selectedMover && movers.has(selectedMover) ? selectedMover : null;
-  const visibleChoices = activeMover ? choices.filter(c => c.mover?.key === activeMover) : choices;
+  const visibleChoices = activeMover
+    ? choices.filter(c => c.mover?.key === activeMover)
+    : moverKindFilter !== "all" && movers.size > 0
+      ? choices.filter(c => !c.mover || c.mover.kind === moverKindFilter)
+      : choices;
 
   // Publish legal map targets before a fast pointer release can reach the chart.
   useLayoutEffect(() => {
@@ -646,7 +854,19 @@ export function DecisionDrawer({
   const presentation = getDecisionPresentation(prompt.kind);
   const copy = getDecisionCopy(prompt.kind);
   const triggerId = resolveItemRespondTriggerKey(prompt);
-  const isSuppressed = isTriggerSuppressedForTurn(suppressedItemTriggers, triggerId, observed.turn);
+  const observedV2 = observed as ObservedState & Partial<ObservedStateV2>;
+  const releasedProvinceOptOut =
+    isProvince &&
+    Boolean(observedV2.itemRespondOptOutsByRole?.[observed.viewerRole]?.includes(triggerId));
+  const isSuppressed = isProvince
+    ? releasedProvinceOptOut || provinceOptOutDraft
+    : isTriggerSuppressedForTurn(suppressedItemTriggers, triggerId, observed.turn);
+
+  const hubAvailableKinds = Array.isArray(prompt.context["availableKinds"])
+    ? (prompt.context["availableKinds"] as unknown[]).filter(
+        (k): k is DecisionKind => typeof k === "string" && k.length > 0,
+      )
+    : [];
 
   // RC3-P1-1 & U-P2-2: In live mode, restrict inline item checkboxes strictly to items eligible for this prompt & draft!
   const uniqueOwnedItems = isLiveMode
@@ -661,8 +881,98 @@ export function DecisionDrawer({
       ];
   const posById = new Map(catalog.possessions.map((p) => [p.id, p]));
   const itemNameById = new Map(catalog.possessions.map((p) => [p.id, p.name]));
+  const itemOwnerNameById = new Map<string, string>();
+  const allVisibleOperatives = [
+    ...(observed.planets ?? []).flatMap((p) => p.environs.flatMap((e) => e.operatives)),
+    ...provinceStacks(observed).flatMap((s) => s.stack.operatives),
+  ];
+  for (const op of allVisibleOperatives) {
+    if (op.role !== observed.viewerRole || !op.ownedPossessionIds) continue;
+    const opName = resolveCharacterDef(catalog, op)?.name;
+    if (!opName) continue;
+    for (const pid of op.ownedPossessionIds) {
+      if (!itemOwnerNameById.has(pid)) itemOwnerNameById.set(pid, opName);
+    }
+  }
+
+  const replaceMissionDraft = (
+    optionId: string,
+    optionLabel: string,
+    nextDraft: Readonly<Record<string, unknown>>,
+  ) => {
+    setComposedState((prev) => ({
+      draft: nextDraft,
+      selectedByStep: {},
+      history: [
+        ...prev.history,
+        {
+          step: "confirm_or_add",
+          optionId,
+          optionLabel,
+          prevDraft: prev.draft,
+          prevSelectedByStep: prev.selectedByStep,
+        },
+      ],
+    }));
+  };
+
+  const handleDeleteMission = (index: number) => {
+    const current = Array.isArray(composedState.draft["assignments"])
+      ? (composedState.draft["assignments"] as readonly Readonly<Record<string, unknown>>[])
+      : [];
+    const removed = current[index];
+    if (!removed) return;
+    const remaining = current.filter((_, i) => i !== index);
+    const envId =
+      composedState.draft["_envId"] ?? removed["environId"] ?? prompt.context["environId"];
+    const nextDraft: Readonly<Record<string, unknown>> =
+      remaining.length > 0
+        ? { assignments: remaining, _envId: envId, _stage: "confirm_or_add" }
+        : { assignments: [], _envId: envId, _stage: "select_mission" };
+    replaceMissionDraft(`delete_mission_${index}`, "Removed mission group", nextDraft);
+  };
+
+  const handleEditMission = (index: number) => {
+    const current = Array.isArray(composedState.draft["assignments"])
+      ? (composedState.draft["assignments"] as readonly Readonly<Record<string, unknown>>[])
+      : [];
+    const target = current[index];
+    if (!target) return;
+    const remaining = current.filter((_, i) => i !== index);
+    const envId =
+      target["environId"] ?? composedState.draft["_envId"] ?? prompt.context["environId"];
+    if (target["isCamp"] === true) {
+      replaceMissionDraft(`edit_mission_${index}`, "Editing mission", {
+        assignments: remaining,
+        _envId: envId,
+        _stage: "select_mission",
+      });
+      return;
+    }
+    const existingMembers = Array.isArray(target["memberIds"])
+      ? (target["memberIds"] as unknown[]).filter((id): id is string => typeof id === "string")
+      : [];
+    preserveTeamRef.current = existingMembers;
+    replaceMissionDraft(`edit_mission_${index}`, "Editing mission team", {
+      assignments: remaining,
+      _envId: envId,
+      _code: target["missionCode"],
+      _isCamp: false,
+      _stage: "select_members",
+    });
+  };
 
   const toggleItem = (id: string) => {
+    if (prompt.kind === "missions.assign" && activeAssignmentIndex !== undefined) {
+      setItemsByAssignmentIndex((prev) => {
+        const current = prev[activeAssignmentIndex] ?? effectiveSelectedItems;
+        const next = current.includes(id)
+          ? current.filter((item) => item !== id)
+          : [...current, id];
+        return { ...prev, [activeAssignmentIndex]: next };
+      });
+      return;
+    }
     setSelectedItems((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
@@ -704,15 +1014,99 @@ export function DecisionDrawer({
   const guidance = isLiveMode && !missionPlay ? orderGuide(prompt, observed, catalog, liveResolution?.draft ?? {}) : [];
   const disabledReason = orderInstruction(prompt, liveResolution?.commitDisabledReason ?? null);
   const forcedDraw = drawPrompt && choices.length === 1;
-  // Preview the team being edited, even before Add team. The builder still
-  // validates and submits only confirmed assignments.
+  // Preview the team being edited, even before Add team, OR the mission group
+  // clicked in Review orders. The builder still validates and submits all confirmed groups.
   const editingStep = prompt.kind === "missions.assign" && liveResolution?.mode === "composed"
     ? liveResolution.desc.step : null;
+  const confirmedAssignments = Array.isArray(liveResolution?.draft["assignments"])
+    ? (liveResolution.draft["assignments"] as readonly Readonly<Record<string, unknown>>[])
+    : [];
+  const activeReviewMissionIdx =
+    confirmedAssignments.length > 0
+      ? inspectedMissionIdx !== null && inspectedMissionIdx >= 0 && inspectedMissionIdx < confirmedAssignments.length
+        ? inspectedMissionIdx
+        : confirmedAssignments.length - 1
+      : undefined;
+  const selectedReviewAssignment =
+    activeReviewMissionIdx !== undefined ? confirmedAssignments[activeReviewMissionIdx] : undefined;
   const forecastDraft = editingStep === "select_members" || editingStep === "select_target"
     ? { ...liveResolution?.draft, assignments: [],
         memberIds: editingStep === "select_members" ? pendingTeam : liveResolution?.draft["_memberIds"] }
-    : liveResolution?.draft ?? {};
-  const previewModel = skipMissions
+    : prompt.kind === "missions.assign" && selectedReviewAssignment
+      ? {
+          ...liveResolution?.draft,
+          assignments: [selectedReviewAssignment],
+          _envId: selectedReviewAssignment["environId"],
+          _code: selectedReviewAssignment["missionCode"],
+          _memberIds: selectedReviewAssignment["memberIds"],
+          missionCode: undefined,
+          memberIds: undefined,
+        }
+      : liveResolution?.draft ?? {};
+
+  const moveDestinationId = prompt.kind === "ops.move" && typeof liveResolution?.draft["destinationEnvironId"] === "string"
+    ? liveResolution.draft["destinationEnvironId"]
+    : null;
+  const selectedPlaceEnvironId = (() => {
+    if (moveDestinationId !== null) return moveDestinationId;
+    if (prompt.kind === "setup.placeForces") {
+      const id =
+        liveResolution?.draft["environId"] ??
+        liveResolution?.draft["operativeEnvironId"] ??
+        liveResolution?.draft["preferredEnvironId"] ??
+        liveResolution?.draft["place_starting_forces"];
+      if (typeof id === "string") return id;
+    }
+    if (prompt.kind === "missions.chooseEnviron" && typeof liveResolution?.draft["environId"] === "string") {
+      return liveResolution.draft["environId"];
+    }
+    return null;
+  })();
+  const moveMissionForecast =
+    isLiveMode && selectedPlaceEnvironId !== null && liveResolution?.draft["done"] !== true
+      ? forecastDestinationMissions(
+          observed,
+          catalog,
+          selectedPlaceEnvironId,
+          prompt.kind === "ops.move" ? extractMovingOperativeIds(liveResolution?.draft, prompt) : [],
+          { allowLocationOnly: prompt.kind === "setup.placeForces" },
+        )
+      : null;
+  const bankDominoPreview =
+    isProvince && isLiveMode && prompt.kind === "missions.bankOrContinue"
+      ? (() => {
+          const envId = typeof prompt.context["environId"] === "string" ? prompt.context["environId"] : null;
+          const pId =
+            (envId ? observed.planets?.find((p) => p.environs.some((e) => e.id === envId))?.id : undefined) ??
+            (typeof prompt.context["planetId"] === "string" ? prompt.context["planetId"] : null);
+          if (!pId) return null;
+          const direction = prompt.role === "insurgent" ? "toward_insurgent" : "toward_hegemony";
+          const res = previewLiveDomino(
+            observed,
+            catalog,
+            { sourcePlanetId: pId, family: "diplomacy_or_coup_shift_gte_2", direction, shiftMagnitude: 2 },
+            liveResolution?.draft ?? {},
+            prompt.context,
+          );
+          return res.kind === "exact" && res.value.triggered ? res.value : null;
+        })()
+      : null;
+
+  // Dedicated province.orbitalRescue live summary branch BEFORE generic missionPlay unavailable fallback.
+  const previewModel =
+    isLiveMode && prompt.kind === "province.orbitalRescue" && queries !== null
+      ? buildLiveOddsCard(
+          prompt,
+          observed,
+          catalog,
+          queries,
+          forecastDraft,
+          liveResolution?.action ?? null,
+          dynamicCommitLabel,
+          Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
+          disabledReason,
+        )
+      : skipMissions
     ? buildUnavailablePreviewCard(copy.title, "No mission groups will be sent.",
         dynamicCommitLabel, inputUnlocked && !submitting, disabledReason)
     : missionPlay
@@ -795,7 +1189,9 @@ export function DecisionDrawer({
           effectiveSelectedItems,
           includeInlineItems,
           isSuppressed ? triggerId : null,
+          activeDeclarationOptions,
         );
+        draftBucketsRef.current.delete(activeDraftKey);
         // App closes the submitted order on success. A second close here
         // can dismiss the next prompt when playback is instant.
         await onSubmitAction(finalAction);
@@ -835,7 +1231,8 @@ export function DecisionDrawer({
         ref={drawerRef}
         class={`sp-drawer sp-orders${fromSpace ? " sp-space-entry" : ""}`}
         data-decision-kind={prompt.kind}
-        role="dialog"
+        data-outer-scroll={outerScroll ? "true" : undefined}
+        role={docked ? "region" : "dialog"}
         data-testid="decision-drawer"
         tabIndex={docked ? -1 : undefined}
         onKeyDown={e => {
@@ -877,8 +1274,90 @@ export function DecisionDrawer({
             ×
           </button>
         </header>
-        <div class="sp-orders-body">
+        {hubAvailableKinds.length > 1 && (
+          <div
+            class="sp-hub-tablist"
+            role="tablist"
+            aria-label="Decision hub tabs"
+            data-testid="hub-tablist"
+          >
+            {hubAvailableKinds.map((kind, idx) => {
+              const selected = kind === prompt.kind;
+              const tabCopy = getDecisionCopy(kind);
+              return (
+                <button
+                  key={kind}
+                  id={`sp-hub-tab-${kind}`}
+                  type="button"
+                  role="tab"
+                  class={`sp-btn-xs${selected ? " sp-btn-active" : ""}`}
+                  aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => void onFocusHubTab?.(kind)}
+                  onKeyDown={(event) => {
+                    const nextIdx =
+                      event.key === "ArrowRight"
+                        ? (idx + 1) % hubAvailableKinds.length
+                        : event.key === "ArrowLeft"
+                          ? (idx - 1 + hubAvailableKinds.length) % hubAvailableKinds.length
+                          : event.key === "Home"
+                            ? 0
+                            : event.key === "End"
+                              ? hubAvailableKinds.length - 1
+                              : null;
+                    if (nextIdx === null) return;
+                    event.preventDefault();
+                    const nextKind = hubAvailableKinds[nextIdx]!;
+                    void onFocusHubTab?.(nextKind);
+                    document.getElementById(`sp-hub-tab-${nextKind}`)?.focus();
+                  }}
+                >
+                  {tabCopy.title}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <div class="sp-orders-body" ref={bodyRef}>
           <div class="sp-orders-main">
+            {provinceBoardRenderer?.({
+              prompt,
+              observed,
+              catalog,
+              legal,
+              queries,
+              draft: liveResolution?.draft ?? composedState.draft,
+              locked: !inputUnlocked || submitting,
+              assetMap,
+              tooltipsEnabled,
+              selectedItems: effectiveSelectedItems,
+              onSelectOption: (optionId, label, data) =>
+                setComposedState((prev) =>
+                  selectComposedOption(
+                    prev,
+                    liveResolution?.mode === "composed" ? liveResolution.desc.step : prompt.kind,
+                    optionId,
+                    label,
+                    data,
+                  ),
+                ),
+              onSubmitAction,
+            })}
+            {bankDominoPreview !== null && (
+              <div class="sp-alert-banner" role="status" data-testid="domino-bank-banner">
+                <div>
+                  <strong>Domino cascade preview:</strong>{" "}
+                  {bankDominoPreview.affectedPlanets
+                    .map((p) => {
+                      const name =
+                        catalog.systems.flatMap((s) => s.planets).find((pl) => pl.id === p.planetId)?.name ??
+                        p.planetId;
+                      return `${name} (${p.beforeLoyalty} → ${p.afterLoyalty})`;
+                    })
+                    .join(" · ")}
+                </div>
+              </div>
+            )}
             {!missionPlay && <p>
               {setupGear ? "Review your starting loadouts before movement." : prompt.kind === "item.respond"
                 ? "Use an item, pass, or silence this request for the rest of the turn."
@@ -894,7 +1373,33 @@ export function DecisionDrawer({
               <MissionConsole prompt={prompt} catalog={catalog} observed={observed} queries={queries}
                 draft={liveResolution.draft} locked={!inputUnlocked || submitting}
                 bonusChoices={bonusPrompt && board ? board.builder.describe({}).options : []}
-                onOrder={(option, label) => board?.choose(option.id, label, option.data ?? {})} />
+                onOrder={(option, label) => board?.choose(option.id, label, option.data ?? {})}
+                seededEvents={seededEvents}
+                playbackLog={playbackLog} />
+            )}
+            {!missionPlay &&
+              (prompt.kind === "event.chooseOption" ||
+                prompt.kind === "event.chooseForce" ||
+                prompt.kind === "missions.chooseTarget" ||
+                (prompt.kind === "item.respond" && prompt.context["trigger"] === "on_action_card_drawn")) && (
+              <DrawnCardBanner
+                prompt={prompt}
+                catalog={catalog}
+                observed={observed}
+                seededEvents={seededEvents}
+                playbackLog={playbackLog}
+              />
+            )}
+            {isCombatStagePrompt(prompt.kind) && (
+              <CombatStage
+                prompt={prompt}
+                observed={observed}
+                catalog={catalog}
+                draft={liveResolution?.draft ?? {}}
+                assetMap={assetMap}
+                seededEvents={seededEvents}
+                playbackLog={playbackLog}
+              />
             )}
             {board && prompt.kind === "missions.assign" && (
               <MissionSteps step={board.desc.step} draft={board.draft} prompt={prompt} catalog={catalog} />
@@ -924,27 +1429,25 @@ export function DecisionDrawer({
               <BoardingParty {...board} observed={observed} prompt={prompt} />
             )}
             {movers.size > 0 && (
-              <section aria-label="Available moves" class="sp-movers">
-                <p>{dockOpen ? "Drag a piece to the map or select it to see destinations." : "Select a piece to see its destinations."}</p>
-                <div>
-                  <button type="button" aria-pressed={!activeMover} onClick={() => setSelectedMover(null)}>All routes</button>
-                  {Array.from(movers.values(), mover => (
-                    <button key={mover.key} type="button" aria-pressed={mover.key === activeMover}
-                      data-mover={mover.key} onClick={() => setSelectedMover(mover.key)}
-                      {...dragSource("move", mover.key, mover.label, dockOpen && inputUnlocked && !submitting,
-                        () => setSelectedMover(mover.key))}>
-                      {mover.label}<small>{mover.origin}</small>
-                    </button>
-                  ))}
-                </div>
-              </section>
+              <MoverSelector
+                movers={Array.from(movers.values())}
+                activeMover={activeMover}
+                onSelectMover={setSelectedMover}
+                kindFilter={moverKindFilter}
+                onKindFilter={setMoverKindFilter}
+                dockOpen={dockOpen}
+                locked={!inputUnlocked || submitting}
+                assetMap={assetMap}
+              />
             )}
-            {dockOpen && requiresLanding(prompt) && choices.length > 0 && (
-              <div class="sp-flight-source" data-testid="landing-party"
-                {...dragSource("move", "flight", guidance[0] ?? "Landing party", inputUnlocked && !submitting)}>
-                <strong>{guidance[0] ?? "Landing party"}</strong>
-                <span>Drag to a location on the map or choose one below.</span>
-              </div>
+            {requiresLanding(prompt) && choices.length > 0 && (
+              <LandingManifest
+                prompt={prompt}
+                catalog={catalog}
+                assetMap={assetMap}
+                canDrag={dockOpen && inputUnlocked && !submitting}
+                guidanceLead={guidance[0]}
+              />
             )}
 
             {!docked && choices.length >= 8 && (
@@ -953,14 +1456,14 @@ export function DecisionDrawer({
                 type="button"
                 onClick={() => reviewRef.current?.focus()}
               >
-                Review order ↓
+                Review orders ↓
               </button>
             )}
             {liveResolution && !fromSpace && !hidingResponse && !gearBoard && !bonusPrompt && !forcedDraw && (
               <section aria-labelledby="sp-orders-step">
                 <h3 id="sp-orders-step" ref={stepRef} tabIndex={0}>
                   {board?.desc.step === "confirm_or_add"
-                    ? "Review mission groups"
+                    ? "Next mission action"
                     : choices.length === 0
                     ? "Your selection"
                     : liveResolution.mode === "composed"
@@ -970,10 +1473,21 @@ export function DecisionDrawer({
                 {board?.desc.step === "select_members" && (
                   <MissionTeam {...board} role={prompt.role} team={pendingTeam} setTeam={setPendingTeam} />
                 )}
-                {board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
-                  board.draft["assignments"].length > 0 && (
-                    <MissionSummary draft={board.draft} catalog={catalog} role={prompt.role} />
-                  )}
+                {board?.desc.step === "select_mission" && prompt.kind === "missions.assign" && (
+                  <MissionReferenceGuide
+                    missions={catalog.missions.filter(
+                      m => m.role === prompt.role && m.availableTiers.includes(catalog.ruleset.tier),
+                    )}
+                    catalog={catalog}
+                    environId={
+                      typeof board.draft["_envId"] === "string"
+                        ? board.draft["_envId"]
+                        : typeof prompt.context["environId"] === "string"
+                          ? prompt.context["environId"]
+                          : null
+                    }
+                  />
+                )}
                 {choices.length > 0 ? (
                   <OrderChoices
                     key={prompt.promptId + ":" + composedState.history.length + ":" + activeMover}
@@ -983,11 +1497,13 @@ export function DecisionDrawer({
                     quick={board?.desc.step === "select_members"}
                   />
                 ) : board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
-                  board.draft["assignments"].length > 0 ? null : (
+                  board.draft["assignments"].length > 0 ? (
+                  <p class="sp-muted">No additional mission groups can be added here. Edit or remove a group under Review orders, or commit below.</p>
+                ) : (
                   <div data-testid="live-legal-ready">
                     {lastComposedOptionLabel ??
                       disabledReason ??
-                      "Review your order."}
+                      "Review your orders."}
                   </div>
                 )}
               </section>
@@ -1068,6 +1584,33 @@ export function DecisionDrawer({
               </section>
             )}
 
+            {/* Break-off selector for opcombat.posture */}
+            {isLiveMode && prompt.kind === "opcombat.posture" && (
+              <fieldset class="sp-section" data-testid="combat-breakoff-selector">
+                <legend style="font-weight:700;">Break-Off Attempt</legend>
+                <div class="sp-chip-row">
+                  {(
+                    [
+                      ["none", "Stand & Fight"],
+                      ["inactive_only", "Inactive Only"],
+                      ["all", "All Break Off"],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      class={`sp-btn-xs${breakOff === val ? " sp-btn-active" : ""}`}
+                      aria-pressed={breakOff === val}
+                      disabled={!inputUnlocked || submitting}
+                      onClick={() => setBreakOff(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+            )}
+
             {/* Inline Item Declaration Panel */}
             {presentation.inlineItemPanel && (!isLiveMode || uniqueOwnedItems.length > 0) && (
               <section class="sp-section" aria-label="Inline Item Declaration Panel">
@@ -1078,6 +1621,9 @@ export function DecisionDrawer({
                   )}
                   <span class="sp-private-badge">Only you can see this</span>
                 </div>
+                <p class="sp-item-declare-note">
+                  Even permanent passive items stay hidden (OFF) until you check them here to reveal the item and apply its bonus.
+                </p>
                 {uniqueOwnedItems.length === 0 ? (
                   <div class="sp-muted">You have no items to declare.</div>
                 ) : (
@@ -1086,24 +1632,77 @@ export function DecisionDrawer({
                     const iconUrl = posDef?.assetRefs?.icon
                       ? assetMap[posDef.assetRefs.icon]
                       : undefined;
+                    const ownerName = itemOwnerNameById.get(itemId);
+                    const selectedModeId = declaredItemModes[itemId] ?? posDef?.modes[0]?.id;
+                    const primaryMode =
+                      posDef?.modes.find((m) => m.id === selectedModeId) ?? posDef?.modes[0];
+                    const hasMultipleModes = (posDef?.modes.length ?? 0) > 1;
+                    const isChecked = effectiveSelectedItems.includes(itemId);
+                    const durabilityLabel =
+                      primaryMode?.durability.kind === "permanent"
+                        ? "Permanent"
+                        : primaryMode?.durability.kind === "single_use"
+                          ? "Single use"
+                          : primaryMode?.durability.kind === "breakdown"
+                            ? "Breakdown roll"
+                            : null;
+                    const detailParts = [
+                      primaryMode?.label ?? "Applies item effect",
+                      durabilityLabel,
+                    ].filter(Boolean);
                     return (
-                      <Tooltip
-                        key={itemId}
-                        content={posDef ? buildPossessionTooltip(posDef) : null}
-                        enabled={tooltipsEnabled}
-                      >
-                        <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
-                          <input
-                            type="checkbox"
-                            checked={effectiveSelectedItems.includes(itemId)}
-                            onChange={() => toggleItem(itemId)}
-                          />
-                          {iconUrl !== undefined && (
-                            <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
-                          )}
-                          <span>{itemNameById.get(itemId) ?? itemId}</span>
-                        </label>
-                      </Tooltip>
+                      <div key={itemId}>
+                        <Tooltip
+                          content={posDef ? buildPossessionTooltip(posDef) : null}
+                          enabled={tooltipsEnabled}
+                        >
+                          <label class="sp-item-declare-row">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleItem(itemId)}
+                            />
+                            {iconUrl !== undefined && (
+                              <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" style="margin-top:2px;" />
+                            )}
+                            <span class="sp-item-declare-text">
+                              <span class="sp-item-declare-title">
+                                <strong>{itemNameById.get(itemId) ?? itemId}</strong>
+                                {ownerName && <span class="sp-item-declare-owner">{ownerName}</span>}
+                                <span class="sp-item-status-pill" data-active={isChecked || undefined}>
+                                  {isChecked ? "Active · Revealed" : "Hidden · OFF"}
+                                </span>
+                              </span>
+                              {detailParts.length > 0 && (
+                                <small class="sp-item-declare-meta">{detailParts.join(" · ")}</small>
+                              )}
+                            </span>
+                          </label>
+                        </Tooltip>
+                        {isChecked && hasMultipleModes && posDef && (
+                          <div class="sp-item-mode-select" style="margin:4px 0 6px 26px;">
+                            <label>
+                              <span class="sp-muted">Mode: </span>
+                              <select
+                                aria-label={`Mode for ${posDef.name}`}
+                                value={selectedModeId ?? ""}
+                                onChange={(e) =>
+                                  setDeclaredItemModes((prev) => ({
+                                    ...prev,
+                                    [itemId]: (e.currentTarget as HTMLSelectElement).value,
+                                  }))
+                                }
+                              >
+                                {posDef.modes.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+                        )}
+                      </div>
                     );
                   })
                 )}
@@ -1117,21 +1716,23 @@ export function DecisionDrawer({
                   <input
                     type="checkbox"
                     checked={isSuppressed}
-                    onChange={(e) =>
-                      onToggleSuppressItemTrigger(
-                        triggerId,
-                        (e.currentTarget as HTMLInputElement).checked,
-                      )
-                    }
+                    onChange={(e) => {
+                      const checked = (e.currentTarget as HTMLInputElement).checked;
+                      if (isProvince) {
+                        setProvinceOptOutDraft(checked);
+                      } else {
+                        onToggleSuppressItemTrigger(triggerId, checked);
+                      }
+                    }}
                   />
-                  <span>{"Don't ask again this turn"}</span>
+                  <span>{isProvince ? "Don't ask again this player turn" : "Don't ask again this turn"}</span>
                 </label>
                 <div class="sp-muted">This applies only to this type of request.</div>
               </section>
             )}
           </div>
-          <section class="sp-orders-review" ref={reviewRef} tabIndex={0} aria-label="Review order">
-            <h3 class="sp-orders-kicker">Review order</h3>
+          <section class="sp-orders-review" ref={reviewRef} tabIndex={0} aria-label="Review orders">
+            <h3 class="sp-orders-kicker">Review orders</h3>
             {guidance.length > 0 && (
               <div class="sp-order-guide" data-testid="order-guide" aria-live="polite">
                 {guidance.map((line, i) => i ? <div key={i}>{line}</div> : <strong key={i}>{line}</strong>)}
@@ -1147,10 +1748,20 @@ export function DecisionDrawer({
                 <strong>{choices.find((c) => c.selected)?.label}</strong>
               )}
               {liveResolution?.mode === "composed" && !deployment && !hidingResponse && !gearBoard && !bonusPrompt &&
-                liveResolution.desc.step !== "confirm_or_add" &&
                 (prompt.kind === "missions.assign" && Array.isArray(composedState.draft["assignments"]) &&
                   composedState.draft["assignments"].length > 0
-                  ? <MissionSummary draft={composedState.draft} catalog={catalog} role={prompt.role} />
+                  ? (
+                    <MissionSummary
+                      draft={composedState.draft}
+                      catalog={catalog}
+                      role={prompt.role}
+                      locked={!inputUnlocked || submitting}
+                      selectedIndex={editingStep === "select_members" || editingStep === "select_target" ? undefined : activeReviewMissionIdx}
+                      onSelect={editingStep === "select_members" || editingStep === "select_target" ? undefined : setInspectedMissionIdx}
+                      onEdit={handleEditMission}
+                      onDelete={handleDeleteMission}
+                    />
+                  )
                   : composedState.history.length > 0 ? (
                   <ol class="sp-orders-history" data-testid="composed-draft-summary">
                     {(continueEditing ? composedState.history.slice(-1) : composedState.history).map((entry, idx) => (
@@ -1169,7 +1780,7 @@ export function DecisionDrawer({
                 : <ul class="sp-orders-history">
                     {gearAssignments.map(({ name, owner }, idx) => (
                       <li key={idx}>
-                        {name} → {catalog.characters.find((c) => c.id === owner)?.name ?? "Operative"}
+                        {name} → {resolveCharacterDefById(catalog, owner)?.name ?? "Operative"}
                       </li>
                     ))}
                   </ul>
@@ -1216,18 +1827,21 @@ export function DecisionDrawer({
                 </div>
               )}
 
+            {moveMissionForecast !== null && (
+              <DestinationMissionForecastCard forecast={moveMissionForecast} />
+            )}
+
             <OddsCard
-              model={board && prompt.kind === "missions.assign"
-                ? assignmentForecast(previewModel, catalog, forecastDraft)
-                : previewModel}
+              model={previewModel}
               controlPlanetName={controlPlanet?.name}
               viewerRole={observed.viewerRole}
-              onCommit={() => void handleCommit()}
+              hideCommitButton
             />
 
             {!isLiveMode && presentation.passLabel !== null && (
               <button
                 type="button"
+                aria-disabled={!inputUnlocked || submitting ? "true" : undefined}
                 disabled={!inputUnlocked || submitting}
                 onClick={async () => {
                   if (!inputUnlocked || submitting) {
@@ -1253,6 +1867,30 @@ export function DecisionDrawer({
               </button>
             )}
           </section>
+        </div>
+        <div class="sp-orders-commit">
+          {!previewModel.commitAction.enabled && previewModel.commitAction.disabledReason && (
+            <p class="sp-muted sp-commit-hint" id="sp-drawer-commit-reason">
+              {previewModel.commitAction.disabledReason}
+            </p>
+          )}
+          <button
+            type="button"
+            class="sp-btn-primary"
+            data-role={observed.viewerRole}
+            aria-disabled={!previewModel.commitAction.enabled ? "true" : undefined}
+            aria-describedby={
+              !previewModel.commitAction.enabled && previewModel.commitAction.disabledReason
+                ? "sp-drawer-commit-reason"
+                : undefined
+            }
+            onClick={() => {
+              if (!previewModel.commitAction.enabled) return;
+              void handleCommit();
+            }}
+          >
+            {previewModel.commitAction.label}
+          </button>
         </div>
       </div>
     </div>

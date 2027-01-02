@@ -120,6 +120,20 @@ export function lookupPlanetControlCell(
   presence: MilitaryPresenceKind,
   config?: Pick<RulesetConfig, "variantFlags" | "tableOverrides">,
 ): PlanetControlCell {
+  const resolved = resolveControlCell(controlState, pdbStatus, presence, config);
+  if (controlState === "rebellion" &&
+      (config?.variantFlags.alternateControlConversion ?? config?.variantFlags.rebellionControlIgnoresPdb)) {
+    return Object.freeze({ ...resolved, note1InterphaseToInsurgent: presence === "insurgent_only" });
+  }
+  return resolved;
+}
+
+function resolveControlCell(
+  controlState: PlanetControlState,
+  pdbStatus: PdbStatus,
+  presence: MilitaryPresenceKind,
+  config?: Pick<RulesetConfig, "variantFlags" | "tableOverrides">,
+): PlanetControlCell {
   const tableOverrides: Partial<RuleTableMap> | undefined = config?.tableOverrides;
   const overrides = tableOverrides?.["planetControl"];
   const key = `${controlState}:${pdbStatus}:${presence}`;
@@ -155,20 +169,7 @@ export function lookupPlanetControlCell(
     }
   }
 
-  const base = DEFAULT_PLANET_CONTROL_MATRIX[controlState][pdbStatus][presence];
-  if (
-    config?.variantFlags.rebellionControlIgnoresPdb === true &&
-    controlState === "rebellion" &&
-    pdbStatus === "down" &&
-    presence === "insurgent_only"
-  ) {
-    return Object.freeze({
-      ...base,
-      note1InterphaseToInsurgent: true,
-    });
-  }
-
-  return base;
+  return DEFAULT_PLANET_CONTROL_MATRIX[controlState][pdbStatus][presence];
 }
 
 /**

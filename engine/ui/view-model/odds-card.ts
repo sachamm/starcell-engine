@@ -1,3 +1,4 @@
+import { resolveEffectiveMissionMinLetters } from "../../rules/queries/tables.js";
 import type {
   Preview,
   PublicReason,
@@ -30,6 +31,8 @@ export interface OutcomeBarSegment {
   readonly label: string;
   readonly percentage: number;
   readonly fractionText: string;
+  readonly isZero: boolean;
+  readonly exactNumerator?: string;
   readonly tone: OutcomeTone;
 }
 
@@ -39,12 +42,19 @@ export interface OddsCardWorkingStep {
   readonly privateToViewer: boolean;
 }
 
-export interface OddsCardModel {
+// The existing assignment console still authors its own estimated ready/miss pair.
+// Keep that input isolated from the strictly typed query-produced segments.
+type AssignmentEstimate = Omit<OutcomeBarSegment, "tone" | "isZero"> & {
+  readonly tone: "ready" | "muted";
+  readonly isZero?: never;
+};
+
+export interface OddsCardModel<Segment extends OutcomeBarSegment | AssignmentEstimate = OutcomeBarSegment | AssignmentEstimate> {
   readonly outcomeBar: {
     readonly label: string;
     readonly percentage: number | null;
     readonly fractionText: string | null;
-    readonly segments: readonly OutcomeBarSegment[];
+    readonly segments: readonly Segment[];
   };
   readonly consequences: readonly string[];
   readonly working: {
@@ -97,18 +107,31 @@ export interface OperativeLaneSplit {
   readonly prisoners: readonly ObservedOperative[];
 }
 
-export function formatFraction(fraction: Fraction): {
-  readonly percentage: number;
-  readonly fractionText: string;
-} {
-  if (fraction.denominator <= 0) {
-    return { percentage: 0, fractionText: "0/0" };
-  }
-  const pct = Math.round((fraction.numerator / fraction.denominator) * 100);
+function components(f: Fraction) {
+  return [BigInt(f.exactNumerator ?? f.numerator), BigInt(f.exactDenominator ?? f.denominator)] as const;
+}
+
+export function formatFraction(fraction: Fraction): Omit<OutcomeBarSegment, "label" | "tone"> {
+  const [n, d] = components(fraction);
+  const { exactNumerator } = fraction;
   return {
-    percentage: Math.max(0, Math.min(100, pct)),
-    fractionText: `${fraction.numerator}/${fraction.denominator}`,
+    percentage: d <= 0n ? 0 : Number((100n * (n < 0n ? 0n : n > d ? d : n) + d / 2n) / d),
+    fractionText: d <= 0n ? "0/0" : `${n}/${d}`,
+    isZero: exactNumerator !== undefined ? exactNumerator === "0" : fraction.numerator === 0,
+    ...(exactNumerator !== undefined ? { exactNumerator } : {}),
   };
+}
+
+function percent(f: ReturnType<typeof formatFraction>): string {
+  return !f.isZero && f.percentage === 0 ? "<1%" : `${f.percentage}%`;
+}
+
+/** Preserve exact labels while preventing independent rounding from overflowing a shared track. */
+function outcomeSegments(segments: OutcomeBarSegment[]): OutcomeBarSegment[] {
+  const total = segments.reduce((sum, s) => sum + s.percentage, 0);
+  if (total <= 100) return segments;
+  const largest = segments.reduce((a, b) => a.percentage >= b.percentage ? a : b);
+  return segments.map(s => s === largest ? { ...s, percentage: s.percentage - (total - 100) } : s);
 }
 
 export function formatLoyaltyLevel(loyalty: number | null): string {
@@ -180,6 +203,7 @@ export function formatOrderedShieldMath(
 export function formatPlanetControlLifecycle(
   explanation: PlanetControlExplanation,
   popularSurgeActive = false,
+  tier: string = "star_system",
 ): PlanetControlLifecycleViewModel {
   const steps: readonly PlanetControlLifecycleStep[] = [
     {
@@ -211,7 +235,7 @@ export function formatPlanetControlLifecycle(
         ? "Hegemony"
         : "Neither";
 
-  const parityLabel =
+  const parityLabel = tier === "province" ? "Spend FP to upgrade the planetary defense base" :
     explanation.nextBaseRepairParity === "odd"
       ? "Odd Game Turns (Insurgent)"
       : explanation.nextBaseRepairParity === "even"
@@ -359,7 +383,7 @@ export function buildUnavailablePreviewCard(
   commitLabel: string,
   enabled = false,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   return {
     outcomeBar: {
       label: message,
@@ -396,7 +420,7 @@ function buildUnknownCard(
   commitLabel: string,
   enabled: boolean,
   disabledReason: string | null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   return {
     outcomeBar: {
       label: unknownReasonLabel(reason),
@@ -457,12 +481,14 @@ function formatBoundedFractionRange(
 } {
   const fa = formatFraction(a);
   const fb = formatFraction(b);
-  const aVal = a.denominator > 0 ? a.numerator / a.denominator : 0;
-  const bVal = b.denominator > 0 ? b.numerator / b.denominator : 0;
+  const [an, ad] = components(a);
+  const [bn, bd] = components(b);
+  const aVal = an * bd;
+  const bVal = bn * ad;
   const lo = aVal <= bVal ? fa : fb;
   const hi = aVal <= bVal ? fb : fa;
   const pctRangeText =
-    lo.percentage === hi.percentage ? `${lo.percentage}%` : `${lo.percentage}–${hi.percentage}%`;
+    percent(lo) === percent(hi) ? percent(lo) : `${percent(lo).slice(0, -1)}–${percent(hi)}`;
   const fractionRangeText =
     lo.fractionText === hi.fractionText
       ? lo.fractionText
@@ -505,7 +531,7 @@ export function buildOddsCardFromDetection(
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Detection Check", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -547,21 +573,21 @@ export function buildOddsCardFromDetection(
 
   return {
     outcomeBar: {
-      label: `Undetected ${undetected.percentage}% (${undetected.fractionText})`,
+      label: `Undetected ${percent(undetected)} (${undetected.fractionText})`,
       percentage: undetected.percentage,
       fractionText: undetected.fractionText,
-      segments: [
+      segments: outcomeSegments([
         { label: "Undetected", ...undetected, tone: "insurgent" },
         { label: "Detected", ...detected, tone: "hegemony" },
         { label: "Damaged", ...damaged, tone: "alert" },
         { label: "Eliminated", ...eliminated, tone: "alert" },
-      ],
+      ]),
     },
     consequences: [
-      `Undetected (U): ${undetected.percentage}% (${undetected.fractionText})`,
-      `Detected (D): ${detected.percentage}% (${detected.fractionText})`,
-      `Detected & Damaged (Dd): ${damaged.percentage}% (${damaged.fractionText})`,
-      `Eliminated (E): ${eliminated.percentage}% (${eliminated.fractionText})`,
+      `Undetected (U): ${percent(undetected)} (${undetected.fractionText})`,
+      `Detected (D): ${percent(detected)} (${detected.fractionText})`,
+      `Detected & Damaged (Dd): ${percent(damaged)} (${damaged.fractionText})`,
+      `Eliminated (E): ${percent(eliminated)} (${eliminated.fractionText})`,
     ],
     working: {
       title: working.title,
@@ -580,7 +606,7 @@ export function buildOddsCardFromSearch(
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Search Odds", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -616,25 +642,25 @@ export function buildOddsCardFromSearch(
   const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
   const found = formatFraction(value.foundProbability);
-  const missedNum = Math.max(0, value.foundProbability.denominator - value.foundProbability.numerator);
+  const [n, d] = components(value.foundProbability);
   const missed = formatFraction({
-    numerator: missedNum,
-    denominator: value.foundProbability.denominator,
+    numerator: 0, denominator: 1,
+    exactNumerator: String(d - n), exactDenominator: String(d),
   });
 
   return {
     outcomeBar: {
-      label: `Found ${found.percentage}% (${found.fractionText})`,
+      label: `Found ${percent(found)} (${found.fractionText})`,
       percentage: found.percentage,
       fractionText: found.fractionText,
-      segments: [
+      segments: outcomeSegments([
         { label: "Found", ...found, tone: "alert" },
         { label: "Evaded", ...missed, tone: "insurgent" },
-      ],
+      ]),
     },
     consequences: [
       value.consumesRng
-        ? `Target found on ${found.fractionText} (${found.percentage}%).`
+        ? `Target found on ${found.fractionText} (${percent(found)}).`
         : "Automatic result (consumes 0 RNG draws).",
     ],
     working: {
@@ -654,7 +680,7 @@ export function buildOddsCardFromMilitaryCombat(
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Military Combat", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -744,7 +770,7 @@ export function buildOddsCardFromOperativeCombat(
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Operative Combat", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -767,6 +793,9 @@ export function buildOddsCardFromOperativeCombat(
       `${modeLabel} · ${objLabel}`,
       `Attacker wounds: ${attMin}–${attMax} · Defender wounds: ${defMin}–${defMax}`,
     ];
+    if (preview.lower.captureMarkProbability && preview.upper.captureMarkProbability) {
+      consequences.push(`Capture mark: ${formatBoundedFractionRange(preview.lower.captureMarkProbability, preview.upper.captureMarkProbability).fullText}`);
+    }
     const shieldMath = preview.upper.orderedShieldMath ?? preview.lower.orderedShieldMath;
     if (shieldMath !== null) {
       consequences.push(`Ordered wound math: ${shieldMath}`);
@@ -810,15 +839,19 @@ export function buildOddsCardFromOperativeCombat(
   if (value.orderedShieldMath !== null) {
     consequences.push(`Ordered wound math: ${value.orderedShieldMath}`);
   }
+  if (value.captureMarkProbability) {
+    const mark = formatFraction(value.captureMarkProbability);
+    consequences.push(`Capture mark: ${percent(mark)} (${mark.fractionText})`);
+  }
   if (value.objective === "capture") {
-    consequences.push(`Capture chance this round: ${cap.percentage}% (${cap.fractionText})`);
+    consequences.push(`Capture chance this round: ${percent(cap)} (${cap.fractionText})`);
   }
 
   return {
     outcomeBar: {
       label:
         value.objective === "capture"
-          ? `Capture ${cap.percentage}% (${cap.fractionText})`
+          ? `Capture ${percent(cap)} (${cap.fractionText})`
           : `Column ${value.breakdown.finalColumnOrTarget}`,
       percentage: value.objective === "capture" ? cap.percentage : (value.breakdown.percentage ?? null),
       fractionText:
@@ -851,7 +884,7 @@ export function buildOddsCardFromContinueMission(
   enabled = true,
   disabledReason: string | null = null,
   context?: ContinueMissionContext,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Mission Banking", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -988,12 +1021,19 @@ export function buildOddsCardFromContinueMission(
   };
 }
 
+type MissionOdds = MissionSummaryPreview & {
+  readonly effectiveRequiredLetters?: number;
+  readonly loyalty?: Parameters<typeof resolveEffectiveMissionMinLetters>[1];
+  readonly minLetters?: number;
+  readonly remainingLetters?: number;
+};
+
 export function buildOddsCardFromMissionSummary(
-  preview: Preview<MissionSummaryPreview>,
+  preview: Preview<MissionOdds>,
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Mission Summary", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -1012,12 +1052,14 @@ export function buildOddsCardFromMissionSummary(
     const allThresholds = [...new Set([...lowerByLetters.keys(), ...upperByLetters.keys()])].sort(
       (a, b) => a - b,
     );
-    const firstThreshold = allThresholds[0];
+    const firstThreshold = preview.upper.remainingLetters ?? preview.upper.effectiveRequiredLetters ??
+      resolveEffectiveMissionMinLetters({ code: preview.upper.missionCode,
+        minLetters: preview.upper.minLetters ?? allThresholds[0] ?? 1 }, preview.upper.loyalty ?? null);
     const firstRange =
-      firstThreshold !== undefined
+      allThresholds.length > 0 || (preview.lower.exactFraction && preview.upper.exactFraction)
         ? formatBoundedFractionRange(
-            lowerByLetters.get(firstThreshold) ?? { numerator: 0, denominator: 1 },
-            upperByLetters.get(firstThreshold) ?? { numerator: 0, denominator: 1 },
+            preview.lower.exactFraction ?? lowerByLetters.get(firstThreshold) ?? { numerator: 0, denominator: 1 },
+            preview.upper.exactFraction ?? upperByLetters.get(firstThreshold) ?? { numerator: 0, denominator: 1 },
           )
         : null;
 
@@ -1033,7 +1075,7 @@ export function buildOddsCardFromMissionSummary(
       outcomeBar: {
         label:
           firstRange !== null
-            ? `Mission ${preview.upper.missionCode} (${drawsText} bonus draws) · ${firstRange.fullText}`
+            ? `Mission ${preview.upper.missionCode} (${drawsText} bonus draws) · ≥ ${firstThreshold} ${preview.upper.missionCode} · ${firstRange.fullText}`
             : `Mission ${preview.upper.missionCode} (${drawsText} bonus draws)`,
         percentage: null,
         fractionText: firstRange?.fractionRangeText ?? null,
@@ -1050,31 +1092,27 @@ export function buildOddsCardFromMissionSummary(
   }
   const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
-  const firstProb = value.singleLetterProbabilities[0];
-  const formattedFirst = firstProb !== undefined ? formatFraction(firstProb.probability) : null;
+  const required = resolveEffectiveMissionMinLetters({
+    code: value.missionCode, minLetters: value.effectiveRequiredLetters ?? value.minLetters ?? 1,
+  }, value.loyalty ?? null);
+  const letters = value.remainingLetters ?? required;
+  const probability = value.exactFraction ?? value.singleLetterProbabilities.find(p => p.letters === letters)?.probability;
+  if (!probability) return buildUnknownCard("Mission Summary", "unrevealed_target_state", commitLabel, enabled, disabledReason);
+  const formattedFirst = formatFraction(probability);
 
   return {
     outcomeBar: {
-      label:
-        formattedFirst !== null
-          ? `Mission ${value.missionCode} (${value.bonusDraws} bonus draws) · ${formattedFirst.percentage}% (${formattedFirst.fractionText})`
-          : `Mission ${value.missionCode} (${value.bonusDraws} bonus draws)`,
-      percentage: formattedFirst?.percentage ?? null,
-      fractionText: formattedFirst?.fractionText ?? null,
-      segments: value.singleLetterProbabilities.map((entry) => {
-        const f = formatFraction(entry.probability);
-        return {
-          label: `${entry.letters} ${value.missionCode}`,
-          ...f,
-          tone: "insurgent" as const,
-        };
-      }),
+      label: `Mission ${value.missionCode} (${value.bonusDraws} bonus draws) · ≥ ${letters} ${value.missionCode} · ${percent(formattedFirst)} (${formattedFirst.fractionText})`,
+      percentage: formattedFirst.percentage,
+      fractionText: formattedFirst.fractionText,
+      // Cumulative thresholds overlap. Only the headline occupies the bar.
+      segments: [{ label: `≥ ${letters} ${value.missionCode}`, ...formattedFirst, tone: "insurgent" }],
     },
     consequences: [
       `Bonus draws: ${value.bonusDraws}`,
       ...value.singleLetterProbabilities.map((entry) => {
         const f = formatFraction(entry.probability);
-        return `>= ${entry.letters} ${value.missionCode}: ${f.percentage}% (${f.fractionText})`;
+        return `>= ${entry.letters} ${value.missionCode}: ${percent(f)} (${f.fractionText})`;
       }),
     ],
     working: {
@@ -1094,7 +1132,7 @@ export function buildOddsCardFromItemUse(
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
-): OddsCardModel {
+): OddsCardModel<OutcomeBarSegment> {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Item Declaration", preview.reason, commitLabel, enabled, disabledReason);
   }
@@ -1147,7 +1185,7 @@ export function buildOddsCardFromItemUse(
     outcomeBar: {
       label:
         breakdownProb !== null
-          ? `Breakdown risk ${breakdownProb.percentage}% (${breakdownProb.fractionText})`
+          ? `Breakdown risk ${percent(breakdownProb)} (${breakdownProb.fractionText})`
           : "No breakdown roll",
       percentage: breakdownProb?.percentage ?? 0,
       fractionText: breakdownProb?.fractionText ?? "0/6",
@@ -1159,7 +1197,7 @@ export function buildOddsCardFromItemUse(
     consequences: [
       value.summary,
       breakdownProb !== null
-        ? `Breakdown chance: ${breakdownProb.percentage}% (${breakdownProb.fractionText})`
+        ? `Breakdown chance: ${percent(breakdownProb)} (${breakdownProb.fractionText})`
         : "Permanent / single-use mode (no breakdown roll).",
     ],
     working: {

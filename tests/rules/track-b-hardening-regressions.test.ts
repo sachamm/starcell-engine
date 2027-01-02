@@ -1485,14 +1485,10 @@ test("R-P2-11: tableOverrides affect live Search and Operative Combat resolution
   assert.equal(resolved.state.board!.operatives["op_ins_1"]!.lane, "eliminated");
 });
 
-test("R-P2-12: compileRuleset rejects unwired variant flags, profiles, and HQ modes with UNSUPPORTED_VARIANT and drops broken rebellionControlIgnoresPdb alias", () => {
+test("R-P2-12: compileRuleset rejects unwired variant flags, profiles, and HQ modes with UNSUPPORTED_VARIANT and accepts alternateControlConversion", () => {
   const unsupportedVariants: RulesetConfig[] = [
     { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, variantProfile: "extended_overhaul" },
     { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, hqMode: "relocatable_extension" },
-    {
-      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-      variantFlags: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags, alternateControlConversion: true },
-    },
     {
       ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
       variantFlags: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags, diceBasedMissionResolution: true },
@@ -1505,12 +1501,32 @@ test("R-P2-12: compileRuleset rejects unwired variant flags, profiles, and HQ mo
     );
   }
 
-  // rebellionControlIgnoresPdb does NOT falsely alias to VAR-OB-02 (alternateControlConversion)
+  // Wave 0 unlocks alternateControlConversion (VAR-OB-02) across all tiers.
+  assert.doesNotThrow(() =>
+    compileRuleset({
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+      variantFlags: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags, alternateControlConversion: true },
+    }),
+  );
+
+  // VAR-OB-02 unifies legacy rebellionControlIgnoresPdb: true across all tiers;
+  // mandatory legacy false means unset, while legacy true + canonical false is invalid.
   const resolved = resolveVariants({
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     variantFlags: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags, rebellionControlIgnoresPdb: true },
   });
-  assert.equal(resolved.active["VAR-OB-02"], false);
+  assert.equal(resolved.valid, true);
+  assert.equal(resolved.active["VAR-OB-02"], true);
+
+  const conflicting = resolveVariants({
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    variantFlags: {
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+      rebellionControlIgnoresPdb: true,
+      alternateControlConversion: false,
+    },
+  });
+  assert.equal(conflicting.valid, false);
 });
 
 test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restriction, authoritative Province economy/PDB upgrade guards, and unified Insurgent FP balance", () => {
@@ -1645,7 +1661,7 @@ test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restrictio
     currentTurn: 1,
     currentPlayerTurnOrdinal: 1,
     isStartOfInsurgentCharacterMovement: true,
-    departureDetected: false,
+    departureOutcome: { kind: "undetected" },
   });
   assert.equal(relocFail.ok, false);
 

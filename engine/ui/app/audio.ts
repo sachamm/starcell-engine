@@ -21,6 +21,25 @@ export const scores = {
 };
 type Track = keyof typeof scores;
 
+export function sceneForPhase(phase: string | undefined, current: Track): Track {
+  switch (phase) {
+    case "mission": case "missions": case "search":
+    case "active_missions": case "opposing_search": case "active_search":
+      return "Night Signal";
+    case "movement": case "reaction": case "military_combat":
+    case "interplanetary_movement": case "orbital_interception": case "stationary_interception":
+    case "space_combat": case "landing_and_surface_combat": case "surface_movement_and_landings":
+    case "character_movement": case "active_movement":
+      return "Outer Patrol";
+    case "interphase": case "turn_start_heal": case "turn_end_heal": case "active_healing":
+    case "end_of_player_turn": case "mid_turn_checkpoint": case "end_of_turn_checkpoint":
+    case "control_checkpoint_recheck": case "control_checkpoint_cleanup":
+      return current;
+    default:
+      return "First Light";
+  }
+}
+
 export interface AudioPrefs {
   readonly score: Track | "Adaptive";
   readonly musicVolume: number;
@@ -113,10 +132,7 @@ class ProceduralUiAudio {
   }
 
   setScene(phase?: string) {
-    const scene = phase === "mission" || phase === "missions" || phase === "search"
-      ? "Night Signal" : phase === "movement" || phase === "reaction" || phase === "military_combat"
-      ? "Outer Patrol" : phase === "interphase" || phase === "turn_start_heal" || phase === "turn_end_heal"
-      ? this.#scene : "First Light";
+    const scene = sceneForPhase(phase, this.#scene);
     if (this.#scene === scene) return;
     this.#scene = scene;
     this.#syncMusic();
