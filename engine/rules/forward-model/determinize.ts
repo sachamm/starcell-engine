@@ -722,6 +722,9 @@ export function determinize(
       readonly leadership?: number;
     }
   > = {};
+  const characters = province && rules.catalog.substituteTemplates?.length
+    ? [...rules.catalog.characters, ...rules.catalog.substituteTemplates] : rules.catalog.characters;
+  const pilotNavigationById = Object.fromEntries(characters.map(c => [c.id, c.navigation]));
   for (const ch of rules.catalog.characters) {
     if (typeof ch.intelligence === "number") {
       operativeIntelligenceById[ch.id] = ch.intelligence;
@@ -1000,7 +1003,6 @@ export function determinize(
   const holders = [...boxes.flatMap(b => b.operatives), ...Object.values(environs).flatMap(e => e.operatives), ...(obs.transit?.passengers ?? [])];
   const captured = confiscations(obs, holders);
   const held = new Set([...holders.flatMap(o => o.ownedPossessionIds ?? []), ...captured.unavailable]);
-  const pilotNavigationById = Object.fromEntries(rules.catalog.characters.map(c => [c.id, c.navigation]));
   if (province) for (const op of holders) {
     const def = resolveCharacterDef(rules.catalog, op);
     if (!def) continue;
@@ -1103,7 +1105,7 @@ export function determinize(
     } }] };
   }
   const state: RulesState = {
-    ...(province && { province, characters: rules.catalog.characters,
+    ...(province && { province, characters,
       sovereignDefs: rules.catalog.sovereigns ?? [], combatConfiscations: captured.entries,
       ...(obs.withheldUnits && { withheldRebels: obs.withheldUnits.map(u => {
         const t = templateMap.get(u.templateId)!;

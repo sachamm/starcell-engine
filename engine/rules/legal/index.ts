@@ -1,3 +1,4 @@
+import { resolveCharacterDef, resolveCharacterDefById } from "../../core/character-resolve.js";
 import { TIER2_DECISION_KINDS } from "../../core/decisions.js";
 import { resolveEffectiveProvincePoolLimit, resolveEffectiveUnitTemplate, templateSupportsEnvironType } from "../../core/unit-resolve.js";
 import { activationPhaseOf } from "../queries/province-phases.js";
@@ -108,8 +109,9 @@ function resolveEnvironLabel(catalog: PublicCatalog, planetId: string, environId
   return `${resolvePlanetName(catalog, planetId)} — ${resolveEnvironName(catalog, environId)}`;
 }
 
-function resolveOperativeName(catalog: PublicCatalog, operativeId: string): string {
-  return catalog.characters.find((c) => c.id === operativeId)?.name ?? operativeId;
+function resolveOperativeName(catalog: PublicCatalog, operative: string | { id: string; characterDefId?: string }): string {
+  const op = typeof operative === "string" ? { id: operative } : operative;
+  return resolveCharacterDef(catalog, op)?.name ?? op.id;
 }
 
 function resolveUnitTemplateName(catalog: PublicCatalog, templateId: string): string {
@@ -380,7 +382,7 @@ export function buildReactionOptions(
         ) {
           options.push({
             id: `react_op_${op.id}_to_${destId}`,
-            label: `React ${resolveOperativeName(catalog, op.id)} (foot) -> ${resolveEnvironLabel(catalog, destFound.environ.planetId, destId)}`,
+            label: `React ${resolveOperativeName(catalog, op)} (foot) -> ${resolveEnvironLabel(catalog, destFound.environ.planetId, destId)}`,
             enabled: true,
             data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
           });
@@ -811,7 +813,7 @@ export function createIntentKernel(): IntentKernel {
                   (op.lane === "mission_stack" || op.lane === "military_stack") &&
                   !op.disabledThisPhase
                 ) {
-                  const c = catalog.characters.find((x) => x.id === op.id);
+                  const c = resolveCharacterDef(catalog, op);
                   if (c !== undefined && (province ? c.groundLeadership ?? c.leadership : c.leadership) >= 1) {
                     eligibleLeaderIds.add(op.id);
                     options.push({
@@ -1245,7 +1247,7 @@ export function createIntentKernel(): IntentKernel {
                   (o) => o.role === prompt.role && o.lane === op.lane && o.wounds > 0,
                 );
                 if (!hasWoundedInStack) continue;
-                const charDef = catalog.characters.find((c) => c.id === op.id);
+                const charDef = resolveCharacterDef(catalog, op);
                 if (
                   charDef?.traits?.some(
                     (t) => t.trigger === "turn_start" && t.effects.some((ef) => ef.kind === "heal_operatives"),
@@ -1642,7 +1644,7 @@ export function createIntentKernel(): IntentKernel {
                     ) {
                       options.push({
                         id: `guard_${pid}_by_${op.id}`,
-                        label: `Assign ${resolveOperativeName(catalog, op.id)} to guard ${pName} (${envLabel})`,
+                        label: `Assign ${resolveOperativeName(catalog, op)} to guard ${pName} (${envLabel})`,
                         enabled: true,
                         data: {
                           assignments: [...existing, { prisonerId: pid, guardId: op.id }],
@@ -1718,7 +1720,7 @@ export function createIntentKernel(): IntentKernel {
                     ? ` · Lose ${ship.name}` : ` · Leave ${ship.name} behind`;
                   surfaceMoves.push({
                     id: `walk_${op.id}_to_${dest.id}`,
-                    label: `Walk ${resolveOperativeName(catalog, op.id)} · ${leg}${warning}`,
+                    label: `Walk ${resolveOperativeName(catalog, op)} · ${leg}${warning}`,
                     enabled: true,
                     data: { ...route, mode: "foot", passengerIds: [op.id] },
                   });
@@ -1956,8 +1958,8 @@ export function createIntentKernel(): IntentKernel {
                 if (trDef === undefined) return `Unknown transport "${trId}".`;
                 const pilotId =
                   typeof draft["pilotId"] === "string" ? draft["pilotId"] : passengerIds[0] ?? null;
+                const pilot = pilotId ? findObservedOperative(view, pilotId) : null;
                 if (draft["boarding"] === true) {
-                  const pilot = pilotId ? findObservedOperative(view, pilotId) : null;
                   if (!pilot || pilot.op.transportId !== trId || originEnvId !== pilot.environ.id ||
                       pilot.environ.id === destFound.environ.id || passengerIds[0] !== pilotId ||
                       new Set(passengerIds).size !== passengerIds.length ||
@@ -1972,7 +1974,7 @@ export function createIntentKernel(): IntentKernel {
                   }
                 }
                 if (pilotId !== null) {
-                  const charDef = catalog.characters.find((c) => c.id === pilotId);
+                  const charDef = resolveCharacterDefById(catalog, pilot?.op.characterDefId ?? pilotId);
                   if (charDef !== undefined && charDef.navigation < 1) {
                     return `Pilot "${pilotId}" requires navigation >= 1.`;
                   }
@@ -2037,7 +2039,7 @@ export function createIntentKernel(): IntentKernel {
               },
             });
             for (const op of friendlyOps) {
-              const opName = resolveOperativeName(catalog, op.id);
+              const opName = resolveOperativeName(catalog, op);
               if (op.lane === "military_stack") {
                 options.push({
                   id: `to_mission_${op.id}`,
@@ -2297,7 +2299,7 @@ export function createIntentKernel(): IntentKernel {
               if (operativeId !== null) {
                 if (usedMoverIds.has(operativeId)) return `Leader "${operativeId}" already reacted.`;
                 const opFound = findObservedOperative(view, operativeId);
-                const charDef = catalog.characters.find((c) => c.id === operativeId);
+                const charDef = opFound ? resolveCharacterDef(catalog, opFound.op) : undefined;
                 if (
                   opFound === null ||
                   opFound.op.role !== prompt.role ||
@@ -2333,8 +2335,7 @@ export function createIntentKernel(): IntentKernel {
                     if (!op || op.role !== prompt.role || op.disabledThisPhase || usedMoverIds.has(id) ||
                         (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
                         op.transportId !== (id === operativeId ? transportId : null) ||
-                        (id === operativeId && !catalog.characters.some(c =>
-                          c.id === (op.characterDefId ?? op.id) && c.navigation >= 1))) return "Invalid orbital crew.";
+                        (id === operativeId && (resolveCharacterDef(catalog, op)?.navigation ?? 0) < 1)) return "Invalid orbital crew.";
                     seats += 1 + (op.ownedPossessionIds ?? []).filter(k => catalog.possessions.find(p => p.id === k)
                       ?.classificationByProfile?.[catalog.ruleset.corrections.possessionClassification]?.countsAsPassenger).length;
                   }
@@ -2357,7 +2358,7 @@ export function createIntentKernel(): IntentKernel {
                 return `Operative "${operativeId}" must react from another environ on the same planet.`;
               }
               if (transportId !== null) {
-                const charDef = catalog.characters.find((c) => c.id === operativeId);
+                const charDef = resolveCharacterDef(catalog, opFound.op);
                 if (opFound.op.transportId !== transportId) {
                   return `Operative "${operativeId}" does not own transport "${transportId}".`;
                 }
@@ -2415,7 +2416,7 @@ export function createIntentKernel(): IntentKernel {
                   !consumed.has(op.id)
                 ) {
                   searcherOpIds.push(op.id);
-                  const charDef = catalog.characters.find((c) => c.id === op.id);
+                  const charDef = resolveCharacterDef(catalog, op);
                   if (charDef !== undefined && charDef.leadership >= 1) {
                     eligibleLeaderIds.push(op.id);
                   }
@@ -2982,7 +2983,7 @@ export function createIntentKernel(): IntentKernel {
                             if (recipient.id === owner.id) continue;
                             options.push({
                               id: `xfer_pos_${posId}_to_${recipient.id}`,
-                              label: `Transfer ${posName} from ${resolveOperativeName(catalog, owner.id)} to ${resolveOperativeName(catalog, recipient.id)}`,
+                              label: `Transfer ${posName} from ${resolveOperativeName(catalog, owner)} to ${resolveOperativeName(catalog, recipient)}`,
                               enabled: true,
                               data: {
                                 possessionAssignments: { ...posMap, [posId]: recipient.id },
@@ -3005,7 +3006,7 @@ export function createIntentKernel(): IntentKernel {
                             }
                             options.push({
                               id: `xfer_tr_${owner.transportId}_to_${recipient.id}`,
-                              label: `Transfer ${trName} from ${resolveOperativeName(catalog, owner.id)} to ${resolveOperativeName(catalog, recipient.id)}`,
+                              label: `Transfer ${trName} from ${resolveOperativeName(catalog, owner)} to ${resolveOperativeName(catalog, recipient)}`,
                               enabled: true,
                               data: {
                                 possessionAssignments: posMap,
@@ -3360,7 +3361,7 @@ export function createIntentKernel(): IntentKernel {
               const data = { assignments: [{ missionCode: "J", memberIds: [op.id],
                 location: { kind: "orbit", planetId: a.id } }], _stage: "done" };
               if (validateMissionAssignDraft(data) === null) orbitalOptions.push({
-                id: "rescue_" + op.id, label: "Orbital rescue with " + resolveOperativeName(catalog, op.id), enabled: true, data });
+                id: "rescue_" + op.id, label: "Orbital rescue with " + resolveOperativeName(catalog, op), enabled: true, data });
             }
           }
           const autoEnvId =
@@ -3701,7 +3702,7 @@ export function createIntentKernel(): IntentKernel {
                   };
                   return {
                     id: `target_${enemy.id}`,
-                    label: `Target ${resolveOperativeName(catalog, enemy.id)}`,
+                    label: `Target ${resolveOperativeName(catalog, enemy)}`,
                     enabled: true,
                     data: {
                       assignments: [...existingAssignments, nextAsgn],
@@ -3914,7 +3915,7 @@ export function createIntentKernel(): IntentKernel {
                       ? "Eliminate"
                       : "Free";
                 const target = field === "operativeIds"
-                  ? `${operativeVerb} ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
+                  ? `${operativeVerb} ${resolveCharacterDefById(catalog, findObservedOperative(view, id)?.op.characterDefId ?? id)?.name ?? id}`
                   : `Remove ${resolveUnitLabel(catalog, view, id)}`;
                 options.push({
                   id,
@@ -3933,7 +3934,7 @@ export function createIntentKernel(): IntentKernel {
             );
           }
           const options: DecisionOptionEntry[] = eligibleTargets.map((tid) => {
-            const opName = catalog.characters.find((c) => c.id === tid)?.name;
+            const opName = resolveCharacterDefById(catalog, findObservedOperative(view, tid)?.op.characterDefId ?? tid)?.name;
             const label =
               opName !== undefined ? `Target ${opName}` : `Target ${resolveUnitLabel(catalog, view, tid)}`;
             return {
