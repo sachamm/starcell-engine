@@ -3870,8 +3870,14 @@ export function createIntentKernel(): IntentKernel {
                 const counts = matching.filter((g) => ids.length < g.count && g.unitIds.includes(id))
                   .map((g) => g.count);
                 if (counts.length === 0) continue;
+                const operativeVerb =
+                  targetKind === "wound_operative" || ctx["targetEffect"] === "wound"
+                    ? "Wound"
+                    : targetKind === "operative" || targetKind === "kill_operatives"
+                      ? "Eliminate"
+                      : "Free";
                 const target = field === "operativeIds"
-                  ? `${targetKind === "operative" ? "Eliminate" : "Free"} ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
+                  ? `${operativeVerb} ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
                   : `Remove ${resolveUnitLabel(catalog, view, id)}`;
                 options.push({
                   id,

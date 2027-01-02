@@ -12,6 +12,7 @@ import {
   allocateId,
   appendDomainEvent,
   applyEnvironDetectionContagion,
+  clearDanglingPrisonerGuards,
   findCharacterDef,
   findEnvironDef,
   findPossessionDef,
@@ -19,11 +20,15 @@ import {
   getEffectiveOperativeStat,
   getOperativesInEnviron,
   getUnitsInEnviron,
+  pruneMissionGroupsToActiveMembers,
   requireBoard,
 } from "../effects/helpers.js";
 import { expireRevealGrants } from "../politics/state-helpers.js";
 import { activatePossessionMode, canActivatePossessionMode } from "../possessions/activation.js";
+import { disposeOperativeEquipment, retireProvinceSubstitute } from "../possessions/disposal.js";
 import { searchPossessionModifier } from "../possessions/modifiers.js";
+import { returnToProvincePool } from "../province/economy.js";
+import type { ProvinceBoard } from "../province/types.js";
 import { isOperableOwnedPossession } from "../queries/possessions.js";
 import { activationPhaseOf } from "../queries/province-phases.js";
 import { makeFraction, oppositeRole, type SearchTableCell } from "../queries/tables.js";
@@ -35,6 +40,12 @@ import {
   SEARCH_COLUMNS,
   searchValueToColumnIndex,
 } from "../tables/search.js";
+import {
+  evaluateSpecialistAmbushTrigger,
+  resolveUnitDependentSquadProfile,
+  resolveVariants,
+  type SquadGeneratorCandidate,
+} from "../variants/index.js";
 
 export const UNSUPPORTED_SUSPENDING_SEARCH_EFFECT = "UNSUPPORTED_SUSPENDING_SEARCH_EFFECT" as const;
 
@@ -1048,7 +1059,137 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
       searchType === "military"
         ? getUnitsInEnviron(requireBoard(nextState), frame.targetEnvironId, frame.searchingRole)
         : [];
-    if (found && (searchType !== "military" || squadUnits.length > 0)) {
+
+    if (isProvince && found) {
+      const searchingEnvironUnits = getUnitsInEnviron(
+        requireBoard(nextState),
+        frame.targetEnvironId,
+        frame.searchingRole,
+      );
+      const specialistUnits = searchingEnvironUnits.filter((u) => {
+        const tmpl = findUnitTemplateDef(services.context.campaign, u.templateId);
+        return tmpl !== undefined && resolveEffectiveUnitTemplate(tmpl, "province").unitClass === "specialist_ambush";
+      });
+      const ambushTrigger = evaluateSpecialistAmbushTrigger({
+        context: searchType === "military" ? "military_search" : "character_search",
+        searchSucceeded: found,
+        foundOpposingOperatives: hidingOps.length > 0,
+        hasSpecialistAmbushInEnviron: specialistUnits.length > 0,
+      });
+      if (ambushTrigger.triggersMutualWipeout) {
+        const boardBeforeAmbush = requireBoard(nextState);
+        if (boardBeforeAmbush.province !== undefined) {
+          let provBoard = boardBeforeAmbush as ProvinceBoard;
+          for (const sp of specialistUnits) {
+            provBoard = returnToProvincePool(provBoard, sp.id, services.context.campaign);
+          }
+          nextState = { ...nextState, board: provBoard };
+        } else {
+          const nextUnits = { ...boardBeforeAmbush.units };
+          for (const sp of specialistUnits) {
+            nextUnits[sp.id] = { ...sp, status: "eliminated", environId: null };
+          }
+          nextState = { ...nextState, board: { ...boardBeforeAmbush, units: nextUnits } };
+        }
+        for (const op of hidingOps) {
+          const curOp = requireBoard(nextState).operatives[op.id];
+          if (curOp === undefined || curOp.lane === "eliminated") continue;
+          const disposed = disposeOperativeEquipment(nextState, op.id, "killed", services.context);
+          nextState = disposed.state;
+          const b2 = requireBoard(nextState);
+          if (b2.operatives[op.id]?.isSubstitute === true) {
+            nextState = retireProvinceSubstitute(nextState, op.id);
+          } else if (b2.operatives[op.id] !== undefined) {
+            nextState = clearDanglingPrisonerGuards({
+              ...nextState,
+              board: {
+                ...b2,
+                operatives: {
+                  ...b2.operatives,
+                  [op.id]: {
+                    ...b2.operatives[op.id]!,
+                    lane: "eliminated",
+                    environId: null,
+                    detected: false,
+                    transportId: null,
+                    guardedById: null,
+                  },
+                },
+              },
+            });
+          }
+        }
+        nextState = pruneMissionGroupsToActiveMembers(nextState);
+        const cleaned = clearSearchRevealGrants(nextState, services.context, frame.frameId, frame.targetEnvironId);
+        return {
+          state: cleaned,
+          step: {
+            kind: "complete",
+            result: {
+              frameId: frame.frameId,
+              kind: "search",
+              status: "completed",
+              payload: { environId: frame.targetEnvironId, found: true, specialistAmbush: true },
+            },
+          },
+        };
+      }
+    }
+
+    let provinceResolvedSquadProfile:
+      | { readonly combat: number; readonly endurance: number; readonly hasLeaderBonus: boolean }
+      | undefined;
+    let provinceSquadSkipped = false;
+    if (isProvince && found && searchType === "military" && squadUnits.length > 0) {
+      const curBoard = requireBoard(nextState);
+      const hasLeader =
+        leaderId !== null ||
+        getOperativesInEnviron(curBoard, frame.targetEnvironId, frame.searchingRole, "military_stack").some((o) => {
+          const c = findCharacterDef(services.context.campaign, o.characterDefId ?? o.id);
+          return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
+        });
+      let hasElite = false;
+      const candidates: SquadGeneratorCandidate[] = [];
+      for (let idx = 0; idx < squadUnits.length; idx++) {
+        const u = squadUnits[idx]!;
+        const tmpl = findUnitTemplateDef(services.context.campaign, u.templateId);
+        if (tmpl === undefined) continue;
+        const eff = resolveEffectiveUnitTemplate(tmpl, "province");
+        if (eff.unitClass === "elite" && u.status !== "loaded_cargo") {
+          hasElite = true;
+        }
+        candidates.push({
+          unitId: u.id,
+          environCombat: eff.environCombat,
+          spaceCombat: eff.spaceCombat,
+          ...(eff.unitClass !== undefined ? { unitClass: eff.unitClass } : {}),
+          status: u.status,
+          hasStackedLeader: hasLeader,
+          creationOrdinal: u.creationOrdinal ?? idx,
+        });
+      }
+      const config = services.context.ruleset.config;
+      const squadResult = resolveUnitDependentSquadProfile(
+        {
+          source: "search",
+          candidates,
+          ...(config.tableOverrides !== undefined ? { tableOverrides: config.tableOverrides } : {}),
+          hegemonyHasElite: frame.searchingRole === "hegemony" && hasElite,
+        },
+        resolveVariants(config),
+      );
+      if (squadResult.skipped) {
+        provinceSquadSkipped = true;
+      } else {
+        provinceResolvedSquadProfile = {
+          combat: squadResult.combat,
+          endurance: squadResult.endurance,
+          hasLeaderBonus: squadResult.hasLeaderBonus,
+        };
+      }
+    }
+
+    if (found && (searchType !== "military" || (squadUnits.length > 0 && !provinceSquadSkipped))) {
       // Push immediate OperativeCombatFrame (optional engage in Search Phase B)
       const combatAlloc = allocateId(nextState, "frame", "opcombat");
       nextState = combatAlloc.state;
@@ -1072,7 +1213,11 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         posture: { passAllowed: true, involuntaryDefense: true },
         modifiers:
           requireBoard(nextState).province !== undefined
-            ? {}
+            ? {
+                ...(provinceResolvedSquadProfile !== undefined
+                  ? { resolvedSquadProfile: provinceResolvedSquadProfile }
+                  : {}),
+              }
             : { declaredDefenderItemIds: declaredItemIds },
         rolls: null,
         pendingWoundAllocations: {},

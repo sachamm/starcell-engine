@@ -16,6 +16,7 @@ import type {
 import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState, OperativeState } from "../../core/state.js";
 import { evaluateOperativeTraits } from "../../core/trait-resolve.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { FrameHandler, ProfileProviderFn, RuleContext } from "../contracts.js";
 import { evaluateCondition } from "../effects/conditions.js";
 import {
@@ -64,6 +65,11 @@ import {
   OPERATIVE_CRT_COLUMNS,
 } from "../tables/operative-crt.js";
 import { lookupSquadProfile } from "../tables/squad.js";
+import {
+  resolveUnitDependentSquadProfile,
+  resolveVariants,
+  type SquadGeneratorCandidate,
+} from "../variants/index.js";
 
 export interface OperativeCombatProfileResult {
   readonly attackerCombat: number;
@@ -1143,22 +1149,52 @@ export function buildOperativeCombatProfile(
       attackerCombatBig = BigInt(resolvedSquad.combat);
     } else {
       const units = getUnitsInEnviron(board, environId, attackerRole);
-      let milStr = 0;
-      for (const u of units) {
-        const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
-        milStr += tmpl?.environCombat ?? 0;
-      }
       const hasLeader = getOperativesInEnviron(board, environId, attackerRole, "military_stack").some((o) => {
         const c = findCharacterDef(context.campaign, o.characterDefId ?? o.id);
         return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
       });
-      attackerCombatBig = BigInt(
-        lookupSquadProfile(
-          Math.max(1, milStr),
-          hasLeader,
-          context.ruleset.config.tableOverrides,
-        ).combat,
-      );
+      if (isProvince && context.ruleset.config.variantFlags.unitDependentSquadGeneration === true) {
+        const candidates: SquadGeneratorCandidate[] = [];
+        for (let idx = 0; idx < units.length; idx++) {
+          const u = units[idx]!;
+          const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+          if (tmpl === undefined) continue;
+          const eff = resolveEffectiveUnitTemplate(tmpl, "province");
+          candidates.push({
+            unitId: u.id,
+            environCombat: eff.environCombat,
+            spaceCombat: eff.spaceCombat,
+            ...(eff.unitClass !== undefined ? { unitClass: eff.unitClass } : {}),
+            status: u.status,
+            hasStackedLeader: hasLeader,
+            creationOrdinal: u.creationOrdinal ?? idx,
+          });
+        }
+        const eo03 = resolveUnitDependentSquadProfile(
+          {
+            source: "search",
+            candidates,
+            ...(context.ruleset.config.tableOverrides !== undefined
+              ? { tableOverrides: context.ruleset.config.tableOverrides }
+              : {}),
+          },
+          resolveVariants(context.ruleset.config),
+        );
+        attackerCombatBig = BigInt(eo03.skipped ? 0 : eo03.combat);
+      } else {
+        let milStr = 0;
+        for (const u of units) {
+          const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+          milStr += tmpl?.environCombat ?? 0;
+        }
+        attackerCombatBig = BigInt(
+          lookupSquadProfile(
+            Math.max(1, milStr),
+            hasLeader,
+            context.ruleset.config.tableOverrides,
+          ).combat,
+        );
+      }
     }
   } else if ((source === "creature" || source === "security_drones") && creatureId !== undefined) {
     const creature = findCreatureDef(context.campaign, creatureId);
@@ -2762,21 +2798,51 @@ function finalizeCombatRound(
     } else {
       const curBoard = requireBoard(nextState);
       const units = getUnitsInEnviron(curBoard, frame.environId, frame.attackerRole);
-      let milStr = 0;
-      for (const u of units) {
-        milStr += findUnitTemplateDef(context.campaign, u.templateId)?.environCombat ?? 0;
-      }
       const hasLeader =
         frame.modifiers["hasLeaderBonus"] === true ||
         getOperativesInEnviron(curBoard, frame.environId, frame.attackerRole, "military_stack").some((o) => {
           const c = findCharacterDef(context.campaign, o.characterDefId ?? o.id);
           return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
         });
-      squadEndurance = lookupSquadProfile(
-        Math.max(1, milStr),
-        hasLeader,
-        context.ruleset.config.tableOverrides,
-      ).endurance;
+      if (isProvince && context.ruleset.config.variantFlags.unitDependentSquadGeneration === true) {
+        const candidates: SquadGeneratorCandidate[] = [];
+        for (let idx = 0; idx < units.length; idx++) {
+          const u = units[idx]!;
+          const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+          if (tmpl === undefined) continue;
+          const eff = resolveEffectiveUnitTemplate(tmpl, "province");
+          candidates.push({
+            unitId: u.id,
+            environCombat: eff.environCombat,
+            spaceCombat: eff.spaceCombat,
+            ...(eff.unitClass !== undefined ? { unitClass: eff.unitClass } : {}),
+            status: u.status,
+            hasStackedLeader: hasLeader,
+            creationOrdinal: u.creationOrdinal ?? idx,
+          });
+        }
+        const eo03 = resolveUnitDependentSquadProfile(
+          {
+            source: "search",
+            candidates,
+            ...(context.ruleset.config.tableOverrides !== undefined
+              ? { tableOverrides: context.ruleset.config.tableOverrides }
+              : {}),
+          },
+          resolveVariants(context.ruleset.config),
+        );
+        squadEndurance = eo03.skipped ? 0 : eo03.endurance;
+      } else {
+        let milStr = 0;
+        for (const u of units) {
+          milStr += findUnitTemplateDef(context.campaign, u.templateId)?.environCombat ?? 0;
+        }
+        squadEndurance = lookupSquadProfile(
+          Math.max(1, milStr),
+          hasLeader,
+          context.ruleset.config.tableOverrides,
+        ).endurance;
+      }
     }
     nextCreatureWounds += totalAttWounds;
     attackersEliminated = nextCreatureWounds >= squadEndurance;
