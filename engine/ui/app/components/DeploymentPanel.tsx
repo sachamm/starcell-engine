@@ -1,7 +1,9 @@
 import { Portrait } from "./Artwork.js";
 import { useRef } from "preact/hooks";
+import { resolveCharacterDefById } from "../../../core/character-resolve.js";
 import type { ObservedState, PublicCatalog } from "../../../core/client.js";
 import {
+  personalOffMapRoster,
   type DeploymentCommitState,
   type DeploymentDraftState,
   type DeploymentEnvironSummary,
@@ -77,6 +79,10 @@ export function DeploymentPanel({
   const total = commitState.totalPlaceableUnits + commitState.totalPlaceableOperatives;
   const unplaceableSet = new Set(commitState.unplaceableUnitIds);
   const heldInReserveSet = new Set(commitState.heldInReserveUnitIds);
+  const offMapManifest = personalOffMapRoster(observed);
+  const hasPersonalOffMapManifest =
+    offMapManifest !== undefined &&
+    (offMapManifest.operativeIds.length > 0 || offMapManifest.transportIds.length > 0);
 
   function stagedCard(entry: StagedUnitEntry | StagedOperativeEntry) {
     const { name } = entry;
@@ -354,14 +360,46 @@ export function DeploymentPanel({
         </>
       )}
 
+      {hasPersonalOffMapManifest && offMapManifest && (
+        <section
+          class="sp-section"
+          data-testid="personal-off-map-manifest"
+          aria-label="Personal off-map manifest"
+        >
+          <h4>Personal Off-Map Manifest</h4>
+          <p class="sp-muted" style="margin:0;font-size:12px;">
+            Assign off-map operatives and transports to entry flights before deployment.
+          </p>
+          <div class="sp-chip-row" style="margin-top:6px;">
+            {offMapManifest.operativeIds.map((opId) => (
+              <span key={opId} class="sp-pill">
+                {resolveCharacterDefById(catalog, opId)?.name ?? opId}
+              </span>
+            ))}
+            {offMapManifest.transportIds.map((trpId) => (
+              <span key={trpId} class="sp-pill">
+                {catalog.transports.find((t) => t.id === trpId)?.name ?? trpId}
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
       <div class="sp-deploy-footer">
         {onReviewGear && commitState.canCommit && (
           <span class="sp-muted">Both options lock in placements.</span>
         )}
         <div class="sp-deploy-actions">
           {onReviewGear && (
-            <button type="button" onClick={onReviewGear} disabled={!commitState.canCommit || !editable}
-              title="Confirm placements, then assign starting gear">
+            <button
+              type="button"
+              aria-disabled={!commitState.canCommit || !editable ? "true" : undefined}
+              onClick={() => {
+                if (!commitState.canCommit || !editable) return;
+                onReviewGear();
+              }}
+              title="Confirm placements, then assign starting gear"
+            >
               Assign gear
             </button>
           )}
@@ -370,14 +408,31 @@ export function DeploymentPanel({
             class="sp-btn-primary"
             data-role={observed.viewerRole}
             data-testid="deployment-confirm-btn"
-            disabled={!commitState.canCommit || !editable}
-            onClick={onCommit}
+            aria-disabled={!commitState.canCommit || !editable ? "true" : undefined}
+            aria-describedby={
+              !commitState.canCommit && commitState.disabledReason !== null
+                ? "deployment-disabled-reason"
+                : undefined
+            }
+            onClick={() => {
+              if (!commitState.canCommit || !editable) return;
+              onCommit();
+            }}
           >
-            {roster.entersFromSpace ? "Confirm Orbital Staging" : "Confirm Deployment"}
+            {hasPersonalOffMapManifest
+              ? "Confirm Personal Manifest"
+              : roster.entersFromSpace
+                ? "Confirm Orbital Staging"
+                : "Confirm Deployment"}
           </button>
         </div>
         {!commitState.canCommit && commitState.disabledReason !== null && (
-          <div class="sp-muted" style="font-size:11px;" data-testid="deployment-disabled-reason">
+          <div
+            id="deployment-disabled-reason"
+            class="sp-muted"
+            style="font-size:11px;"
+            data-testid="deployment-disabled-reason"
+          >
             {commitState.disabledReason}
           </div>
         )}

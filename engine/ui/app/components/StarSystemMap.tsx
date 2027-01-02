@@ -3,10 +3,12 @@ import { useRef, useState } from "preact/hooks";
 import type { ObservedState, PublicCatalog, Role, VisiblePrompt } from "../../../core/client.js";
 import type { EnvironDef, PlanetDef } from "../../../core/campaign.js";
 import type { ObservedEnviron, ObservedPlanet } from "../../../core/projection/types.js";
+import { resolveEffectiveMissionMinLetters } from "../../../rules/queries/tables.js";
 import {
   DeploymentBanner, type DeploymentBoard, locationTarget, StagedPieces,
 } from "./DeploymentTargets.js";
-import { deploymentMapState } from "../../view-model/deployment.js";
+import { deploymentMapState, provinceObservation } from "../../view-model/deployment.js";
+import type { LocationKey } from "../../view-model/list-view.js";
 import { formatLoyaltyLevel } from "../../view-model/odds-card.js";
 import {
   buildEnvironTooltip,
@@ -28,6 +30,8 @@ export interface StarSystemMapProps {
   readonly selectedPlanetId: string;
   readonly selectedEnvironId: string;
   readonly onSelectEnviron: (planetId: string, environId: string) => void;
+  readonly selectedLocation?: LocationKey | null;
+  readonly onSelectLocation?: (location: LocationKey) => void;
   readonly assetMap?: Readonly<Record<string, string>>;
   readonly tooltipsEnabled?: boolean;
   readonly activePrompt?: VisiblePrompt | null;
@@ -296,12 +300,45 @@ function LoyaltyPipBar({ loyalty, locked }: { readonly loyalty: number | null; r
   );
 }
 
+export const MAP_ZOOM_MIN = 50;
+export const MAP_ZOOM_MAX = 250;
+const MAP_PAN_STEP = 48;
+
+export function ascendLocationKey(
+  location: LocationKey | null | undefined,
+  catalog: PublicCatalog,
+): LocationKey | null {
+  if (!location) return null;
+  switch (location.kind) {
+    case "environ": {
+      const planet = catalog.systems
+        .flatMap((s) => s.planets)
+        .find((p) => p.environs.some((e) => e.id === location.environId));
+      return planet ? { kind: "planet", planetId: planet.id } : null;
+    }
+    case "orbit":
+      return { kind: "planet", planetId: location.planetId };
+    case "planet": {
+      const sys = catalog.systems.find((s) => s.planets.some((p) => p.id === location.planetId));
+      return sys ? { kind: "system", systemId: sys.id } : null;
+    }
+    case "lane":
+      return { kind: "system", systemId: location.fromSystemId };
+    case "drift":
+    case "off_map":
+    case "system":
+      return null;
+  }
+}
+
 export function StarSystemMap({
   observed,
   catalog,
   selectedPlanetId,
   selectedEnvironId,
   onSelectEnviron,
+  selectedLocation = null,
+  onSelectLocation,
   assetMap = {},
   tooltipsEnabled = true,
   activePrompt = null,
@@ -313,6 +350,7 @@ export function StarSystemMap({
   const tooltipGroup = useRef<(() => void) | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [zoom, setZoom] = useState<number>(100);
+  const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
   const activeOrderEnvironId =
     typeof activePrompt?.context["environId"] === "string"
       ? activePrompt.context["environId"]
@@ -321,14 +359,74 @@ export function StarSystemMap({
     typeof activePrompt?.context["planetId"] === "string"
       ? activePrompt.context["planetId"]
       : null;
-  const system = catalog.systems[0];
+
   const planetDefById = new Map<string, PlanetDef>();
   const envDefById = new Map<string, EnvironDef>();
-  if (system !== undefined) {
-    for (const p of system.planets) {
+  const systemByPlanetId = new Map<string, (typeof catalog.systems)[number]>();
+  for (const sys of catalog.systems) {
+    for (const p of sys.planets) {
       planetDefById.set(p.id, p);
+      systemByPlanetId.set(p.id, sys);
       for (const e of p.environs) {
         envDefById.set(e.id, e);
+      }
+    }
+  }
+  const activeSystem =
+    systemByPlanetId.get(selectedPlanetId) ??
+    (selectedLocation?.kind === "system"
+      ? catalog.systems.find((s) => s.id === selectedLocation.systemId)
+      : undefined) ??
+    catalog.systems.find((s) => s.planets.length > 0);
+  const mapTitle =
+    catalog.systems.length > 1
+      ? (catalog.provinces?.[0]?.name ?? catalog.scenarioName)
+      : (activeSystem?.name ?? "Star System");
+  const province = provinceObservation(observed);
+  const withheldCount = province.withheldUnits?.length ?? 0;
+  const orbitsByPlanetId = province.orbits ?? {};
+  const driftEntries = Object.entries(province.driftStacks ?? {});
+  const diceMode =
+    catalog.ruleset.variantFlags.actionResolutionMode === "dice_table" ||
+    catalog.ruleset.variantFlags.diceBasedMissionResolution === true;
+
+  function panBy(dx: number, dy: number) {
+    setPan((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+  }
+
+  function resetCamera() {
+    setZoom(100);
+    setPan({ x: 0, y: 0 });
+  }
+
+  function handleMapKeyDown(e: KeyboardEvent) {
+    if (e.shiftKey && e.key === "ArrowUp") {
+      e.preventDefault();
+      panBy(0, MAP_PAN_STEP);
+    } else if (e.shiftKey && e.key === "ArrowDown") {
+      e.preventDefault();
+      panBy(0, -MAP_PAN_STEP);
+    } else if (e.shiftKey && e.key === "ArrowLeft") {
+      e.preventDefault();
+      panBy(MAP_PAN_STEP, 0);
+    } else if (e.shiftKey && e.key === "ArrowRight") {
+      e.preventDefault();
+      panBy(-MAP_PAN_STEP, 0);
+    } else if (e.key === "Escape" && !e.defaultPrevented) {
+      const currentLoc: LocationKey | null =
+        selectedLocation ??
+        (selectedEnvironId
+          ? { kind: "environ", environId: selectedEnvironId }
+          : selectedPlanetId
+            ? { kind: "planet", planetId: selectedPlanetId }
+            : null);
+      const parentLoc = ascendLocationKey(currentLoc, catalog);
+      if (parentLoc && onSelectLocation) {
+        e.preventDefault();
+        onSelectLocation(parentLoc);
+      } else if (zoom !== 100 || pan.x !== 0 || pan.y !== 0) {
+        e.preventDefault();
+        resetCamera();
       }
     }
   }
@@ -339,6 +437,7 @@ export function StarSystemMap({
       if (deployment.editable) deployment.onClickEnvironForDeploy(planetId, environId);
     } else {
       onSelectEnviron(planetId, environId);
+      onSelectLocation?.({ kind: "environ", environId });
     }
   }
 
@@ -351,19 +450,64 @@ export function StarSystemMap({
   return (
     <section
       class={`sp-map-wrapper${highlightTarget ? " sp-tutorial-spot" : ""}`}
-      aria-label="Star System Orbital Map"
+      aria-label={catalog.systems.length > 1 ? "Province Star Map" : "Star System Orbital Map"}
+      onKeyDown={handleMapKeyDown}
     >
       <div class="sp-map-toolbar">
         <div class="sp-map-heading">
-          <strong title={system?.description}>{system?.name ?? "Star System"}</strong>
+          <strong title={activeSystem?.description}>{mapTitle}</strong>
           <span>{catalog.scenarioName}</span>
+          {withheldCount > 0 && (
+            <button
+              type="button"
+              class="sp-pill sp-withheld-badge"
+              data-testid="withheld-units-badge"
+              aria-pressed={selectedLocation?.kind === "off_map"}
+              onClick={() => onSelectLocation?.({ kind: "off_map", role: observed.viewerRole })}
+            >
+              {`Withheld ×${withheldCount}`}
+            </button>
+          )}
         </div>
-        <div class="sp-map-zoom-controls" aria-label="Map zoom controls">
+        <div class="sp-map-zoom-controls" aria-label="Map zoom and pan controls">
+          <button
+            type="button"
+            class="sp-btn-xs"
+            aria-label="Pan up"
+            onClick={() => panBy(0, MAP_PAN_STEP)}
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            class="sp-btn-xs"
+            aria-label="Pan down"
+            onClick={() => panBy(0, -MAP_PAN_STEP)}
+          >
+            ↓
+          </button>
+          <button
+            type="button"
+            class="sp-btn-xs"
+            aria-label="Pan left"
+            onClick={() => panBy(MAP_PAN_STEP, 0)}
+          >
+            ←
+          </button>
+          <button
+            type="button"
+            class="sp-btn-xs"
+            aria-label="Pan right"
+            onClick={() => panBy(-MAP_PAN_STEP, 0)}
+          >
+            →
+          </button>
           <button
             type="button"
             class="sp-btn-xs"
             aria-label="Zoom out"
-            onClick={() => setZoom((z) => Math.max(70, z - 15))} disabled={zoom <= 70}
+            onClick={() => setZoom((z) => Math.max(MAP_ZOOM_MIN, z - 25))}
+            disabled={zoom <= MAP_ZOOM_MIN}
           >
             −
           </button>
@@ -374,7 +518,8 @@ export function StarSystemMap({
             type="button"
             class="sp-btn-xs"
             aria-label="Zoom in"
-            onClick={() => setZoom((z) => Math.min(130, z + 15))} disabled={zoom >= 130}
+            onClick={() => setZoom((z) => Math.min(MAP_ZOOM_MAX, z + 25))}
+            disabled={zoom >= MAP_ZOOM_MAX}
           >
             +
           </button>
@@ -382,7 +527,7 @@ export function StarSystemMap({
             type="button"
             class="sp-btn-xs"
             aria-label="Reset zoom"
-            onClick={() => setZoom(100)}
+            onClick={resetCamera}
           >
             Fit
           </button>
@@ -391,9 +536,73 @@ export function StarSystemMap({
 
       {deployment?.active && <DeploymentBanner board={deployment} />}
 
+      {catalog.systems.length > 1 && (
+        <nav class="sp-chip-row sp-system-strip" aria-label="Star Systems and Jump Lanes">
+          {catalog.systems.map((sys) => (
+            <button
+              key={sys.id}
+              type="button"
+              class={`sp-btn-xs${selectedLocation?.kind === "system" && selectedLocation.systemId === sys.id ? " sp-btn-active" : ""}`}
+              aria-pressed={selectedLocation?.kind === "system" && selectedLocation.systemId === sys.id}
+              onClick={() => {
+                onSelectLocation?.({ kind: "system", systemId: sys.id });
+                const firstPlanet = sys.planets[0];
+                const firstEnv = firstPlanet?.environs[0];
+                if (firstPlanet && firstEnv) onSelectEnviron(firstPlanet.id, firstEnv.id);
+              }}
+            >
+              {sys.name}
+            </button>
+          ))}
+          {catalog.systems.flatMap((sys) =>
+            (sys.spaceRoutes ?? []).map((route) => {
+              const selected =
+                selectedLocation?.kind === "lane" &&
+                selectedLocation.fromSystemId === sys.id &&
+                selectedLocation.toSystemId === route.toSystemId;
+              return (
+                <button
+                  key={`${sys.id}-${route.toSystemId}`}
+                  type="button"
+                  class={`sp-btn-xs${selected ? " sp-btn-active" : ""}`}
+                  aria-pressed={selected}
+                  onClick={() =>
+                    onSelectLocation?.({
+                      kind: "lane",
+                      fromSystemId: sys.id,
+                      toSystemId: route.toSystemId,
+                    })
+                  }
+                >
+                  {`${sys.name} → ${catalog.systems.find((s) => s.id === route.toSystemId)?.name ?? route.toSystemId}`}
+                </button>
+              );
+            }),
+          )}
+          {driftEntries.map(([key, stack]) => {
+            const driftId = stack.id ?? key;
+            const selected = selectedLocation?.kind === "drift" && selectedLocation.driftId === driftId;
+            return (
+              <button
+                key={driftId}
+                type="button"
+                class={`sp-btn-xs${selected ? " sp-btn-active" : ""}`}
+                aria-pressed={selected}
+                onClick={() => onSelectLocation?.({ kind: "drift", driftId })}
+              >
+                {`Drift · ${driftId}`}
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
       <div
         class="sp-map-stage"
-        style={{ "--map-zoom": zoom / 100 }}
+        style={{
+          "--map-zoom": zoom / 100,
+          ...(pan.x !== 0 || pan.y !== 0 ? { transform: `translate(${pan.x}px, ${pan.y}px)` } : {}),
+        }}
       >
         {(deploymentMapState(observed, deployment?.roster).planets ?? []).map((planet, planetIndex) => {
           const planetDef = planetDefById.get(planet.id);
@@ -496,6 +705,19 @@ export function StarSystemMap({
               <div class="sp-loyalty-line">
                 <span>{loyaltyLocked ? "Loyalty locked" : formatLoyaltyLevel(planet.loyalty)}</span>
                 <LoyaltyPipBar loyalty={planet.loyalty} locked={loyaltyLocked} />
+                {orbitsByPlanetId[planet.id] &&
+                  (orbitsByPlanetId[planet.id]!.military.length > 0 ||
+                    orbitsByPlanetId[planet.id]!.operatives.length > 0 ||
+                    (orbitsByPlanetId[planet.id]!.missionGroups?.length ?? 0) > 0) && (
+                    <button
+                      type="button"
+                      class={`sp-btn-xs${selectedLocation?.kind === "orbit" && selectedLocation.planetId === planet.id ? " sp-btn-active" : ""}`}
+                      aria-pressed={selectedLocation?.kind === "orbit" && selectedLocation.planetId === planet.id}
+                      onClick={() => onSelectLocation?.({ kind: "orbit", planetId: planet.id })}
+                    >
+                      {`Orbit · ${orbitsByPlanetId[planet.id]!.military.length}M / ${orbitsByPlanetId[planet.id]!.operatives.length}OP`}
+                    </button>
+                  )}
               </div>
 
               <div
@@ -638,14 +860,18 @@ export function StarSystemMap({
                             )}
                             {activeMissions.map((group) => {
                               const mDef = catalog.missions.find(m => m.code === group.missionCode && m.role === group.role);
+                              const requiredLetters = mDef
+                                ? resolveEffectiveMissionMinLetters(mDef, planet.loyalty)
+                                : 1;
+                              const modeLabel = diceMode ? "dice" : "letters";
                               return (
                                 <span
                                   key={group.id}
                                   class="sp-mission-badge"
                                   data-role={group.role}
-                                  title={`${mDef?.name ?? group.missionCode}: ${group.accumulatedLetters}/${mDef?.minLetters ?? 1} letters`}
+                                  title={`${mDef?.name ?? group.missionCode}: ${group.accumulatedLetters}/${requiredLetters} ${modeLabel}`}
                                 >
-                                  {`${group.missionCode} ${group.accumulatedLetters}/${mDef?.minLetters ?? 1}`}
+                                  {`${group.missionCode} ${group.accumulatedLetters}/${requiredLetters}`}
                                 </span>
                               );
                             })}

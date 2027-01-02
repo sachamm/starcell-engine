@@ -1,5 +1,5 @@
 import type { Role } from "../../../core/client.js";
-import type { OddsCardModel } from "../../view-model/odds-card.js";
+import type { OddsCardModel, OutcomeBarSegment } from "../../view-model/odds-card.js";
 
 export interface OddsCardProps {
   readonly model: OddsCardModel;
@@ -7,6 +7,34 @@ export interface OddsCardProps {
   readonly onCommit?: () => void;
   readonly controlPlanetName?: string | undefined;
   readonly hideCommitButton?: boolean;
+}
+
+type AnySegment = OddsCardModel["outcomeBar"]["segments"][number];
+
+export function isSegmentZero(seg: AnySegment): boolean {
+  if ("isZero" in seg && typeof seg.isZero === "boolean") {
+    return seg.isZero;
+  }
+  const exactNum = (seg as Partial<OutcomeBarSegment>).exactNumerator;
+  if (exactNum !== undefined) return exactNum === "0";
+  return seg.percentage === 0;
+}
+
+export function shouldShowSegmentFraction(seg: AnySegment): boolean {
+  return !isSegmentZero(seg) && Boolean(seg.fractionText);
+}
+
+export function computeBarSegmentWidths(segments: readonly AnySegment[]): {
+  readonly cumulative: boolean;
+  readonly widths: readonly number[];
+} {
+  const raw = segments.map((s) => Math.max(0, Math.min(100, s.percentage)));
+  const total = raw.reduce((sum, v) => sum + v, 0);
+  if (total > 100 && segments.length > 1) {
+    // Cumulative multi-tier probabilities: render separate labeled bars so no single bar exceeds 100%.
+    return { cumulative: true, widths: raw };
+  }
+  return { cumulative: false, widths: raw };
 }
 
 export function OddsCard({
@@ -27,6 +55,8 @@ export function OddsCard({
           lower.startsWith(prefix) && lower.includes("%") && lower.includes("("));
       })
     : model.consequences;
+  const barLayout = computeBarSegmentWidths(outcomeBar.segments);
+
   return (
     <section class="sp-odds-card" aria-label="Order forecast">
       {incomplete && (
@@ -52,30 +82,46 @@ export function OddsCard({
           )}
           {outcomeBar.segments.length > 0 && (
             <div>
-              <div class="sp-odds-bar-track" aria-hidden="true">
-                {outcomeBar.segments.map((seg) => (
-                  <div
-                    key={seg.label}
-                    class={`sp-odds-bar-seg-${seg.tone}`}
-                    style={{ width: Math.max(0, seg.percentage) + "%" }}
-                  />
-                ))}
-              </div>
+              {!barLayout.cumulative ? (
+                <div class="sp-odds-bar-track" aria-hidden="true">
+                  {outcomeBar.segments.map((seg, idx) => (
+                    <div
+                      key={seg.label}
+                      class={`sp-odds-bar-seg-${seg.tone}`}
+                      style={{ width: `${barLayout.widths[idx] ?? 0}%` }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div class="sp-odds-cumulative-bars" aria-hidden="true">
+                  {outcomeBar.segments.map((seg, idx) => (
+                    <div key={seg.label} class="sp-odds-bar-track">
+                      <div
+                        class={`sp-odds-bar-seg-${seg.tone}`}
+                        style={{ width: `${barLayout.widths[idx] ?? 0}%` }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
               <dl class="sp-orders-odds">
-                {outcomeBar.segments.map((seg) => (
-                  <div key={seg.label} data-zero={seg.percentage === 0}>
-                    <dt>
-                      <i class={`sp-odds-bar-seg-${seg.tone}`} />
-                      {seg.label}
-                    </dt>
-                    <dd>
-                      {seg.percentage}%
-                      {seg.percentage > 0 && seg.fractionText && (
-                        <> <span class="sp-muted">({seg.fractionText})</span></>
-                      )}
-                    </dd>
-                  </div>
-                ))}
+                {outcomeBar.segments.map((seg) => {
+                  const zero = isSegmentZero(seg);
+                  return (
+                    <div key={seg.label} data-zero={zero}>
+                      <dt>
+                        <i class={`sp-odds-bar-seg-${seg.tone}`} />
+                        {seg.label}
+                      </dt>
+                      <dd>
+                        {seg.percentage}%
+                        {shouldShowSegmentFraction(seg) && (
+                          <> <span class="sp-muted">({seg.fractionText})</span></>
+                        )}
+                      </dd>
+                    </div>
+                  );
+                })}
               </dl>
             </div>
           )}
@@ -114,14 +160,24 @@ export function OddsCard({
       {!hideCommitButton && onCommit !== undefined && (
         <div class="sp-orders-commit">
           {!commitAction.enabled && commitAction.disabledReason && (
-            <p class="sp-muted sp-commit-hint">{commitAction.disabledReason}</p>
+            <p class="sp-muted sp-commit-hint" id="sp-odds-commit-reason">
+              {commitAction.disabledReason}
+            </p>
           )}
           <button
             type="button"
             class="sp-btn-primary"
             data-role={viewerRole}
-            disabled={!commitAction.enabled}
-            onClick={onCommit}
+            aria-disabled={!commitAction.enabled ? "true" : undefined}
+            aria-describedby={
+              !commitAction.enabled && commitAction.disabledReason
+                ? "sp-odds-commit-reason"
+                : undefined
+            }
+            onClick={() => {
+              if (!commitAction.enabled) return;
+              onCommit();
+            }}
           >
             {commitAction.label}
           </button>

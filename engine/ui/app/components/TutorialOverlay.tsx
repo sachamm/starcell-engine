@@ -11,6 +11,7 @@ export interface TutorialOverlayProps {
   readonly observed: ObservedState | null;
   readonly activePrompt: VisiblePrompt | null;
   readonly catalog: PublicCatalog | null;
+  readonly announcementVerbosity?: "minimal" | "standard" | "verbose";
   readonly onPrev: () => void;
   readonly onNext: () => void;
   readonly onToggleMinimize: () => void;
@@ -27,6 +28,7 @@ export function TutorialOverlay({
   observed,
   activePrompt,
   catalog,
+  announcementVerbosity = "standard",
   onPrev,
   onNext,
   onToggleMinimize,
@@ -107,7 +109,11 @@ export function TutorialOverlay({
         ))}
       </div>
 
-      <div class="sp-tutorial-livehint" aria-live="polite">
+      <div
+        class="sp-tutorial-livehint"
+        aria-live={announcementVerbosity === "minimal" ? "off" : "polite"}
+        aria-atomic={announcementVerbosity === "verbose" ? "true" : undefined}
+      >
         <strong>{recap ? "Finish Tutorial" : "Right now"} · </strong>
         {recap ? (observed?.phase === "game_over" ? "Review the examples below, then finish to record completion."
           : "Finish to play on your own, or keep playing with guidance.") : liveHint}
