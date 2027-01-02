@@ -22,6 +22,7 @@ import { activatePossessionMode, canActivatePossessionMode, resetPossessionPhase
 import { expireProvinceTreasury, recordProvinceEntryDeparture } from "./economy.js";
 import { advanceProvincePhase, resolveEndOfInsurgentPlayerTurn } from "./fsm.js";
 import type { ProvinceBoard } from "./types.js";
+import { evaluateProvinceVictory } from "../victory.js";
 import { evaluateVictoryConditionAst, scoreVictoryConditionAst, scoreVictoryConditionAstContributions, type VictorySnapshot } from "./victory.js";
 
 type Result = ReturnType<PhaseDriver["advance"]>;
@@ -316,6 +317,47 @@ function victory(state: GameState, context: RuleContext): Result | undefined {
     step: { kind: "terminal", outcome } };
 }
 
+export function checkImmediateProvinceVictory(state: GameState, context: RuleContext): Result | null {
+  const board = state.board;
+  if (!board?.province) return null;
+  const { strategicStage, phase } = board.province.clock;
+  if (
+    state.phase === "game_over" ||
+    phase === "game_over" ||
+    strategicStage === "setup" ||
+    strategicStage === "control_checkpoint" ||
+    strategicStage === "game_over"
+  ) {
+    return null;
+  }
+  const scenario = context.campaign.scenarios?.find(s => s.id === state.scenarioId);
+  if (!scenario?.victoryConditionAst) return null;
+  const outcome = evaluateProvinceVictory(state, context, "immediate");
+  if (!outcome) return null;
+  const provinceBoard = board as ProvinceBoard;
+  return {
+    state: {
+      ...sync(state, {
+        ...provinceBoard,
+        outcome,
+        province: {
+          ...provinceBoard.province,
+          clock: {
+            ...provinceBoard.province.clock,
+            phase: "game_over",
+            strategicStage: "game_over",
+            interruptStack: [],
+          },
+        },
+      }),
+      frameStack: [],
+      activeDecisionWindow: null,
+      pendingDecisions: [],
+    },
+    step: { kind: "terminal", outcome },
+  };
+}
+
 // The clock is the persisted continuation. A returning cascade has already run cleanup.
 export const handleProvinceControlCheckpointFrame: FrameHandler<"province_control_checkpoint"> =
   (state, frame, { context }, input) => {
@@ -468,6 +510,8 @@ export const provincePhaseDriver: PhaseDriver = {
         return frame("province_control_checkpoint");
       if (phase === "game_over") return { state, step: board.outcome ? { kind: "terminal", outcome: board.outcome } :
         { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      const immediateBefore = checkImmediateProvinceVictory(state, context);
+      if (immediateBefore) return immediateBefore;
       if ((board as MaintenanceBoard).province.pendingSovereignGrant) return frame("province_sovereign_grant");
       if (province.pendingDominoQueue?.length) return frame("province_domino_cascade");
       switch (phase) {
@@ -480,7 +524,13 @@ export const provincePhaseDriver: PhaseDriver = {
           break;
         case "active_healing": {
           const result = healing(state, context, input);
-          if ("step" in result) return result;
+          if ("step" in result) {
+            if (result.step.kind !== "fault" && result.step.kind !== "terminal") {
+              const immediate = checkImmediateProvinceVictory(result.state, context);
+              if (immediate) return immediate;
+            }
+            return result;
+          }
           state = result;
           break;
         }
@@ -594,7 +644,13 @@ export const provincePhaseDriver: PhaseDriver = {
         case "active_missions": {
           if ((!input || input.kind === "enter") && provinceRepairOptions(board, context).length) return frame("province_repair_window");
           const result = missions(state, services, input);
-          if ("step" in result) return result;
+          if ("step" in result) {
+            if (result.step.kind !== "fault" && result.step.kind !== "terminal") {
+              const immediate = checkImmediateProvinceVictory(result.state, context);
+              if (immediate) return immediate;
+            }
+            return result;
+          }
           state = result;
           break;
         }
@@ -615,6 +671,8 @@ export const provincePhaseDriver: PhaseDriver = {
       }
       const next = state.board as ProvinceBoard;
       state = latchProvinceCourierInterruption(sync(state, { ...next, province: advanceProvincePhase(next.province) }));
+      const immediateAfter = checkImmediateProvinceVictory(state, context);
+      if (immediateAfter) return immediateAfter;
       input = undefined;
     }
     return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };

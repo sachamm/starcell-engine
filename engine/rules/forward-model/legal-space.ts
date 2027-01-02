@@ -12,7 +12,7 @@ import type { ObservedPlanetV2, ObservedEnvironV2 } from "../../core/observation
 import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
 import { canRepairBase } from "./control.js";
-import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
+import { resolveEffectiveUnitTemplate, templateSupportsEnvironType, unitCanOccupySurface } from "../../core/unit-resolve.js";
 import { ALL_DECISION_KINDS, TIER2_DECISION_KINDS } from "../../core/decisions.js";
 import type { ObservedState } from "../../core/client.js";
 import { evaluateObservedCondition as observedCondition } from "../../core/observed-conditions.js";
@@ -1539,29 +1539,341 @@ function provincePrompt(obs: ObservedStateV2, rules: PublicRules, prompt: Active
         if (kind !== "combat.declare" || ctx["stage"] === "determined_assault")
           for (const declare of [false, true]) yield { declare, ...(battleId !== undefined && { battleId }) };
         break;
-      case "province.deployReinforcements":
-        for (const deploymentKind of ["staged_purchase", "scheduled_reinforcement", "personal_off_map_manifest"]) {
+      case "province.deployReinforcements": {
+        const deploymentKinds = typeof ctx["deploymentKind"] === "string"
+          ? [ctx["deploymentKind"]]
+          : ["staged_purchase", "scheduled_reinforcement", "personal_off_map_manifest"];
+        const instanceExtra = typeof ctx["instanceId"] === "string" ? { instanceId: ctx["instanceId"] } : {};
+        const pool = units.length ? units : obs.setupPool?.map(u => u.id) ?? [];
+        const stagedById = new Map(obs.setupPool?.map(u => [u.id, u]));
+        const templatesById = new Map(catalog.units.map(t => [t.id, resolveEffectiveUnitTemplate(t, "province")]));
+        const setupStage = obs.phase.startsWith("setup");
+        const obsPlanetsById = new Map(obs.planets.map(p => [p.id, p]));
+        const catalogPlanets = catalog.systems.flatMap(s => s.planets.map(p => ({ system: s, planet: p })));
+        const envInfoById = new Map<string, {
+          readonly planetId: string;
+          readonly environType: string;
+          readonly resourceStarred: boolean;
+          readonly freeSlots: number;
+          readonly hqEligible: boolean;
+          readonly hasHegemonyMilitary: boolean;
+        }>();
+        const homes = new Set(Object.values(catalog.populationHomeworlds ?? {}).flat());
+        for (const { system, planet } of catalogPlanets) {
+          const obsP = obsPlanetsById.get(planet.id);
+          for (const e of planet.environs) {
+            const obsE = obsP?.environs.find(x => x.id === e.id);
+            let usedSlots = 0;
+            let hasHegemonyMilitary = false;
+            for (const m of obsE?.military ?? []) {
+              if (m.role === "hegemony") hasHegemonyMilitary = true;
+              if (m.role !== role) continue;
+              if (m.kind === "revealed_unit") {
+                const t = templatesById.get(m.templateId);
+                if (t?.unitClass !== "specialist_ambush") usedSlots += 1;
+              } else {
+                usedSlots += m.count;
+              }
+            }
+            const hqEligible = !system.hqForbidden && !homes.has(planet.id) && e.isHqEligible !== false;
+            envInfoById.set(e.id, {
+              planetId: planet.id,
+              environType: e.environType,
+              resourceStarred: !!e.resourceStarred,
+              freeSlots: Math.max(0, e.size - usedSlots),
+              hqEligible,
+              hasHegemonyMilitary,
+            });
+          }
+        }
+        const hqReserveCandidates: (string | null)[] =
+          setupStage && role === "hegemony" && rules.ruleset.hqMode !== "disabled"
+            ? [...envInfoById.entries()]
+                .filter(([, info]) => info.hqEligible && !info.hasHegemonyMilitary)
+                .map(([envId]) => envId)
+            : [null];
+
+        const destinations: Draft[] = obs.planets.flatMap(p => [
+          ...p.environs.map(e => ({ kind: "environ", environId: e.id })),
+          { kind: "orbit", planetId: p.id },
+        ]);
+        if (role === "insurgent") {
+          const routes = [
+            ...catalog.systems.flatMap(s => s.offMapEntryRoutes ?? []),
+            ...catalog.entrySystems?.flatMap(s => s.routes) ?? [],
+          ];
+          for (const entry of routes) {
+            if (entry.role && entry.role !== role) continue;
+            for (const s of catalog.systems) {
+              if (!findShortestSpaceRoute(catalog.systems, entry.entrySystemId, s.id).reachable) continue;
+              for (const p of s.planets) {
+                destinations.push({
+                  kind: "off_map_entry",
+                  entryRouteId: entry.routeId,
+                  entrySystemId: entry.entrySystemId,
+                  targetSystemId: s.id,
+                  targetPlanetId: p.id,
+                  destination: { kind: "orbit", planetId: p.id },
+                });
+              }
+            }
+          }
+        }
+        const insurgentHasControlled = obs.planets.some(
+          v => v.controlState === "insurgent_controlled" || v.controlState === "rebellion",
+        );
+        const planetAllowedForOnMap = (planetId: string): boolean => {
+          const obsP = obsPlanetsById.get(planetId);
+          const entry = catalogPlanets.find(x => x.planet.id === planetId);
+          if (!obsP || !entry) return true;
+          if (setupStage) {
+            return obsP.controlState === `${role}_controlled` ||
+              (role === "insurgent" && obsP.controlState === "rebellion") ||
+              (role === "insurgent" && !insurgentHasControlled &&
+                catalog.provinceSetup?.insurgentZeroControlledStartPolicy === "designated_planets" &&
+                (catalog.provinceSetup.startingInsurgentDeploymentPlanetIds?.includes(planetId) ?? false));
+          }
+          return obsP.actualController === role && (
+            !!entry.planet.isProvincialCapital ||
+            !!entry.planet.isCentralGovernmentSeat ||
+            !!catalog.provinces?.some(pr => pr.capitalPlanetId === planetId)
+          );
+        };
+        const unitTemplate = (uid: string) => templatesById.get(stagedById.get(uid)?.templateId ?? "");
+        const unitAffinity = (uid: string) => stagedById.get(uid)?.environAffinity ?? unitTemplate(uid)?.environAffinity;
+        const unitIsSpecialist = (uid: string) => unitTemplate(uid)?.unitClass === "specialist_ambush";
+        const isStarredTemplate = (t: ReturnType<typeof resolveEffectiveUnitTemplate>) =>
+          t.spaceCombat === 3 && (t.environCombat === 2 || t.environCombat === 4);
+        const unitCanUseDest = (uid: string, dest: Draft, deploymentKind: string): boolean => {
+          const t = unitTemplate(uid);
+          if (dest["kind"] === "off_map_entry") {
+            if (role !== "insurgent" || (setupStage && catalog.provinceSetup?.insurgentStartsOffMap === false)) return false;
+            if (!t) return true;
+            return (t.mobile && t.spaceCapable) || (!t.mobile && t.environCombat === 1 && t.spaceCombat === 0);
+          }
+          const orbit = dest["kind"] === "orbit";
+          if (orbit && catalog.ruleset.purchaseDeploymentMode === "surface_only") return false;
+          const planetId = orbit ? String(dest["planetId"]) : envInfoById.get(String(dest["environId"]))?.planetId;
+          if (!planetId || !planetAllowedForOnMap(planetId)) return false;
+          if (!orbit) {
+            const info = envInfoById.get(String(dest["environId"]));
+            if (!info) return false;
+            if (!unitIsSpecialist(uid) && info.freeSlots <= 0) return false;
+          }
+          if (!t) return true;
+          if (t.role !== role) return false;
+          const affinity = unitAffinity(uid);
+          const needsStar = setupStage && role === "insurgent" && deploymentKind === "staged_purchase" &&
+            ctx["isFixedStartingBatch"] !== true && isStarredTemplate(t);
+          if (orbit) {
+            if (!t.mobile || !t.spaceCapable) return false;
+            if (!needsStar) return true;
+            const entry = catalogPlanets.find(x => x.planet.id === planetId);
+            return !!entry?.planet.environs.some(e =>
+              e.resourceStarred && (!affinity || affinity === e.environType) && templateSupportsEnvironType(t, e.environType));
+          }
+          if (!unitCanOccupySurface(t)) return false;
+          const info = envInfoById.get(String(dest["environId"]))!;
+          return (!needsStar || info.resourceStarred) &&
+            (!affinity || affinity === info.environType) &&
+            templateSupportsEnvironType(t, info.environType as Parameters<typeof templateSupportsEnvironType>[1]);
+        };
+
+        const buildGroupedPlacements = (
+          unitIds: readonly string[],
+          assignedDestIdx: readonly number[],
+          destList: readonly Draft[],
+        ): Draft[] | null => {
+          const byDest = new Map<number, string[]>();
+          for (let i = 0; i < unitIds.length; i++) {
+            const dIdx = assignedDestIdx[i]!;
+            const group = byDest.get(dIdx);
+            if (group) group.push(unitIds[i]!);
+            else byDest.set(dIdx, [unitIds[i]!]);
+          }
+          const placements: Draft[] = [];
+          for (const [dIdx, groupIds] of byDest.entries()) {
+            const baseDest = destList[dIdx]!;
+            if (baseDest["kind"] !== "off_map_entry") {
+              placements.push({ unitIds: groupIds, destination: baseDest });
+              continue;
+            }
+            const carriers: { id: string; cap: number }[] = [];
+            const cargo: string[] = [];
+            for (const uid of groupIds) {
+              const t = unitTemplate(uid);
+              if (!t || (t.mobile && t.spaceCapable)) {
+                const cap = !t ? 1
+                  : (!t.mobile || !t.spaceCapable || t.unitClass === "specialist_ambush" || t.environCombat < 1) ? 0
+                  : (catalog.ruleset.corrections.cargoCapacityPolicy === "template_capacity" ? t.transportCapacity ?? 0 : 1);
+                carriers.push({ id: uid, cap });
+              } else if (!t.mobile && t.environCombat === 1 && t.spaceCombat === 0) {
+                cargo.push(uid);
+              } else {
+                return null;
+              }
+            }
+            if (!carriers.length) return null;
+            if (!cargo.length) {
+              placements.push({ unitIds: groupIds, destination: baseDest });
+              continue;
+            }
+            const cargoAssignments: { carrierUnitId: string; groundUnitId: string }[] = [];
+            let cIdx = 0;
+            for (const gid of cargo) {
+              while (cIdx < carriers.length && carriers[cIdx]!.cap <= 0) cIdx++;
+              if (cIdx >= carriers.length) return null;
+              cargoAssignments.push({ carrierUnitId: carriers[cIdx]!.id, groundUnitId: gid });
+              carriers[cIdx]!.cap -= 1;
+            }
+            placements.push({
+              unitIds: groupIds,
+              destination: { ...baseDest, cargoAssignments },
+            });
+          }
+          return placements;
+        };
+
+        const required = typeof ctx["queuedReinforcementCount"] === "number" ? ctx["queuedReinforcementCount"] : undefined;
+        for (const deploymentKind of deploymentKinds) {
           if (deploymentKind === "personal_off_map_manifest") {
-            yield { role, deploymentKind, placements: [], personalEntryOrders: [] };
+            yield { role, deploymentKind, ...instanceExtra, placements: [], personalEntryOrders: [] };
             continue;
           }
-          const pool = units.length ? units : obs.setupPool?.map(u => u.id) ?? [];
-          const destinations: Draft[] = obs.planets.flatMap(p => [
-            ...p.environs.map(e => ({ kind: "environ", environId: e.id })), { kind: "orbit", planetId: p.id }]);
-          if (role === "insurgent") {
-            const routes = [...catalog.systems.flatMap(s => s.offMapEntryRoutes ?? []),
-              ...catalog.entrySystems?.flatMap(s => s.routes) ?? []];
-            for (const entry of routes) for (const s of catalog.systems) for (const p of s.planets)
-              destinations.push({ kind: "off_map_entry", entryRouteId: entry.routeId, entrySystemId: entry.entrySystemId,
-                targetSystemId: s.id, targetPlanetId: p.id, destination: { kind: "orbit", planetId: p.id } });
-          }
-          const required = typeof ctx["queuedReinforcementCount"] === "number" ? ctx["queuedReinforcementCount"] : undefined;
           for (const unitIds of subsets(pool, rng, required ?? 1, required)) {
-            for (const destination of rotated(destinations, rng))
-              yield { role, deploymentKind, placements: [{ unitIds, destination }] };
+            let yieldedAny = false;
+            // 1. Single-destination placements (fast path, preserves existing ordering).
+            for (const destination of rotated(destinations, rng)) {
+              const built = buildGroupedPlacements(unitIds, unitIds.map(() => 0), [destination]);
+              if (!built) continue;
+              const draft = { role, deploymentKind, ...instanceExtra, placements: built };
+              if (valid(draft)) {
+                yieldedAny = true;
+                yield draft;
+              }
+            }
+            if (unitIds.length < 2) continue;
+
+            // 2. Multi-destination split placements with MRV backtracking + HQ-site reservation.
+            const candidateDestsByPos = unitIds.map(uid => {
+              const list: number[] = [];
+              for (let dIdx = 0; dIdx < destinations.length; dIdx++) {
+                if (unitCanUseDest(uid, destinations[dIdx]!, deploymentKind)) list.push(dIdx);
+              }
+              return list;
+            });
+            if (candidateDestsByPos.some(c => c.length === 0)) continue;
+
+            // Order positions by MRV (fewest legal destinations first), breaking ties by original pool index.
+            const order = unitIds.map((_, pos) => pos)
+              .sort((a, b) => candidateDestsByPos[a]!.length - candidateDestsByPos[b]!.length || a - b);
+
+            const emitSplit = function* (
+              reservedHqEnv: string | null,
+              maxSplits: number,
+              maxNodes: number,
+              splitRng?: AgentRng,
+            ): Generator<Draft> {
+              const assigned = new Array<number>(unitIds.length).fill(-1);
+              const usedSlots = new Map<string, number>();
+              let splitsYielded = 0;
+              let nodesVisited = 0;
+
+              function* backtrack(depth: number): Generator<Draft> {
+                if (splitsYielded >= maxSplits || nodesVisited >= maxNodes) return;
+                nodesVisited += 1;
+                if (depth === order.length) {
+                  if (new Set(assigned).size < 2) return;
+                  const placements = buildGroupedPlacements(unitIds, assigned, destinations);
+                  if (!placements) return;
+                  const draft = { role, deploymentKind, ...instanceExtra, placements };
+                  if (valid(draft)) {
+                    splitsYielded += 1;
+                    yieldedAny = true;
+                    yield draft;
+                  }
+                  return;
+                }
+                const pos = order[depth]!;
+                const uid = unitIds[pos]!;
+                const specialist = unitIsSpecialist(uid);
+                for (const dIdx of rotated(candidateDestsByPos[pos]!, splitRng)) {
+                  if (splitsYielded >= maxSplits || nodesVisited >= maxNodes) return;
+                  const dest = destinations[dIdx]!;
+                  if (dest["kind"] === "environ") {
+                    const envId = String(dest["environId"]);
+                    if (reservedHqEnv !== null && envId === reservedHqEnv) continue;
+                    if (!specialist) {
+                      const usedNow = usedSlots.get(envId) ?? 0;
+                      const free = envInfoById.get(envId)?.freeSlots ?? 0;
+                      if (usedNow >= free) continue;
+                      usedSlots.set(envId, usedNow + 1);
+                      assigned[pos] = dIdx;
+                      yield* backtrack(depth + 1);
+                      usedSlots.set(envId, usedNow);
+                      continue;
+                    }
+                  }
+                  assigned[pos] = dIdx;
+                  yield* backtrack(depth + 1);
+                }
+              }
+              yield* backtrack(0);
+            };
+
+            const reserves = hqReserveCandidates.length ? rotated(hqReserveCandidates, rng) : [null];
+            for (const reservedHqEnv of reserves) {
+              yield* emitSplit(reservedHqEnv, 32, 256, rng);
+              if (yieldedAny && rng) break;
+            }
+
+            // 3. Deterministic constructive fallback so mandatory multi-destination batches never yield empty.
+            if (!yieldedAny) {
+              for (const reservedHqEnv of (hqReserveCandidates.length ? hqReserveCandidates : [null])) {
+                const assigned = new Array<number>(unitIds.length).fill(-1);
+                const usedSlots = new Map<string, number>();
+                let ok = true;
+                for (const pos of order) {
+                  const uid = unitIds[pos]!;
+                  const specialist = unitIsSpecialist(uid);
+                  // id-sort-ok: candidateDestsByPos stores indices into manifest-ordered destinations.
+                  const chosen = candidateDestsByPos[pos]!.find(dIdx => {
+                    const dest = destinations[dIdx]!;
+                    if (dest["kind"] !== "environ") return true;
+                    const envId = String(dest["environId"]);
+                    if (reservedHqEnv !== null && envId === reservedHqEnv) return false;
+                    if (specialist) return true;
+                    return (usedSlots.get(envId) ?? 0) < (envInfoById.get(envId)?.freeSlots ?? 0);
+                  });
+                  if (chosen === undefined) { ok = false; break; }
+                  assigned[pos] = chosen;
+                  const dest = destinations[chosen]!;
+                  if (dest["kind"] === "environ" && !specialist) {
+                    const envId = String(dest["environId"]);
+                    usedSlots.set(envId, (usedSlots.get(envId) ?? 0) + 1);
+                  }
+                }
+                if (ok) {
+                  const placements = buildGroupedPlacements(unitIds, assigned, destinations);
+                  if (placements) {
+                    const draft = { role, deploymentKind, ...instanceExtra, placements };
+                    if (valid(draft)) {
+                      yieldedAny = true;
+                      yield draft;
+                      break;
+                    }
+                  }
+                }
+                if (!yieldedAny) {
+                  yield* emitSplit(reservedHqEnv, 1, 2048);
+                  if (yieldedAny) break;
+                }
+              }
+            }
           }
         }
         break;
+      }
     }
     if (rng) yield { pass: true };
   }

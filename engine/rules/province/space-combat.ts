@@ -6,6 +6,7 @@ import { computeActualController } from "../../core/projection/board.js";
 import { rollDieRouted } from "../../core/rng-adapter.js";
 import { evaluateOperativeTraits, type TraitParticipant } from "../../core/trait-resolve.js";
 import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
+import type { CampaignPack } from "../../core/campaign.js";
 import type { GameState, StarSystemBoardState, ProvinceStateSlice } from "../../core/state.js";
 import type { ProvinceOrbitalInterceptFrame, ProvinceSpaceCombatFrame, StepResult } from "../../core/frames.js";
 import type { DecisionKind } from "../../core/decisions.js";
@@ -23,6 +24,7 @@ import {
   MILITARY_CRT_COLUMNS,
   type MilitaryCrtColumnKey,
 } from "../tables/military-crt.js";
+import { recordProvinceUnitElimination } from "./economy.js";
 import type { SpaceOperativeLink, SpaceUnitState } from "./types.js";
 
 export interface InterceptionCommitmentResult {
@@ -931,25 +933,29 @@ function markLeader(board: StarSystemBoardState, id: string): StarSystemBoardSta
   return { ...board, province: { ...slice, sovereigns: { ...slice.sovereigns, [id]: actor } } };
 }
 
-function applyCasualties(board: StarSystemBoardState, planetId: PlanetId, participants: readonly SpaceUnitState[], dead: Set<string>) {
-  const units = { ...board.units };
-  const slice = board.province!;
-  const cargoByCarrier = { ...slice.cargoByCarrier };
-  const pool = { ...slice.economy?.poolRemainingByTemplate };
+function applyCasualties(
+  board: StarSystemBoardState,
+  campaign: CampaignPack,
+  planetId: PlanetId,
+  participants: readonly SpaceUnitState[],
+  dead: Set<string>,
+) {
+  let next = board;
+  const cargoByCarrier = { ...board.province!.cargoByCarrier };
   for (const id of dead) {
-    const u = units[id]!;
-    units[id] = { ...u, status: "eliminated", planetId: null, carrierUnitId: null, orbitalStackKind: null };
-    const count = pool[u.templateId];
-    if (count !== undefined) pool[u.templateId] = count + 1;
+    const u = next.units[id];
+    if (!u) continue;
+    next = recordProvinceUnitElimination(next, u, campaign);
     delete cargoByCarrier[id];
   }
+  next = { ...next, province: { ...next.province!, cargoByCarrier } };
   // Participants are in creation order. A reserve ship cannot rescue a defeated stack.
   function replacement(host: string) {
-    return participants.find(s => s.role === units[host]!.role && !dead.has(s.unitId) && ordinary(s))?.unitId ?? null;
+    return participants.find(s => s.role === next.units[host]!.role && !dead.has(s.unitId) && ordinary(s))?.unitId ?? null;
   }
   // Resolve custody before ordinary host loss can eliminate a prisoner with the guard.
-  const operatives = { ...board.operatives };
-  const survivors = Object.values(units).filter(u => u.status === "in_orbit" && u.planetId === planetId)
+  const operatives = { ...next.operatives };
+  const survivors = Object.values(next.units).filter(u => u.status === "in_orbit" && u.planetId === planetId)
     .sort((a, b) => (a.creationOrdinal ?? Infinity) - (b.creationOrdinal ?? Infinity));
   for (const op of Object.values(operatives)) {
     if (op.lane !== "prisoner" || !op.guardedById || !dead.has(op.guardedById)) continue;
@@ -959,11 +965,9 @@ function applyCasualties(board: StarSystemBoardState, planetId: PlanetId, partic
       ? { ...op, lane: guard ? "prisoner" : "military_stack", guardedById: guard?.id ?? null,
           planetId, environId: null, currentMilitaryUnitId: guard ? null : host.id, orbitalStackKind: host.orbitalStackKind ?? null }
       : { ...op, lane: "mission_stack", guardedById: null, currentMilitaryUnitId: null,
-          planetId: null, orbitalStackKind: null, environId: board.planets[planetId]!.environIds[0]! };
+          planetId: null, orbitalStackKind: null, environId: next.planets[planetId]!.environIds[0]! };
   }
-  return resolveLostHosts({ ...board, units, operatives, province: { ...slice, cargoByCarrier,
-    ...(slice.economy?.poolRemainingByTemplate && { economy: { ...slice.economy, poolRemainingByTemplate: pool } }) } },
-    dead, replacement);
+  return resolveLostHosts({ ...next, operatives }, dead, replacement);
 }
 
 export function resolveLostHosts(board: StarSystemBoardState, dead: ReadonlySet<string>,
@@ -995,7 +999,7 @@ export function resolveLostHosts(board: StarSystemBoardState, dead: ReadonlySet<
 function endBattle(state: GameState, context: RuleContext, frame: BattleCursor, ships: readonly SpaceUnitState[],
   participants: readonly SpaceUnitState[], dead: Set<string>, unified: boolean): GameState {
   const planetId = frame.planetId!;
-  let board: StarSystemBoardState = applyCasualties(requireBoard(state), planetId, participants, dead);
+  let board: StarSystemBoardState = applyCasualties(requireBoard(state), context.campaign, planetId, participants, dead);
   const planet = board.planets[planetId]!;
   let suppressed = !!boxAt(board.province!, planetId).pdbTemporarilySuppressed;
   if (frame.targetKind === "pdb") {
