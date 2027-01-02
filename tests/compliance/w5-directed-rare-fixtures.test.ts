@@ -3752,4 +3752,193 @@ describe("Province pool returns and search responses", () => {
     assert.ok(!options.some(ids => Array.isArray(ids) && ids.includes("pos_hidden")));
     submitLive(host, "insurgent", "search.respond", response, campaign, ruleset);
   });
+
+  test("personal_transport succeeds when transport.planetId is null and pilot.planetId is undefined", () => {
+    for (const crossSystem of [false, true]) {
+      const { host, campaign, ruleset } = createLiveProvinceHost(crossSystem ? 908 : 907, undefined, (s) =>
+        makeDirectPhaseState(s, "character_movement", "hegemony", (b) => {
+          const pilot: OperativeState = makeOp("op_heg_lead", "hegemony", {
+            lane: "mission_stack",
+            environId: "env_home_u",
+            transportId: "trp_heg_cutter",
+          });
+          const { planetId: _omitted, ...pilotWithoutPlanetId } = pilot;
+          return {
+            ...b,
+            units: {},
+            operatives: {
+              op_heg_lead: pilotWithoutPlanetId as OperativeState,
+            },
+            transports: {
+              trp_heg_cutter: makeTr("trp_heg_cutter", "hegemony", {
+                zone: "on_map",
+                environId: "env_home_u",
+                planetId: null,
+                ownerOperativeId: "op_heg_lead",
+                damaged: false,
+              }),
+            },
+          };
+        }));
+
+      const req = host.getWireDecisionRequest("hegemony");
+      assert.ok(req !== null);
+      if (crossSystem) {
+        submitLive(
+          host,
+          "hegemony",
+          "space.hyperjump",
+          {
+            fromSystemId: "sys_alpha",
+            toSystemId: "sys_beta",
+            destination: { kind: "orbit", planetId: "pln_frontier" },
+            mover: {
+              kind: "personal_transport",
+              pilotId: "op_heg_lead",
+              passengerIds: [],
+              transportId: "trp_heg_cutter",
+            },
+          },
+          campaign,
+          ruleset,
+        );
+      } else {
+        submitLive(
+          host,
+          "hegemony",
+          "ops.move",
+          {
+            origin: { kind: "environ", environId: "env_home_u" },
+            destination: { kind: "orbit", planetId: "pln_capital" },
+            mover: {
+              kind: "personal_transport",
+              pilotId: "op_heg_lead",
+              passengerIds: [],
+              transportId: "trp_heg_cutter",
+            },
+          },
+          campaign,
+          ruleset,
+        );
+      }
+      assertInvariants(host, campaign, ruleset);
+    }
+  });
+
+  test("opposing_search projects consumed searchers and sweep state to Hegemony only", () => {
+    const { host } = createLiveProvinceHost(909, undefined, (s) =>
+      makeDirectPhaseState(s, "opposing_search", "insurgent", (b) => ({
+        ...b,
+        searchersConsumedThisPhase: ["op_heg_lead"],
+        hqSearchGroupsUsedThisPhase: ["env_capital_u::military"],
+        closedHqSweepEnvironIds: ["env_home_u"],
+        operatives: {
+          op_heg_lead: makeOp("op_heg_lead", "hegemony", { environId: "env_capital_u" }),
+          op_heg_agent: makeOp("op_heg_agent", "hegemony", { environId: "env_capital_u" }),
+          op_ins_lead: makeOp("op_ins_lead", "insurgent", { environId: "env_capital_u" }),
+        },
+        units: {},
+      })));
+
+    const hegObs = host.getObservedStateV2("hegemony");
+    assert.ok(hegObs.consumedSearcherIds?.includes("op_heg_lead"));
+    assert.deepEqual(hegObs.searchersConsumedThisPhase, ["op_heg_lead"]);
+    assert.deepEqual(hegObs.hqSearchGroupsUsedThisPhase, ["env_capital_u::military"]);
+    assert.deepEqual(hegObs.closedHqSweepEnvironIds, ["env_home_u"]);
+
+    const insObs = host.getObservedStateV2("insurgent");
+    assert.equal(insObs.hqSearchGroupsUsedThisPhase, undefined);
+    assert.equal(insObs.closedHqSweepEnvironIds, undefined);
+    assert.deepEqual(insObs.searchersConsumedThisPhase, []);
+    assert.deepEqual(insObs.consumedSearcherIds, []);
+
+    const { catalog } = host.getRoleView("hegemony");
+    const space = buildLegalActionSpace(
+      hegObs,
+      { catalog, ruleset: catalog.ruleset, rulesHash: "hq_sweep_consumed" },
+      { kind: "hq.sweep", context: { eligibleEnvironIds: ["env_capital_u"] } },
+    );
+    assert.equal(
+      space.contains({
+        type: "hq.sweep",
+        data: { environId: "env_capital_u", mode: "character", operativeIds: ["op_heg_lead", "op_heg_agent"] },
+      }),
+      false,
+    );
+    assert.equal(
+      space.contains({
+        type: "hq.sweep",
+        data: { environId: "env_capital_u", mode: "character", operativeIds: ["op_heg_lead"] },
+      }),
+      false,
+    );
+    assert.equal(
+      space.contains({
+        type: "hq.sweep",
+        data: { environId: "env_capital_u", mode: "character", operativeIds: ["op_heg_agent"] },
+      }),
+      true,
+    );
+  });
+
+  test("off_map_fp purchaseUnits rejects non-empty purchases without active entry routes while allowing pass", () => {
+    const { host } = createLiveProvinceHost(910, undefined, (s) =>
+      makeDirectPhaseState(s, "reinforcements_and_fp", "insurgent", (b) => ({
+        ...b,
+        province: {
+          ...b.province,
+          clock: {
+            ...b.province.clock,
+            strategicStage: "reinforcements",
+            segment: "reinforcements",
+          },
+          economy: {
+            ...b.province.economy,
+            forcePointsByRole: { insurgent: 5, hegemony: 0 },
+            purchasingComplete: false,
+            pendingPurchases: [],
+          },
+        },
+      })));
+
+    const { observed, catalog } = host.getRoleView("insurgent");
+    const noRouteCatalog = {
+      ...catalog,
+      systems: catalog.systems.map((sys) => ({ ...sys, offMapEntryRoutes: [] })),
+      entrySystems: [],
+    };
+    const obsNoRoutes = {
+      ...host.getObservedStateV2("insurgent"),
+      phase: "reinforcements_and_fp",
+      economy: {
+        forcePointsByRole: { insurgent: 5 },
+        poolRemainingByTemplate: { tpl_ins_corvette: 4 },
+      },
+    };
+    const ctx = { role: "insurgent", turn: obsNoRoutes.turn, availableFp: 5 };
+    const buyAction = {
+      type: "province.purchaseUnits",
+      data: {
+        role: "insurgent",
+        source: "off_map_fp",
+        purchases: [{ unitTemplateId: "tpl_ins_corvette", count: 1 }],
+      },
+    };
+    const legal = createIntentKernel().legalFor(
+      { ...observed, phase: "reinforcements_and_fp", province: obsNoRoutes } as typeof observed,
+      { role: "insurgent", promptId: "p_buy", kind: "province.purchaseUnits", context: ctx },
+      noRouteCatalog,
+    );
+    assert.equal(legal.mode, "composed");
+    assert.equal(legal.builder.build(buyAction.data), null);
+    assert.ok(legal.builder.build({ pass: true }));
+
+    const space = buildLegalActionSpace(
+      obsNoRoutes,
+      { catalog: noRouteCatalog, ruleset: noRouteCatalog.ruleset, rulesHash: "no_routes" },
+      { kind: "province.purchaseUnits", context: ctx },
+    );
+    assert.equal(space.contains(buyAction), false);
+    assert.equal(space.contains({ type: "province.purchaseUnits", data: { pass: true } }), true);
+  });
 });

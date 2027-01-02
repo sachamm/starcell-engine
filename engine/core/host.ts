@@ -3843,8 +3843,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         .filter(u => u.role === role && (wireReq.kind === "setup.placeForces" ? u.status === "pool" :
           stagedIds?.has(u.id) ?? u.status === "off_map_reserve"))
         .map(({ id, templateId }) => ({ id, templateId })) : [],
-      consumedSearcherIds: wireReq?.kind === "search.declare" && Array.isArray(wireReq.context["consumedSearcherIds"])
-        ? wireReq.context["consumedSearcherIds"] : [],
+      consumedSearcherIds: [
+        ...new Set([
+          ...(wireReq?.kind === "search.declare" && Array.isArray(wireReq.context["consumedSearcherIds"])
+            ? wireReq.context["consumedSearcherIds"] as readonly string[]
+            : []),
+          ...(board?.province !== undefined
+            ? (board.searchersConsumedThisPhase ?? []).filter((id) => board.operatives[id]?.role === role)
+            : []),
+        ]),
+      ],
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, wireReq?.kind === "search.respond" ? -1 : undefined).map(type => searchFrame.targetEnvironId + "::" + type) : [],
       transit: detection && move && board ? {
@@ -4159,6 +4167,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         withheldUnits: projected.withheldUnits, oncePerGameCreaturesUsed: board.oncePerGameCreaturesUsed,
         inoperativePossessionIds,
         itemRespondOptOutsByRole,
+        searchersConsumedThisPhase: (board.searchersConsumedThisPhase ?? []).filter(
+          (id) => board.operatives[id]?.role === role,
+        ),
+        ...(role === "hegemony" && {
+          hqSearchGroupsUsedThisPhase: [...(board.hqSearchGroupsUsedThisPhase ?? [])],
+          closedHqSweepEnvironIds: [...(board.closedHqSweepEnvironIds ?? [])],
+        }),
         disclosedPossessionsByRole,
         searchContinuation,
         operativeCombatContinuation,

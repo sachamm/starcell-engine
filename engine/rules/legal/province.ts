@@ -174,7 +174,7 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
     const used = { ...economy?.purchasedCaps?.[role] };
     const remote = source === "off_map_fp" || (setup && role === "insurgent" && catalog.provinceSetup?.insurgentStartsOffMap);
     let balance = Math.min(fp, economy?.forcePointsByRole?.[role] ?? fp);
-    let slots = 0, cargo = 0;
+    let slots = 0, cargo = 0, mobile = 0, totalCost = 0;
     for (const line of d["purchases"]) {
       if (!onlyKeys(line, "unitTemplateId", "count", "environType")) return false;
       const key = line["unitTemplateId"], n = line["count"];
@@ -196,14 +196,29 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
         used[t.unitClass] = (used[t.unitClass] ?? 0) + n;
       if (t.atrocityCapabilities?.length) used["atrocity"] = (used["atrocity"] ?? 0) + n;
       balance -= n * t.forcePointCost;
+      totalCost += n * t.forcePointCost;
       if (remote) {
         if (!t.mobile && t.environCombat === 1 && t.spaceCombat === 0) cargo += n;
         else if (!t.mobile || !t.spaceCapable) return false;
+        else mobile += n;
         slots += capacity(t, catalog) * n;
       } else if (setup && role === "insurgent" && starred(t) && !planets.some(p =>
         view.planets?.some(v => v.id === p.id && ["rebellion", "insurgent_controlled"].includes(v.controlState)) &&
         p.environs.some(e => e.resourceStarred && (!affinity || affinity === e.environType) &&
           templateSupportsEnvironType(t, e.environType)))) return false;
+    }
+    if (remote && d["purchases"].length > 0) {
+      const schedule = catalog.provinceSetup?.recurringFpSchedule;
+      const ins = schedule?.mode === "scenario_schedule" && role === "insurgent" ? schedule.insurgent : undefined;
+      const burst = source === "off_map_fp" && ins?.burstTurn?.turn === view.turn ? ins.burstTurn : undefined;
+      const allowed = burst?.allowedEntrySystemIds ?? ins?.allowedEntrySystemIds;
+      const activeSystemIds = new Set(catalog.systems.map((s) => s.id));
+      const roleRoutes = routes.filter((r) =>
+        (!r.role || r.role === role) && activeSystemIds.has(r.entrySystemId) &&
+        (!allowed || allowed.includes(r.entrySystemId)));
+      const groups = burst?.entryGroupCount ?? 1;
+      if (!roleRoutes.length || (burst?.requireDistinctRoutes && roleRoutes.length < groups)) return false;
+      if (mobile < groups || totalCost < groups * (burst?.minFpPerGroup ?? 0)) return false;
     }
     return cargo <= slots && (d["purchases"].length > 0 || canPass());
   }

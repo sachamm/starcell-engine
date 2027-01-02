@@ -519,6 +519,9 @@ export interface ObservedStateV2 {
   >;
   readonly pendingOffMapEntryByRole?: Readonly<Partial<Record<Role, unknown>>>;
   readonly itemRespondOptOutsByRole?: Readonly<Partial<Record<Role, readonly string[]>>>;
+  readonly searchersConsumedThisPhase?: readonly OperativeId[];
+  readonly hqSearchGroupsUsedThisPhase?: readonly string[];
+  readonly closedHqSweepEnvironIds?: readonly EnvironId[];
 }
 
 /**
@@ -1296,6 +1299,15 @@ function applyObservationPatch(
     ...(patch.itemRespondOptOutsByRole !== undefined
       ? { itemRespondOptOutsByRole: deepCloneJson(patch.itemRespondOptOutsByRole) }
       : {}),
+    ...(patch.searchersConsumedThisPhase !== undefined
+      ? { searchersConsumedThisPhase: [...patch.searchersConsumedThisPhase] }
+      : {}),
+    ...(patch.hqSearchGroupsUsedThisPhase !== undefined
+      ? { hqSearchGroupsUsedThisPhase: [...patch.hqSearchGroupsUsedThisPhase] }
+      : {}),
+    ...(patch.closedHqSweepEnvironIds !== undefined
+      ? { closedHqSweepEnvironIds: [...patch.closedHqSweepEnvironIds] }
+      : {}),
   };
 }
 
@@ -1754,6 +1766,24 @@ export function createObservationDeltaEvent(
     JSON.stringify(prev.itemRespondOptOutsByRole) !== JSON.stringify(next.itemRespondOptOutsByRole)
   ) {
     patch["itemRespondOptOutsByRole"] = deepCloneJson(next.itemRespondOptOutsByRole);
+  }
+  if (
+    next.searchersConsumedThisPhase !== undefined &&
+    JSON.stringify(prev.searchersConsumedThisPhase) !== JSON.stringify(next.searchersConsumedThisPhase)
+  ) {
+    patch["searchersConsumedThisPhase"] = [...next.searchersConsumedThisPhase];
+  }
+  if (
+    next.hqSearchGroupsUsedThisPhase !== undefined &&
+    JSON.stringify(prev.hqSearchGroupsUsedThisPhase) !== JSON.stringify(next.hqSearchGroupsUsedThisPhase)
+  ) {
+    patch["hqSearchGroupsUsedThisPhase"] = [...next.hqSearchGroupsUsedThisPhase];
+  }
+  if (
+    next.closedHqSweepEnvironIds !== undefined &&
+    JSON.stringify(prev.closedHqSweepEnvironIds) !== JSON.stringify(next.closedHqSweepEnvironIds)
+  ) {
+    patch["closedHqSweepEnvironIds"] = [...next.closedHqSweepEnvironIds];
   }
 
   return {

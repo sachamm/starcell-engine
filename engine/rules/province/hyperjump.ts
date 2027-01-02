@@ -433,7 +433,7 @@ function depart(state: GameState, frame: Parent, context: Context, kind: Flight[
     const u = units[id];
     if (!u || u.role !== role || u.movedThisSegment || u.orbitalStackKind === "interception" ||
       u.status !== (entry ? "off_map_reserve" : recovery ? "in_drift" : first.environId ? "on_map" : "in_orbit") ||
-      u.environId !== first.environId || u.planetId !== first.planetId) return fault(state);
+      (u.environId ?? null) !== (first.environId ?? null) || (u.planetId ?? null) !== (first.planetId ?? null)) return fault(state);
     const t = effective(context, u);
     if (!t.mobile || !t.spaceCapable || (destination.kind === "environ" && !unitCanOccupySurface(t))) return fault(state);
     if (t.unitClass !== "specialist_ambush") hosts.push(u);
@@ -475,7 +475,7 @@ function depart(state: GameState, frame: Parent, context: Context, kind: Flight[
   // attachments may instead fall back to the local mission stack.
   const remainder = Object.values(units).filter(u => {
     if (u.role !== role || u.status !== (first.environId ? "on_map" : "in_orbit") ||
-      u.environId !== first.environId || u.planetId !== first.planetId || u.orbitalStackKind === "interception") return false;
+      (u.environId ?? null) !== (first.environId ?? null) || (u.planetId ?? null) !== (first.planetId ?? null) || u.orbitalStackKind === "interception") return false;
     const t = effective(context, u);
     return t.unitClass !== "specialist_ambush" && (first.environId ? t.environCombat > 0 : t.mobile && t.spaceCapable);
   }).sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0))[0]?.id ?? null;
@@ -496,14 +496,14 @@ function depart(state: GameState, frame: Parent, context: Context, kind: Flight[
     if (!op || (!prisoners.includes(id) && (op.role !== role || op.movedThisSegment ||
       op.lane === "eliminated" || op.lane === "prisoner" || op.lane === "reserve" || op.disabledThisPhase ||
       (ship && board.movedWithMilitaryThisOperationsPhaseIds?.includes(id)) ||
-      (!entry && !recovery && (op.environId !== first.environId || op.planetId !== first.planetId))))) return fault(state);
+      (!entry && !recovery && ((op.environId ?? null) !== (first.environId ?? null) || (op.planetId ?? null) !== (first.planetId ?? null)))))) return fault(state);
     operatives[id] = { ...op, ...inTransit, lane: "in_transit", currentMilitaryUnitId: keepHost(op.currentMilitaryUnitId),
       ...(ship && id === mover.pilotId && { transportId: ship.id }) };
   }
   for (const id of transportIds) {
     const tr = transports[id];
     if (!tr || tr.role !== role || tr.movedThisSegment || tr.zone === "removed" || tr.zone === "deck" ||
-      (!entry && !recovery && (tr.environId !== first.environId || tr.planetId !== first.planetId))) return fault(state);
+      (!entry && !recovery && ((tr.environId ?? null) !== (first.environId ?? null) || (tr.planetId ?? null) !== (first.planetId ?? null)))) return fault(state);
     transports[id] = { ...tr, ...inTransit, zone: "in_transit", currentMilitaryUnitId: keepHost(tr.currentMilitaryUnitId) };
   }
   const orbits = { ...province.orbits } as Record<string, Orbits[string]>;
@@ -769,7 +769,7 @@ function preMove(state: GameState, frame: Parent, context: Context, action: Game
     if (!op || op.role !== role || op.movedThisSegment || !destination || visited[operativeId]?.includes(key) ||
       (op.lane !== "mission_stack" && op.lane !== "military_stack")) return fault(state);
     if (destination.kind === "military_unit") {
-      if (!u || !host(u) || u.movedThisSegment || u.environId !== op.environId || u.planetId !== op.planetId ||
+      if (!u || !host(u) || u.movedThisSegment || (u.environId ?? null) !== (op.environId ?? null) || (u.planetId ?? null) !== (op.planetId ?? null) ||
         !board.startOfTurnMilitaryUnitIdsByActor?.[operativeId]?.includes(u.id)) return fault(state);
       operatives[op.id] = { ...op, lane: "military_stack", currentMilitaryUnitId: u.id, orbitalStackKind: u.orbitalStackKind ?? null };
     } else {
