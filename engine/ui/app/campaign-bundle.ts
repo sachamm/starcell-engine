@@ -1,7 +1,6 @@
 /**
  * Note: `campaign-bundle.ts` is imported inside `engine/ui/app/**` (strictly browser-safe).
  */
-import type { CampaignPack } from "../../core/campaign.js";
 import type { PublicScenarioSummary } from "../../core/catalog.js";
 import {
   BUNDLED_ASSET_MAP,
@@ -10,11 +9,9 @@ import {
   IS_PRODUCT_CAMPAIGN,
   type PublicCampaignPack,
 } from "virtual:starcell-campaign-public";
-import { BUNDLED_CAMPAIGN_PACK } from "virtual:starcell-campaign";
 
 /**
- * Browser-safe campaign pack accessors sourced from `virtual:starcell-campaign-public`
- * (and legacy `virtual:starcell-campaign` compatibility export until W6B/W6C migrate all callers).
+ * Browser-safe campaign pack accessors sourced strictly from `virtual:starcell-campaign-public`.
  * Zero `node:*` imports: Vite validates and bundles the target campaign pack
  * (`STARCELL_CAMPAIGN_DIR`, defaulting to `examples/minimal-sandbox`) at build/dev time.
  */
@@ -44,15 +41,4 @@ export const BUNDLED_SCENARIO_OPTIONS: readonly BundledScenarioOption[] = BUNDLE
 
 export function loadBundledPublicCampaignPack(): PublicCampaignPack {
   return BUNDLED_PUBLIC_CAMPAIGN_PACK;
-}
-
-export function loadBundledCampaignPack(): CampaignPack {
-  return BUNDLED_CAMPAIGN_PACK;
-}
-
-/**
- * Backwards-compatible alias kept for existing tests and composition roots.
- */
-export function loadBundledMinimalSandboxCampaign(): CampaignPack {
-  return BUNDLED_CAMPAIGN_PACK;
 }

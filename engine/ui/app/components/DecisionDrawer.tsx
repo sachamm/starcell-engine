@@ -1033,7 +1033,15 @@ export function DecisionDrawer({
     ? { ...liveResolution?.draft, assignments: [],
         memberIds: editingStep === "select_members" ? pendingTeam : liveResolution?.draft["_memberIds"] }
     : prompt.kind === "missions.assign" && selectedReviewAssignment
-      ? { ...liveResolution?.draft, assignments: [selectedReviewAssignment] }
+      ? {
+          ...liveResolution?.draft,
+          assignments: [selectedReviewAssignment],
+          _envId: selectedReviewAssignment["environId"],
+          _code: selectedReviewAssignment["missionCode"],
+          _memberIds: selectedReviewAssignment["memberIds"],
+          missionCode: undefined,
+          memberIds: undefined,
+        }
       : liveResolution?.draft ?? {};
 
   const moveDestinationId = prompt.kind === "ops.move" && typeof liveResolution?.draft["destinationEnvironId"] === "string"

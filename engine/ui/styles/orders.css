@@ -249,4 +249,4 @@
   border: 1px solid var(--sp-border-control);
   overflow-wrap: anywhere;
 }
-.sp-province-map { min-width: 0; min-height: 0; overflow: auto; isolation: isolate; }
+.sp-province-map { flex: 0 0 auto; min-width: 0; min-height: 0; overflow: auto; isolation: isolate; }
