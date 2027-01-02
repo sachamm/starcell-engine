@@ -667,6 +667,104 @@ export function createTestCampaign(): CampaignPack {
   };
 }
 
+export function createStrictProvinceTestCampaign(): CampaignPack {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  return {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: [
+          ...s.planets.map((p) => ({
+            ...p,
+            taxValue: 2,
+            isProvincialCapital: true,
+            secretEligible: true,
+            environs: p.environs.map((e, idx) => ({
+              ...e,
+              hidingCapacity: e.size,
+              isHqEligible: idx === 0,
+            })),
+          })),
+          {
+            id: "planet_hq_site",
+            name: "Hidden Outpost World",
+            earlyStart: 0 as const,
+            lateStart: -1 as const,
+            defaultPdbLevel: 0 as const,
+            taxValue: 1,
+            isProvincialCapital: false,
+            secretEligible: false,
+            environs: [
+              {
+                id: "env_hq_site",
+                name: "Hidden District",
+                environType: "urban" as const,
+                actionSection: "special" as const,
+                size: 2,
+                resourceRating: 1,
+                coupRating: null,
+                speciesTags: [],
+                creatureId: null,
+                hidingCapacity: 3,
+                isHqEligible: true,
+              },
+            ],
+          },
+        ],
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    factions: {
+      factions: base.factions.factions.map(faction => ({
+        ...faction, provinceUnitPoolLimits: faction.unitPoolLimits,
+      })),
+    },
+    scenarios: [{
+      ...baseScn,
+      id: "scn_syn_province",
+      turnLimit: 4,
+      activeProvinceIds: ["prov_alpha"],
+      ruleset: { ...baseScn.ruleset, tier: "province", hqMode: "relocatable_extension" },
+      provinceSetup: {
+        recurringFpSchedule: { mode: "controlled_planet_fp_sum" },
+        insurgentZeroControlledStartPolicy: "reject",
+      },
+      planetOverrides: { planet_hq_site: { controlState: "insurgent_controlled" } },
+      startingForcePoints: { hegemony: 0, insurgent: 0 },
+      victorySchedule: { ...baseScn.victorySchedule, vpThreshold: 2 },
+      victoryConditionAst: {
+        terminalPrecedence: ["deadline"],
+        instantPredicates: [],
+        endOfGameScoring: {
+          id: "deadline", evaluationWindow: "end_of_game_turn", turnDeadline: 4,
+          tieBreaker: "hegemony", deadlineScoreThreshold: { role: "insurgent", minScore: 2 },
+          schedules: [{
+            scoringRole: "insurgent", metric: "planets_in_control_state", weight: 1,
+            controlStates: ["insurgent_controlled"], subject: { kind: "all_planets" },
+          }],
+        },
+      },
+    }],
+  };
+}
+
 export function createTestRuleContext(overrides?: Partial<RuleContext["ruleset"]["config"]["corrections"]>): RuleContext {
   const campaign = createTestCampaign();
   return {

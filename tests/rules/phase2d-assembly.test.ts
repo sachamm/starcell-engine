@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { LocalGameHost } from "../../engine/core/host.js";
 import type { CampaignPack, GalacticEventDef } from "../../engine/core/campaign.js";
 import {
   DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
@@ -15,7 +16,7 @@ import {
 import { projectPromptContext } from "../../engine/core/projection/prompts.js";
 import { createRng } from "../../engine/core/rng.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
-import { validateCampaignPack } from "../../engine/loader/validate.js";
+import { validateCampaignPack, validateScenarioForCampaignLaunch } from "../../engine/loader/validate.js";
 import {
   compileRuleset,
   createStarSystemGameState,
@@ -52,6 +53,7 @@ import {
   runTierSmoke,
 } from "../../scripts/smoke-tiers.js";
 import {
+  createStrictProvinceTestCampaign,
   createTestCampaign,
   createTestGameState,
   createTestRuleContext,
@@ -839,69 +841,10 @@ test("Phase 2D: execution tests for enemy_prisoner_present, summon_sovereign, ad
 // ============================================================================
 
 test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-seed deterministic runs", async () => {
-  const base = createTestCampaign();
+  const base = createStrictProvinceTestCampaign();
   const baseScn = base.scenarios[0]!;
   const syntheticCampaign: CampaignPack = {
     ...base,
-    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
-    galaxy: {
-      ...base.galaxy,
-      provinces: [
-        {
-          id: "prov_alpha",
-          name: "Alpha Province",
-          capitalPlanetId: "planet_01",
-          taxScheduleSlot: 1,
-          adjacentProvinceIds: [],
-        },
-      ],
-      systems: base.galaxy.systems.map((s) => ({
-        ...s,
-        provinceId: "prov_alpha",
-        planets: [
-          ...s.planets.map((p) => ({
-            ...p,
-            taxValue: 2,
-            isProvincialCapital: true,
-            secretEligible: true,
-            environs: p.environs.map((e, idx) => ({
-              ...e,
-              hidingCapacity: e.size,
-              isHqEligible: idx === 0,
-            })),
-          })),
-          {
-            id: "planet_hq_site",
-            name: "Hidden Outpost World",
-            earlyStart: 0 as const,
-            lateStart: -1 as const,
-            defaultPdbLevel: 0 as const,
-            taxValue: 1,
-            isProvincialCapital: false,
-            secretEligible: false,
-            environs: [
-              {
-                id: "env_hq_site",
-                name: "Deep Caverns",
-                environType: "subterranean" as const,
-                actionSection: "special" as const,
-                size: 2,
-                resourceRating: 1,
-                coupRating: null,
-                speciesTags: [],
-                creatureId: null,
-                hidingCapacity: 3,
-                isHqEligible: true,
-              },
-            ],
-          },
-        ],
-      })),
-    },
-    units: base.units.map((u) => ({
-      ...u,
-      availableTiers: ["star_system", "province", "galactic"],
-    })),
     galacticEvents: [
       {
         id: "gev_syn_01",
@@ -941,17 +884,7 @@ test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-se
       },
     ],
     scenarios: [
-      {
-        ...baseScn,
-        id: "scn_syn_province",
-        turnLimit: 4,
-        activeProvinceIds: ["prov_alpha"],
-        ruleset: {
-          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-          tier: "province",
-          hqMode: "relocatable_extension",
-        },
-      },
+      baseScn,
       {
         ...baseScn,
         id: "scn_syn_galactic",
@@ -995,6 +928,7 @@ test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-se
   };
   const faultReport = await runTierSmoke(forbiddenCampaign, "scn_syn_province", { seeds: 3 });
   assert.equal(faultReport.faults, 3);
+  assert.ok(faultReport.errors.every(message => message.includes("no legally eligible HQ sites")));
   assert.equal(faultReport.replayParityPercent, 0);
   assert.equal(faultReport.avgTurns, 0);
 });
@@ -2400,58 +2334,40 @@ test("Phase 2D regression: smoke-tiers initializes starting possessions as owned
   );
 });
 
-test("Phase 2D regression: Province relocatable_extension HQ sweeps execute strictly during Insurgent player turn (slot1)", () => {
-  const base = createTestCampaign();
-  const baseScn = base.scenarios[0]!;
-  const campaign: CampaignPack = {
-    ...base,
-    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
-    galaxy: {
-      ...base.galaxy,
-      provinces: [
-        {
-          id: "prov_alpha",
-          name: "Alpha Province",
-          capitalPlanetId: "planet_01",
-          taxScheduleSlot: 1,
-          adjacentProvinceIds: [],
-        },
-      ],
-      systems: base.galaxy.systems.map((s) => ({
-        ...s,
-        provinceId: "prov_alpha",
-        planets: [
-          ...s.planets.map((p) => ({
-            ...p,
-            environs: p.environs.map((e, idx) => ({
-              ...e,
-              hidingCapacity: e.size,
-              isHqEligible: idx === 0,
-            })),
-          })),
-        ],
-      })),
-    },
-    scenarios: [
-      {
-        ...baseScn,
-        id: "scn_prov_sweep_slot",
-        turnLimit: 4,
-        activeProvinceIds: ["prov_alpha"],
-        ruleset: {
-          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-          tier: "province",
-          hqMode: "relocatable_extension",
-        },
-      },
-    ],
-  };
+test("Province smoke reports a corrupted intermediate genesis replay hash", async t => {
+  const campaign = createStrictProvinceTestCampaign();
+  const original = LocalGameHost.prototype.exportFullGenesisReplay;
+  t.mock.method(LocalGameHost.prototype, "exportFullGenesisReplay", function (this: LocalGameHost) {
+    const replay = original.call(this);
+    return { ...replay, stateHashesByRevision: { ...replay.stateHashesByRevision, 1: "corrupt" } };
+  });
+  const report = await runTierSmoke(campaign, campaign.scenarios[0]!.id, { seeds: 1 });
+  assert.equal(report.faults, 0, report.errors.join("\n"));
+  assert.equal(report.replayMismatches, 1);
+  assert.equal(report.replayParityPercent, 0);
+  assert.match(report.errors[0]!, /hash mismatch at revision 1/);
+});
 
-  const res = runProvinceSingleSeed(campaign, campaign.scenarios[0]!, 1);
+test("Province smoke replays both native random profiles", async () => {
+  const campaign = createStrictProvinceTestCampaign();
+  for (const agentProfile of ["uniform", "aggressive"] as const) {
+    const result = await runProvinceSingleSeed(campaign, campaign.scenarios[0]!, 1, { agentProfile });
+    assert.ok(result.replayMatched, result.replayMismatchDetail);
+    assert.notEqual(result.winner, "none");
+  }
+});
+
+test("Phase 2D regression: Province relocatable_extension HQ sweeps execute strictly during Insurgent player turn (slot1)", async () => {
+  const campaign = createStrictProvinceTestCampaign();
+  const scenario = campaign.scenarios[0]!;
+  assert.deepEqual(validateScenarioForCampaignLaunch(campaign, scenario.id, compileRuleset(scenario.ruleset)), []);
+  const res = await runProvinceSingleSeed(campaign, scenario, 1);
+  assert.ok(res.replayMatched, res.replayMismatchDetail);
   assert.equal(res.invariantViolations.length, 0);
   assert.equal(res.infiniteLoop, false);
   const sweepEntries = res.actionLog.filter((entry) => entry.includes(":hq.sweep:"));
   assert.ok(sweepEntries.length > 0, "Expected at least one Hegemony HQ sweep in Province smoke run");
+  assert.ok(sweepEntries.some(entry => entry.startsWith("turn1:insurgent:slot1:hq.sweep:")));
   for (const entry of sweepEntries) {
     assert.match(entry, /:slot1:hq\.sweep:/, `Unexpected non-slot1 HQ sweep: ${entry}`);
   }
