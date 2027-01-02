@@ -10,7 +10,7 @@ import { resolveEffectiveUnitTemplate, unitCanOccupySurface } from "../../core/u
 import type { FrameHandler, FrameStepInput, HandlerServices } from "../contracts.js";
 import { movementFrameHandler } from "../movement/movement.js";
 import { addRevealGrant, allocateId, appendDomainEvent, findCharacterDef, findPlanetIdForEnviron,
-  findTransportDef, findUnitTemplateDef } from "../effects/helpers.js";
+  findTransportDef, findUnitTemplateDef, pruneDanglingRevealGrants } from "../effects/helpers.js";
 import { computeMilitaryHyperjumpProfile } from "../queries/tables/hyperjump.js";
 import type { StarSystemDef } from "../../core/campaign.js";
 import type { PlanetId, SystemId } from "../../core/ids.js";
@@ -651,6 +651,9 @@ function settle(state: GameState, frame: Parent, f: Flight, context: Context, se
       { unitId: id, templateId: u.templateId, role, reason: "hyperjump" }).state;
     returnedBoard = returnToProvincePool(returnedBoard, id, context.campaign);
     delete cargo[id];
+  }
+  if (board.province !== undefined && lostAll.length) {
+    next = pruneDanglingRevealGrants({ ...next, board: returnedBoard });
   }
   const postUnits = { ...returnedBoard.units };
   const driftStacks = { ...province.driftStacks };

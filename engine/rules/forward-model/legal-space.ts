@@ -21,7 +21,7 @@ import { evaluateObservedCondition } from "../legal/mission-prerequisites.js";
 import type { ActionPayload } from "../../core/actions.js";
 import { canonicalStringify, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
-import { createIntentKernel, buildCampSweepOptions, rebellionAttackChoices, listEligibleViewerItems, buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
+import { createIntentKernel, buildCampSweepOptions, rebellionAttackChoices, listEligibleViewerItems, provinceSearchOwners, buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
 import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
@@ -1224,7 +1224,10 @@ function provincePrompt(obs: ObservedStateV2, rules: PublicRules, prompt: Active
   const available = triggers.length ? listEligibleViewerItems(view, catalog, role, triggers, {
     ...(env && !movement && { environId: env.id }),
     ...(typeof ctx["planetId"] === "string" && { planetId: ctx["planetId"] }),
-    ...(kind === "search.respond" && { allowedLanes: ["mission_stack"] }),
+    ...(kind === "search.respond" && {
+      allowedLanes: ["mission_stack"],
+      ...(catalog.ruleset.tier === "province" && { ownerOperativeIds: provinceSearchOwners(env, role, ctx["targetGroupId"]) }),
+    }),
   }) : [];
   function participants(d: Draft): readonly string[] | undefined {
     if (kind === "search.declare") return strings(d["searcherIds"] ?? [d["leaderId"]]);
@@ -2122,13 +2125,15 @@ export function buildLegalActionSpace(
       case "search.respond": {
         actions.push({ type: "search.respond", data: { declaredItemIds: [] } });
         const environId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
-        const group = obs.planets.flatMap(p => p.environs).find(e => e.id === environId)
-          ?.missionGroups.find(g => g.id === ctx["targetGroupId"]);
+        const env = obs.planets.flatMap(p => p.environs).find(e => e.id === environId);
+        const group = env?.missionGroups.find(g => g.id === ctx["targetGroupId"]);
         const items = listEligibleViewerItems({
           phase: obs.phase, turnContext: { activeTurnRole: obs.activeTurnRole }, planets: obs.planets,
         }, rules.catalog, role, ["on_search_attempt", "passive"], {
           environId, allowedLanes: ["mission_stack"],
-          ...(group && { ownerOperativeIds: new Set(group.memberIds ?? []) }),
+          ...(rules.ruleset.tier === "province"
+            ? { ownerOperativeIds: provinceSearchOwners(env, role, ctx["targetGroupId"]) }
+            : group && { ownerOperativeIds: new Set(group.memberIds ?? []) }),
         });
         for (const id of new Set(items.map(item => item.possessionId))) {
           actions.push({ type: "search.respond", data: { declaredItemIds: [id] } });

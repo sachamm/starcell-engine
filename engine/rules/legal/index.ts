@@ -501,6 +501,19 @@ export function buildItemResponseOptions(
     ? options.filter(o => o.id !== "pass_opt_out") : options, eligibleItems };
 }
 
+export function provinceSearchOwners(
+  env: Pick<ObservedEnviron, "operatives" | "missionGroups"> | undefined,
+  role: VisiblePrompt["role"],
+  targetGroupId: unknown,
+): ReadonlySet<string> {
+  // Live ungrouped searches send null. Partial prompts can omit the target entirely.
+  const members = typeof targetGroupId === "string"
+    ? new Set(env?.missionGroups.find(g => g.id === targetGroupId)?.memberIds ?? [])
+    : null;
+  return new Set(env?.operatives.filter(o => o.role === role && o.lane === "mission_stack" &&
+    !o.disabledThisPhase && (members ? members.has(o.id) : targetGroupId === undefined || o.detected === true)).map(o => o.id));
+}
+
 /**
  * Collects viewer-owned possessions on active operatives in `environId` (or planetId)
  * that have at least one mode matching `allowedTriggers`.
@@ -2499,20 +2512,11 @@ export function createIntentKernel(): IntentKernel {
         case "search.respond": {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const targetGroupId = typeof ctx["targetGroupId"] === "string" ? ctx["targetGroupId"] : null;
-          let ownerOperativeIds: ReadonlySet<string> | undefined;
-          if (targetGroupId !== null) {
-            const members = new Set<string>();
-            if (envId !== null) {
-              const envLoc = findObservedEnviron(view, envId);
-              const grp = envLoc?.environ.missionGroups.find((g) => g.id === targetGroupId);
-              if (grp !== undefined && grp.memberIds !== null) {
-                for (const mid of grp.memberIds) {
-                  members.add(mid);
-                }
-              }
-            }
-            ownerOperativeIds = members;
-          }
+          const env = envId === null ? undefined : findObservedEnviron(view, envId)?.environ;
+          const ownerOperativeIds = province && envId !== null
+            ? provinceSearchOwners(env, prompt.role, ctx["targetGroupId"])
+            : targetGroupId === null ? undefined
+            : new Set(env?.missionGroups.find(g => g.id === targetGroupId)?.memberIds ?? []);
           const eligibleItems = listEligibleViewerItems(
             view,
             catalog,

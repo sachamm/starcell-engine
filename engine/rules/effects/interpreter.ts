@@ -2,7 +2,7 @@ import { createDominoTrigger, enqueueDominoTrigger } from "../province/domino.js
 import { resolveVariants } from "../variants/resolver.js";
 import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import { creditProvinceForcePoints, debitProvinceForcePoints, getAuthoritativeForcePoints } from "../province/economy.js";
-import { byCreation, dispatchProvinceAbort, eligibleSubstitutes, selectSubversionSpawnTemplate } from "./helpers.js";
+import { byCreation, dispatchProvinceAbort, pruneDanglingRevealGrants, eligibleSubstitutes, selectSubversionSpawnTemplate } from "./helpers.js";
 import type { Effect, StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type { DomainEvent } from "../../core/events.js";
@@ -796,10 +796,10 @@ function executeSingleEffect(
         for (const id of selectedIds) {
           nextProvinceBoard = returnToProvincePool(nextProvinceBoard, id, campaign);
         }
-        nextState = clearDanglingPrisonerGuards({
+        nextState = clearDanglingPrisonerGuards(pruneDanglingRevealGrants({
           ...nextState,
           board: nextProvinceBoard,
-        });
+        }));
       } else {
         const nextUnits = { ...currentBoard.units };
         for (const id of selectedIds) {
@@ -978,7 +978,7 @@ function executeSingleEffect(
         for (const u of chosenUnits) {
           provinceBoard = returnToProvincePool(provinceBoard, u.id, campaign);
         }
-        nextState = { ...nextState, board: provinceBoard };
+        nextState = pruneDanglingRevealGrants({ ...nextState, board: provinceBoard });
 
         if (spawnTemplate !== undefined) {
           const economy = provinceBoard.province.economy;

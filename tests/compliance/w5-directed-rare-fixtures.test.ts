@@ -45,6 +45,7 @@ import { stepOperativeCombat } from "../../engine/rules/forward-model/operative-
 import { applyMissionEffects, provinceUnitOptions, resumeProvinceUnitTargets } from "../../engine/rules/forward-model/mission-event.js";
 import { createHqFact } from "../../engine/rules/queries/hq-facts.js";
 import { placeWithheldRebellionUnits } from "../../engine/rules/movement/begin-movement.js";
+import { addRevealGrant as grantVisibility } from "../../engine/rules/effects/helpers.js";
 import { executeEffects } from "../../engine/rules/effects/interpreter.js";
 import { step } from "../../engine/rules/forward-model/step.js";
 import type { AgentRng, PublicRules, RulesState } from "../../engine/rules/forward-model/types.js";
@@ -3674,5 +3675,81 @@ describe("W5-4.4: Reversed-ID R4 Host-vs-Model Differential Suite", () => {
       (fmFact as { publicSearchStrength?: number }).publicSearchStrength,
       negFact.publicSearchStrength,
     );
+  });
+});
+
+describe("Province pool returns and search responses", () => {
+  for (const effect of [
+    { kind: "eliminate_enemy_units", maxUnits: 1, targetScope: "environ", staticMilitiaOnly: true, chooser: "phasing" },
+    { kind: "subvert_enemy_units", chooser: "non_phasing", removeOptions: [{ count: 1, unitCategory: "militia" }],
+      spawnUnitCategory: "insurgent_garrison", matchEnvironType: true, onOverStack: "withhold" },
+  ] as const) {
+    test(effect.kind + " clears grants for concealed units returned to the pool", () => {
+      const { campaign, scenario, ruleset } = makeProvinceCampaign({
+        units: makeProvinceUnits().map(u => u.id === "tpl_heg_militia" ? { ...u, hiddenStrength: true } : u),
+      });
+      const initial = createProvinceInitialState({ campaign, scenarioId: scenario.id, seed: 905 });
+      const environId = "env_capital_u";
+      const state = makeDirectPhaseState(initial, "active_missions", "insurgent", b => ({
+        ...b,
+        allocators: { ...b.allocators, nextEntitySeq: 2 },
+        units: {
+          target: { id: "target", role: "hegemony", templateId: "tpl_heg_militia", environId,
+            planetId: null, status: "on_map", creationOrdinal: 1, originEnvironId: environId,
+            movedThisSegment: false, reactedThisSegment: false, revealed: false },
+        },
+      }));
+      const before = grantVisibility(state, "target", "insurgent", { kind: "permanent" }).state;
+      assert.equal(before.revealGrants?.length, 1);
+      assert.equal(before.board!.units["target"]!.revealed, false);
+      const after = executeEffects([effect], before, {
+        actorRole: "insurgent", environId, ruleContext: { campaign, ruleset: compileRuleset(ruleset) },
+      }).state;
+      assert.equal(after.board!.units["target"], undefined);
+      assert.deepEqual(after.revealGrants, []);
+      const inv = checkStateInvariants(after);
+      assert.ok(inv.ok, JSON.stringify(inv));
+    });
+  }
+
+  test("ungrouped search only offers items of detected hiding operatives", () => {
+    const possessions: PossessionDef[] = ["pos_repairable_kit", "pos_hidden"].map(id => ({
+      id, name: id, classificationByProfile: makeProvincePossessions()[0]!.classificationByProfile,
+      modes: [{ id: "mode_" + id, label: "Hide", trigger: "on_search_attempt", durability: { kind: "permanent" },
+        effects: [{ kind: "modify_stat", stat: "search", delta: 1, duration: "phase", appliesTo: "owner" }] }],
+    }));
+    const { host, campaign, ruleset } = createLiveProvinceHost(906, { possessions }, s =>
+      makeDirectPhaseState(s, "opposing_search", "insurgent", b => ({
+        ...b,
+        operatives: {
+          op_ins_lead: makeOp("op_ins_lead", "insurgent", { detected: true }),
+          op_ins_pilot: makeOp("op_ins_pilot", "insurgent"),
+          op_heg_lead: makeOp("op_heg_lead", "hegemony"),
+        },
+        possessions: Object.fromEntries(possessions.map(({ id }, i) => [id, {
+          id, zone: "owned" as const, ownerOperativeId: i ? "op_ins_pilot" : "op_ins_lead",
+          confiscatedByRole: null, declaredInContext: null, inoperative: false, usedThisPhaseCount: {},
+        }])),
+      })));
+    submitLive(host, "hegemony", "search.declare", {
+      searchType: "operative", searcherIds: ["op_heg_lead"], declaredItemIds: [],
+    }, campaign, ruleset);
+    const req = host.getWireDecisionRequest("insurgent")!;
+    assert.equal(req.kind, "search.respond");
+    assert.equal(req.context["targetGroupId"], null);
+    const { observed, catalog } = host.getRoleView("insurgent");
+    const legal = createIntentKernel().legalFor(observed, {
+      role: "insurgent", promptId: "response", kind: req.kind, context: req.context,
+    }, catalog);
+    assert.equal(legal.mode, "composed");
+    const response = { declaredItemIds: ["pos_repairable_kit"] };
+    assert.ok(legal.builder.build(response));
+    assert.equal(legal.builder.build({ declaredItemIds: ["pos_hidden"] }), null);
+    const space = buildLegalActionSpace(host.getObservedStateV2("insurgent"),
+      { catalog, ruleset: catalog.ruleset, rulesHash: "search" }, { kind: req.kind, context: req.context });
+    const options = space.enumerate(64).map(a => a.data?.["declaredItemIds"]);
+    assert.ok(options.some(ids => Array.isArray(ids) && ids.length === 1 && ids[0] === "pos_repairable_kit"));
+    assert.ok(!options.some(ids => Array.isArray(ids) && ids.includes("pos_hidden")));
+    submitLive(host, "insurgent", "search.respond", response, campaign, ruleset);
   });
 });

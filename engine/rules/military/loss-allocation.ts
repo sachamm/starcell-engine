@@ -12,6 +12,7 @@ import {
   makePrompt,
   requireBoard,
 } from "../politics/state-helpers.js";
+import { pruneDanglingRevealGrants } from "../effects/helpers.js";
 import { returnToProvincePool } from "../province/economy.js";
 import type { ProvinceBoard, ProvinceEconomyState } from "../province/types.js";
 
@@ -44,10 +45,10 @@ function eliminateUnitWithPoolReturn(
       },
     },
   } as ProvinceBoard;
-  return {
+  return pruneDanglingRevealGrants({
     ...nextState,
     board: returnToProvincePool(normalizedBoard, unitId, campaign),
-  };
+  });
 }
 
 const CANONICAL_ROLES: readonly Role[] = ["insurgent", "hegemony"];

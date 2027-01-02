@@ -54,6 +54,15 @@ import type {
 } from "../../core/state.js";
 import { computeActualController, oppositeRole } from "../queries/tables.js";
 
+export function pruneDanglingRevealGrants(state: GameState): GameState {
+  const { board, revealGrants } = state;
+  if (!board || !revealGrants?.length) return state;
+  const targets = [board.units, board.operatives, board.transports, board.possessions,
+    board.missionGroups, board.planets, board.environs];
+  const retained = revealGrants.filter(g => targets.some(table => Object.hasOwn(table, g.targetEntityId)));
+  return retained.length === revealGrants.length ? state : { ...state, revealGrants: retained };
+}
+
 export function requireBoard(state: GameState): StarSystemBoardState {
   if (state.board === undefined) {
     throw new Error("GameState.board is required for Phase 1 Star System rules.");
