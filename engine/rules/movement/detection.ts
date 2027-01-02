@@ -1,8 +1,11 @@
 import type { OperativeId, PossessionId } from "../../core/ids.js";
 import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState, OperativeState, PossessionState } from "../../core/state.js";
-import type { FrameHandler } from "../contracts.js";
-import { clearDanglingPrisonerGuards, pruneMissionGroupsToActiveMembers } from "../effects/helpers.js";
+import type { DetectionFrame } from "../../core/frames.js";
+import type { FrameHandler, HandlerServices } from "../contracts.js";
+import { activatePossessionMode, canActivatePossessionMode, type ActivationCheckContext } from "../possessions/activation.js";
+import { isOperableOwnedPossession, resolveProvincePossessionDurability } from "../queries/possessions.js";
+import { clearDanglingPrisonerGuards, findPossessionDef, pruneMissionGroupsToActiveMembers } from "../effects/helpers.js";
 import { isDetectionOptional } from "../policies/index.js";
 import {
   appendDomainEvent,
@@ -17,6 +20,114 @@ import {
   buildDetectionProfile,
   resolveDetectionRoll,
 } from "../tables/detection.js";
+
+type Flight = Pick<DetectionFrame, "role" | "pilotId" | "survivorIds" | "declaredItemIds" | "planetId" | "transportId">;
+
+function flightItems(state: GameState, frame: Flight) {
+  const board = requireBoard(state);
+  return [...new Set(frame.declaredItemIds)].filter(id => {
+    const pos = board.possessions[id];
+    const owner = pos?.ownerOperativeId;
+    return pos && isOperableOwnedPossession(pos) && owner != null &&
+      (owner === frame.pilotId || frame.survivorIds.includes(owner)) &&
+      board.operatives[owner]?.role === frame.role && !board.operatives[owner]?.disabledThisPhase;
+  });
+}
+
+// The legacy activation API only accepts stack owners. Limit this temporary
+// stack view to a validated member of the moving cohort.
+function activationView(state: GameState, owner: OperativeState): GameState {
+  const board = requireBoard(state);
+  return owner.lane !== "in_transit" ? state : { ...state, board: { ...board, operatives: {
+    ...board.operatives, [owner.id]: { ...owner, lane: "mission_stack" },
+  } } };
+}
+
+function legCheck(state: GameState, frame: Flight, ruleContext: HandlerServices["context"]): ActivationCheckContext {
+  return {
+    trigger: "on_detection_check", activeTurnRole: state.board?.province?.clock.activeRole ?? state.activeTurnRole ?? frame.role,
+    currentPhase: "movement", evalContext: {
+      ruleContext, actorRole: frame.role, planetId: frame.planetId, memberIds: frame.survivorIds,
+    },
+  };
+}
+
+export function detectionModifiers(state: GameState, frame: Flight, services: HandlerServices) {
+  const board = requireBoard(state);
+  let context = services.context;
+  let declaredItemIds = frame.declaredItemIds;
+  if (board.province && declaredItemIds.length) {
+    declaredItemIds = flightItems(state, frame);
+    const { campaign } = context;
+    const catalog = campaign.possessions;
+    const check = legCheck(state, frame, context);
+    // Providers read all modes on a declared item. Exclude exhausted and
+    // out-of-window modes before calculating the column, without spending a use.
+    const possessions = catalog.possessions.map(def => {
+      if (!declaredItemIds.includes(def.id)) return def;
+      const owner = board.operatives[board.possessions[def.id]!.ownerOperativeId!]!;
+      const view = activationView(state, owner);
+      const modes = def.modes.filter(m => canActivatePossessionMode(view, def.id, m.id, check).ok);
+      return { ...def, modes };
+    });
+    context = { ...context, campaign: { ...campaign, possessions: { ...catalog, possessions } } };
+  }
+  let effectivePdbDelta = 0, extraColumnShift = 0, ignorePilotNavCap = false;
+  for (const mod of services.modifiers.forHook("detection")) {
+    const res = mod.evaluate(state, {
+      planetId: frame.planetId, transportId: frame.transportId, pilotId: frame.pilotId,
+      declaredItemIds, role: frame.role,
+    }, context);
+    if (typeof res["effectivePdbDelta"] === "number") effectivePdbDelta += res["effectivePdbDelta"];
+    if (typeof res["columnShift"] === "number") extraColumnShift += res["columnShift"];
+    if (typeof res["shift"] === "number") extraColumnShift += res["shift"];
+    if (board.province && res["ignorePilotNavCap"] === true) ignorePilotNavCap = true;
+  }
+  return { effectivePdbDelta, extraColumnShift, ignorePilotNavCap };
+}
+
+/** Commit declarations only after the leg is accepted, using the pre-breakdown profile. */
+export function activateDetectionLeg(state: GameState, frame: Flight, services: HandlerServices) {
+  if (state.board?.province === undefined) return state;
+  const { campaign } = services.context;
+  for (const id of flightItems(state, frame)) {
+    const def = findPossessionDef(campaign, id);
+    if (!def) continue;
+    for (const mode of def.modes) {
+      if (mode.trigger !== "on_detection_check" && !(mode.trigger === "passive" &&
+        mode.durability.kind === "breakdown" && mode.durability.rollCadence === "per_use")) continue;
+      const board = requireBoard(state);
+      const pos = board.possessions[id];
+      if (!pos || !isOperableOwnedPossession(pos)) break;
+      const owner = board.operatives[pos.ownerOperativeId!]!;
+      const activationState = activationView(state, owner);
+      const durability = mode.durability.kind === "breakdown" && !def.nonRepairable
+        ? { ...mode.durability, returnToDeck: false } : mode.durability;
+      const activationMode = { ...mode, durability, effects: mode.effects.filter(e => e.kind !== "modify_stat") };
+      const catalog = campaign.possessions;
+      const possessions = catalog.possessions.map(p => p === def
+        ? { ...def, modes: def.modes.map(m => m === mode ? activationMode : m) } : p);
+      const options = { contextTag: "on_detection_check", skipPersistingStatModifiers: true };
+      const check = legCheck(state, frame, {
+        ...services.context, campaign: { ...campaign, possessions: { ...catalog, possessions } },
+      });
+      const result = activatePossessionMode(activationState, id, mode.id, check, options);
+      if (result.state === activationState) continue;
+      const next = requireBoard(result.state);
+      const after = next.possessions[id]!;
+      const disposition = resolveProvincePossessionDurability(def, mode.durability, result.brokeDown);
+      const item = { ...after, ...disposition, ...(disposition.zone === "owned" ? {} :
+        { ownerOperativeId: null, declaredInContext: null }) };
+      const op = next.operatives[owner.id];
+      state = { ...result.state, board: { ...next,
+        operatives: owner.lane === "in_transit" && op?.lane === "mission_stack"
+          ? { ...next.operatives, [owner.id]: { ...op, lane: "in_transit" } } : next.operatives,
+        possessions: { ...next.possessions, [id]: item },
+      } };
+    }
+  }
+  return state;
+}
 
 /**
  * Handles `DetectionFrame` for departure, arrival, and intra-planet transport legs.
@@ -58,31 +169,7 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
     };
   }
 
-  // Evaluate detection modifier hooks (e.g., sensor_scanner from WS-3B)
-  let effectivePdbDelta = 0;
-  let extraColumnShift = 0;
-  for (const mod of services.modifiers.forHook("detection")) {
-    const res = mod.evaluate(
-      state,
-      {
-        planetId: frame.planetId,
-        transportId: frame.transportId,
-        pilotId: frame.pilotId,
-        declaredItemIds: frame.declaredItemIds,
-        role: frame.role,
-      },
-      services.context,
-    );
-    if (typeof res["effectivePdbDelta"] === "number") {
-      effectivePdbDelta += res["effectivePdbDelta"];
-    }
-    if (typeof res["columnShift"] === "number") {
-      extraColumnShift += res["columnShift"];
-    }
-    if (typeof res["shift"] === "number") {
-      extraColumnShift += res["shift"];
-    }
-  }
+  const { effectivePdbDelta, extraColumnShift, ignorePilotNavCap } = detectionModifiers(state, frame, services);
 
   const alreadyDetected =
     pilot.detected ||
@@ -91,7 +178,7 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
   const profile = buildDetectionProfile({
     maneuver: transportDef.maneuver,
     pilotNavigation: pilotDef.navigation,
-    ignorePilotNavCap: transportDef.ignorePilotNavCap ?? false,
+    ignorePilotNavCap: transportDef.ignorePilotNavCap || ignorePilotNavCap,
     baseLevel: frame.baseLevel,
     alreadyDetected,
     effectivePdbDelta,
@@ -219,6 +306,7 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
     }
   }
 
+  state = activateDetectionLeg(state, frame, services);
   // Roll 1d6 on "dice" stream
   const roll = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "detection" });
   const resolution = resolveDetectionRoll(profile, roll.value, config.tableOverrides);
@@ -232,8 +320,49 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
     }
   }
 
-  let nextState: GameState = { ...state, rng: roll.next };
+  let { nextState, survivorIds } = applyDetectionOutcome({ ...state, rng: roll.next }, frame, finalOutcome);
+
+  nextState = appendDomainEvent(nextState, {
+    kind: "detection.resolved",
+    actorRole: detectorRole,
+    visibility: "public",
+    payload: {
+      planetId: frame.planetId,
+      leg: frame.leg,
+      transportId: frame.transportId,
+      die: roll.value,
+      column: profile.finalColumnKey,
+      outcome: finalOutcome,
+      specialAttack: resolution.specialAttack,
+      accumulatedDamage: nextDamage,
+    },
+  });
+
+  return {
+    state: nextState,
+    step: {
+      kind: "complete",
+      result: {
+        frameId: frame.frameId,
+        kind: "detection",
+        status: "completed",
+        payload: {
+          outcome: finalOutcome,
+          specialAttack: resolution.specialAttack,
+          accumulatedDamage: nextDamage,
+          survivorIds,
+        },
+      },
+    },
+  };
+};
+
+export function applyDetectionOutcome(
+  nextState: GameState, frame: Pick<DetectionFrame, "transportId" | "survivorIds">,
+  finalOutcome: NonNullable<DetectionFrame["outcome"]>,
+) {
   const currentBoard = requireBoard(nextState);
+  const transport = currentBoard.transports[frame.transportId]!;
   const nextOps: Record<OperativeId, OperativeState> = { ...currentBoard.operatives };
   const nextPossessions: Record<PossessionId, PossessionState> = { ...currentBoard.possessions };
   const nextTransports = { ...currentBoard.transports };
@@ -244,6 +373,7 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
     nextTransports[frame.transportId] = {
       ...transport,
       zone: "removed",
+      ...(currentBoard.province && { planetId: null, driftSystemId: null, orbitalStackKind: null, currentMilitaryUnitId: null }),
       environId: null,
       ownerOperativeId: null,
       damaged: false,
@@ -255,6 +385,7 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
         nextOps[opId] = {
           ...op,
           lane: "eliminated",
+          ...(currentBoard.province && { planetId: null, driftSystemId: null, orbitalStackKind: null, currentMilitaryUnitId: null }),
           environId: null,
           detected: true,
           transportId: null,
@@ -313,37 +444,5 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
     }),
   );
 
-  nextState = appendDomainEvent(nextState, {
-    kind: "detection.resolved",
-    actorRole: detectorRole,
-    visibility: "public",
-    payload: {
-      planetId: frame.planetId,
-      leg: frame.leg,
-      transportId: frame.transportId,
-      die: roll.value,
-      column: profile.finalColumnKey,
-      outcome: finalOutcome,
-      specialAttack: resolution.specialAttack,
-      accumulatedDamage: nextDamage,
-    },
-  });
-
-  return {
-    state: nextState,
-    step: {
-      kind: "complete",
-      result: {
-        frameId: frame.frameId,
-        kind: "detection",
-        status: "completed",
-        payload: {
-          outcome: finalOutcome,
-          specialAttack: resolution.specialAttack,
-          accumulatedDamage: nextDamage,
-          survivorIds,
-        },
-      },
-    },
-  };
-};
+  return { nextState, survivorIds };
+}
