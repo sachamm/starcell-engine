@@ -19,6 +19,7 @@ import { evaluateOperativeTraits } from "../../core/trait-resolve.js";
 import type { FrameHandler, ProfileProviderFn, RuleContext } from "../contracts.js";
 import { evaluateCondition } from "../effects/conditions.js";
 import {
+  accumulateGroupBonusDrawDelta as sharedAccumulateGroupBonusDrawDelta,
   allocateId,
   appendDomainEvent,
   clearDanglingPrisonerGuards,
@@ -137,15 +138,8 @@ export type ResolvedCombatParticipant =
       readonly sovereignDef: SovereignDef;
     };
 
-/**
- * Clamps mission-group `bonusDrawDelta` accumulation to `[-8, +8]`.
- */
-export function accumulateGroupBonusDrawDelta(
-  currentDelta: number | undefined,
-  delta: number,
-): number {
-  return Math.max(-8, Math.min(8, (currentDelta ?? 0) + delta));
-}
+export { sharedAccumulateGroupBonusDrawDelta as accumulateGroupBonusDrawDelta };
+const accumulateGroupBonusDrawDelta = sharedAccumulateGroupBonusDrawDelta;
 
 function getProvinceSovereign(
   state: GameState,

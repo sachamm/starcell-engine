@@ -984,10 +984,11 @@ test("validateAndResolveCombatItemModes: multi-mode default/explicit, squad reje
   }
 });
 
-test("Creature onEncounter modify_bonus_draws accumulates & clamps [-8, +8] before non_combat early return; 4-case defeated-unique fallback", () => {
+test("Creature onEncounter modify_bonus_draws accumulates & clamps [-16, +16] before non_combat early return; 4-case defeated-unique fallback", () => {
   const { state, context, services } = makeFixture();
-  assert.equal(accumulateGroupBonusDrawDelta(7, 5), 8);
-  assert.equal(accumulateGroupBonusDrawDelta(-6, -5), -8);
+  assert.equal(accumulateGroupBonusDrawDelta(accumulateGroupBonusDrawDelta(accumulateGroupBonusDrawDelta(8, 8), 8), -8), 8);
+  assert.equal(accumulateGroupBonusDrawDelta(16, 8), 16);
+  assert.equal(accumulateGroupBonusDrawDelta(-16, -8), -16);
 
   const nonCombatFrame: OperativeCombatFrame = {
     kind: "operative_combat",

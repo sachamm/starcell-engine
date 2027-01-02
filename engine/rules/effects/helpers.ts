@@ -732,8 +732,8 @@ export function byCreation(a: { creationOrdinal?: number }, b: { creationOrdinal
   return (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0);
 }
 
-export function accumulateGroupBonusDrawDelta(current: number, delta: number): number {
-  return Math.max(-16, Math.min(16, current + delta));
+export function accumulateGroupBonusDrawDelta(current: number | undefined, delta: number): number {
+  return Math.max(-16, Math.min(16, (current ?? 0) + delta));
 }
 
 export function resolveEligibleDeclaredMissionMode(state: GameState, possessionId: PossessionId,
