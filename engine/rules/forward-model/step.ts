@@ -2397,13 +2397,17 @@ function provinceAction<S extends RulesState>(state: S, action: ActionPayload, c
         searchers.reduce((n,id) => n + (state.operativeStatsById?.[id]?.intelligence ?? state.operativeIntelligenceById?.[id] ?? 0),0);
       const config = getHqCooldownConfig("province", state.ruleset);
       const publicSearchStrength = strength + bonus + (env.searchModifier ?? 0);
-      if (military) events.push({ kind: "military.hq_sweep_strength_revealed", data: { environId: env.id, strength,
-        units: forces.map(u => ({ unitId: u.id, templateId: u.templateId, environCombat: u.environCombat })) } });
-      const cell = lookupSearchCell(publicSearchStrength, (env.hidingCapacity ?? 0) + config.concealmentModifier, state.tableOverrides);
-      const { found } = resolveSearchCheck(cell, cell.consumesRng ? roll("sweep") : undefined);
+      const hidingValue = (env.hidingCapacity ?? 0) + config.concealmentModifier;
+      const cell = lookupSearchCell(publicSearchStrength, hidingValue, state.tableOverrides);
+      const die = cell.consumesRng ? roll("sweep") : undefined;
+      const { found } = resolveSearchCheck(cell, die);
       const hq = state.hq, seq = hq.nextFactSeq ?? p.nextFactSeq ?? hq.immutableFacts.length + 1;
       const result = resolveHqSweepResult(seq,{ found, hqPresent: !hq.destroyed && hq.locationEnvironId === env.id,
         environId: env.id, planetId: env.planetId, publicSearchStrength, turn: state.turn, playerTurnOrdinal: p.clock.playerTurnOrdinal });
+      events.push({ kind: "hq.swept", data: { environId: env.id, searchValue: publicSearchStrength,
+        hidingValue, ...(die !== undefined ? { die } : {}), found: result.found } });
+      if (military) events.push({ kind: "military.hq_sweep_strength_revealed", data: { environId: env.id, strength,
+        units: forces.map(u => ({ unitId: u.id, templateId: u.templateId, environCombat: u.environCombat })) } });
       const destroyed = result.found && military && !env.unitIds.some(id => state.units[id]?.role === "insurgent");
       const operatives = applyMissionStackContagion(state.environs[env.id]!.operatives.map(op =>
         searchers.includes(op.id) ? { ...op, detected: true } : op), "hegemony");

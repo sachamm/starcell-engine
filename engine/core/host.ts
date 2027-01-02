@@ -819,6 +819,33 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         const prevOppFp = this.#v2LatestSnapshotByRole?.[role]?.economy?.forcePointsByRole?.[opponentRole];
         if (typeof prevOppFp === "number") {
           this.#frozenPublicFpByViewer[role] = prevOppFp;
+        } else if (
+          !(opponentRole === "insurgent" && board.province?.hq?.mode === "relocatable_extension")
+        ) {
+          // Freshly constructed host mid-window: reconstruct pre-window public FP by adding back uncommitted pending spend.
+          let pendingFpSpent = 0;
+          for (const batch of economy?.pendingPurchases ?? []) {
+            if (
+              batch &&
+              typeof batch === "object" &&
+              (batch as { role?: unknown }).role === opponentRole
+            ) {
+              const committed = (batch as { committedEntryOrders?: unknown }).committedEntryOrders;
+              if (!Array.isArray(committed) || committed.length === 0) {
+                const spent = (batch as { fpSpent?: unknown }).fpSpent;
+                if (typeof spent === "number") {
+                  pendingFpSpent += spent;
+                } else if (Array.isArray((batch as { unitIds?: unknown }).unitIds)) {
+                  for (const uid of (batch as { unitIds: unknown[] }).unitIds) {
+                    const unit = typeof uid === "string" ? board.units[uid] : undefined;
+                    const tpl = unit ? this.#unitTemplatesById.get(unit.templateId) : undefined;
+                    if (tpl) pendingFpSpent += tpl.forcePointCost;
+                  }
+                }
+              }
+            }
+          }
+          this.#frozenPublicFpByViewer[role] = (liveFp[opponentRole] ?? 0) + pendingFpSpent;
         }
       }
     } else {
