@@ -2031,7 +2031,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               eligibleOperativeIds: curBoard.province ? envOps.map(o => o.id) : envOps.map((o) => o.id).sort(compareOrdinal),
               usableCampEnvironIds: campUsableHere ? [targetEnvId] : [],
               reservePoolNonEmpty,
-              ...(!curBoard.province || activeRole === "insurgent" ? { possessionDeckNonEmpty } : {}),
+              ...(!curBoard.province ? { possessionDeckNonEmpty } : {}),
               activeOperativesLteStartingCount,
               eligibleMissionCodes: eligibleMissionCodes.sort(compareOrdinal),
               eligibleCampMissionCodes: eligibleCampMissionCodes.sort(compareOrdinal),

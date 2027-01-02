@@ -167,11 +167,23 @@ export interface ObservedHqTransitViewV2 {
   readonly originPlanetId: PlanetId;
   readonly destinationEnvironId: EnvironId;
   readonly destinationPlanetId: PlanetId;
-  readonly courierOperativeId: OperativeId;
-  readonly courierTransportId: TransportId;
-  readonly initiatedTurn: number;
+  readonly pilotId?: OperativeId;
+  readonly transportId?: TransportId;
+  readonly courierOperativeId?: OperativeId;
+  readonly courierTransportId?: TransportId;
+  readonly initiatedTurn?: number;
+  readonly initiationTurn?: number;
+  readonly initiationPlayerTurnOrdinal?: number;
   readonly departureDetected?: boolean;
+  readonly previouslyRevealed?: boolean;
+  readonly courierDamagedOnDeparture?: boolean;
   readonly alreadyDetected?: boolean;
+  readonly courierAlreadyDetected?: boolean;
+  readonly courierEvasion?: number;
+  readonly courierNav?: number;
+  readonly courierTransportOffense?: number;
+  readonly courierTransportShields?: number;
+  readonly attemptBreakOffOnDeparture?: boolean;
   readonly attemptBreakOffOnArrival?: boolean;
   readonly interruptedPendingCheckpoint?: boolean;
 }
@@ -187,6 +199,7 @@ export type ObservedHqViewV2 =
       readonly destroyed: boolean;
       readonly inTransitDestinationPlanetId: PlanetId | null;
       readonly inTransit?: ObservedHqTransitViewV2 | null;
+      readonly inTransitDetail?: ObservedHqTransitViewV2 | null;
       readonly cooldownRemainingPlayerTurns: number;
       readonly privateBalance: number | null;
       readonly immutableFacts?: readonly ObservedHqImmutableFactV2[];
@@ -200,6 +213,7 @@ export type ObservedHqViewV2 =
       readonly destroyed: boolean;
       readonly disclosedLocationEnvironId: EnvironId | null;
       readonly excludedPlanetIds: readonly PlanetId[];
+      readonly immutableFacts?: readonly ObservedHqImmutableFactV2[];
       readonly nextFactSeq?: number;
     }
   | {
@@ -273,6 +287,29 @@ export interface ObservedSearchContinuationV2 {
 }
 
 export interface ObservedMissionSelectionContinuationV2 {
+  readonly stage?: "choose_environ" | "assign_environ" | "resolve_existing" | "resolving";
+  readonly selectedEnvironId?: EnvironId | null;
+  readonly remainingEnvironIds?: readonly EnvironId[];
+  readonly completedEnvironIds?: readonly EnvironId[];
+  readonly assignRetryCount?: number;
+  readonly eligibleEnvironIds?: readonly EnvironId[];
+  readonly eligibleOperativeIds?: readonly OperativeId[];
+  readonly usableCampEnvironIds?: readonly EnvironId[];
+  readonly eligibleMissionCodes?: readonly string[];
+  readonly eligibleCampMissionCodes?: readonly string[];
+  readonly excludedMissionCodes?: readonly string[];
+  readonly missionCodesByEnviron?: Readonly<
+    Record<
+      EnvironId,
+      {
+        readonly eligibleMissionCodes: readonly string[];
+        readonly eligibleCampMissionCodes: readonly string[];
+        readonly excludedMissionCodes: readonly string[];
+      }
+    >
+  >;
+  readonly activeOperativesLteStartingCount?: boolean;
+  readonly reservePoolNonEmpty?: boolean;
   readonly planetId?: PlanetId;
   readonly environId?: EnvironId;
   readonly missionDefId?: MissionId;
@@ -282,17 +319,38 @@ export interface ObservedMissionSelectionContinuationV2 {
   readonly remainingDominoCount?: number;
 }
 
+export interface ObservedFrozenParticipantBonusV2 {
+  readonly side: "attacker" | "defender";
+  readonly participantId: EntityId;
+  readonly attackStatDelta: number;
+  readonly enduranceDelta: number;
+  readonly groupStatDelta: number;
+  readonly expiresAfterRound: number;
+}
+
+export interface ObservedConfiscatedOwnerMetadataV2 {
+  readonly ownedPossessionIds: readonly PossessionId[];
+  readonly possessionCount: number;
+}
+
 export interface ObservedOperativeCombatContinuationV2 {
   readonly combatScopeId: string;
   readonly source: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
   readonly environId: EnvironId;
   readonly attackerRole: Role | null;
   readonly defenderRole: Role;
+  readonly attackerIds?: readonly EntityId[];
   readonly round: number;
   readonly weaponMode: CombatMode | null;
   readonly objective: CombatObjective | null;
   readonly creatureId?: CreatureId | null;
   readonly creatureWounds?: number;
+  readonly resolvedSquadProfile?: Readonly<Record<string, unknown>>;
+  readonly consecutiveNonProgressRounds?: number;
+  readonly frozenParticipantBonuses?: readonly ObservedFrozenParticipantBonusV2[];
+  readonly combatCaptiveIds?: readonly OperativeId[];
+  readonly confiscatedByCaptive?: Readonly<Record<OperativeId, readonly PossessionId[]>>;
+  readonly confiscatedOwnerMetadata?: Readonly<Record<OperativeId, ObservedConfiscatedOwnerMetadataV2>>;
   readonly activeDefenderIds: readonly EntityId[];
   readonly inactiveDefenderIds: readonly EntityId[];
   readonly returnStage:
@@ -448,6 +506,19 @@ export interface ObservedStateV2 {
   readonly replayFloorObsSeq?: number;
   readonly ownerUnplacedOrOffMapFixedCounts?: Readonly<Record<UnitTemplateId, number>>;
   readonly ownerUnplacedFixedAffinities?: Readonly<Record<UnitTemplateId, ObservedAffinityCounts>>;
+  readonly pendingOffMapRoster?: Readonly<
+    Partial<
+      Record<
+        Role,
+        {
+          readonly operativeIds: readonly OperativeId[];
+          readonly transportIds: readonly TransportId[];
+        }
+      >
+    >
+  >;
+  readonly pendingOffMapEntryByRole?: Readonly<Partial<Record<Role, unknown>>>;
+  readonly itemRespondOptOutsByRole?: Readonly<Partial<Record<Role, readonly string[]>>>;
 }
 
 /**
@@ -456,9 +527,12 @@ export interface ObservedStateV2 {
  * preserving canonical `state.planets` order) as well as legacy full-array `planets`
  * replacement and explicit `null` / `[]` / `{}` Province resets.
  */
-export interface ObservationPatchV2 extends Partial<Omit<ObservedStateV2, "hq">> {
+export interface ObservationPatchV2
+  extends Partial<Omit<ObservedStateV2, "hq" | "pendingOffMapRoster" | "pendingOffMapEntryByRole">> {
   readonly planetDeltas?: readonly ObservedPlanetV2[];
   readonly hq?: ObservedHqViewV2 | null;
+  readonly pendingOffMapRoster?: ObservedStateV2["pendingOffMapRoster"] | null;
+  readonly pendingOffMapEntryByRole?: ObservedStateV2["pendingOffMapEntryByRole"] | null;
 }
 
 export interface ObservationBatch {
@@ -1035,8 +1109,16 @@ function applyObservationPatch(
     nextPlanets = mergePlanetDeltas(nextPlanets ?? state.planets, patch.planetDeltas);
   }
 
+  const baseState = { ...state } as Record<string, unknown>;
+  if (patch.pendingOffMapRoster === null) {
+    delete baseState["pendingOffMapRoster"];
+  }
+  if (patch.pendingOffMapEntryByRole === null) {
+    delete baseState["pendingOffMapEntryByRole"];
+  }
+
   return {
-    ...state,
+    ...(baseState as unknown as ObservedStateV2),
     obsSeq: evt.seq,
     turn: evt.turn,
     phase: evt.phase,
@@ -1200,6 +1282,15 @@ function applyObservationPatch(
       : {}),
     ...(patch.ownerUnplacedFixedAffinities !== undefined
       ? { ownerUnplacedFixedAffinities: deepCloneJson(patch.ownerUnplacedFixedAffinities) }
+      : {}),
+    ...(patch.pendingOffMapRoster !== undefined && patch.pendingOffMapRoster !== null
+      ? { pendingOffMapRoster: deepCloneJson(patch.pendingOffMapRoster) }
+      : {}),
+    ...(patch.pendingOffMapEntryByRole !== undefined && patch.pendingOffMapEntryByRole !== null
+      ? { pendingOffMapEntryByRole: deepCloneJson(patch.pendingOffMapEntryByRole) }
+      : {}),
+    ...(patch.itemRespondOptOutsByRole !== undefined
+      ? { itemRespondOptOutsByRole: deepCloneJson(patch.itemRespondOptOutsByRole) }
       : {}),
   };
 }
@@ -1639,6 +1730,24 @@ export function createObservationDeltaEvent(
   ) {
     patch["ownerUnplacedFixedAffinities"] = deepCloneJson(next.ownerUnplacedFixedAffinities);
   }
+  if (JSON.stringify(prev.pendingOffMapRoster) !== JSON.stringify(next.pendingOffMapRoster)) {
+    patch["pendingOffMapRoster"] =
+      next.pendingOffMapRoster === undefined ? null : deepCloneJson(next.pendingOffMapRoster);
+  }
+  if (
+    JSON.stringify(prev.pendingOffMapEntryByRole) !== JSON.stringify(next.pendingOffMapEntryByRole)
+  ) {
+    patch["pendingOffMapEntryByRole"] =
+      next.pendingOffMapEntryByRole === undefined
+        ? null
+        : deepCloneJson(next.pendingOffMapEntryByRole);
+  }
+  if (
+    next.itemRespondOptOutsByRole !== undefined &&
+    JSON.stringify(prev.itemRespondOptOutsByRole) !== JSON.stringify(next.itemRespondOptOutsByRole)
+  ) {
+    patch["itemRespondOptOutsByRole"] = deepCloneJson(next.itemRespondOptOutsByRole);
+  }
 
   return {
     seq,
@@ -1648,4 +1757,291 @@ export function createObservationDeltaEvent(
     kind,
     body: { patch },
   };
+}
+
+export const MAX_DISCLOSED_POSSESSIONS_PER_ROLE = 64;
+
+export interface DisclosedPossessionEventInput {
+  readonly kind: string;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export interface DisclosedPossessionCatalogHint {
+  readonly nonRepairableById?: ReadonlyMap<PossessionId, boolean>;
+  readonly catalogOrdinalById?: ReadonlyMap<PossessionId, number>;
+}
+
+function asStringId(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function asStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+function asRole(value: unknown): Role | undefined {
+  return value === "insurgent" || value === "hegemony" ? value : undefined;
+}
+
+/**
+ * Purely derives a viewer's `<= 64` disclosed possessions list strictly from
+ * viewer-visible events (never synced from hidden `GameState`).
+ * Handles acquisition, death, capture/confiscation, capture negation, single-use,
+ * breakdown, repair, removal, and deck-return.
+ */
+export function reduceDisclosedPossessionsFromEvents(
+  events: readonly DisclosedPossessionEventInput[],
+  hints: DisclosedPossessionCatalogHint = {},
+  initialEntries: readonly ObservedDisclosedPossessionV2[] = [],
+): readonly ObservedDisclosedPossessionV2[] {
+  const byId = new Map<PossessionId, ObservedDisclosedPossessionV2>();
+  for (const entry of initialEntries) {
+    byId.set(entry.possessionId, { ...entry });
+  }
+  const nonRepairableById = hints.nonRepairableById;
+
+  const upsert = (entry: ObservedDisclosedPossessionV2): void => {
+    // Re-insert so insertion order tracks recency if capping at 64.
+    byId.delete(entry.possessionId);
+    byId.set(entry.possessionId, entry);
+    if (byId.size > MAX_DISCLOSED_POSSESSIONS_PER_ROLE) {
+      const oldest = byId.keys().next().value;
+      if (oldest !== undefined) {
+        byId.delete(oldest);
+      }
+    }
+  };
+
+  for (const evt of events) {
+    const data = evt.data;
+    switch (evt.kind) {
+      case "possession.acquired": {
+        const possessionId = asStringId(data["possessionId"]);
+        if (!possessionId) break;
+        const ownerId = asStringId(data["operativeId"]) ?? asStringId(data["ownerOperativeId"]);
+        upsert({
+          possessionId,
+          disposition: "held",
+          lastKnownOwnerOrCaptorId: ownerId,
+          inoperative: false,
+        });
+        break;
+      }
+      case "possession.breakdown_roll": {
+        const possessionId = asStringId(data["possessionId"]);
+        if (!possessionId) break;
+        const prev = byId.get(possessionId);
+        const ownerId =
+          asStringId(data["operativeId"]) ??
+          asStringId(data["ownerOperativeId"]) ??
+          prev?.lastKnownOwnerOrCaptorId ??
+          null;
+        const brokeDown = data["brokeDown"] === true;
+        if (brokeDown) {
+          if (data["returnedToDeck"] === true) {
+            byId.delete(possessionId);
+          } else if (data["removed"] === true || nonRepairableById?.get(possessionId) === true) {
+            upsert({
+              possessionId,
+              disposition: "removed",
+              lastKnownOwnerOrCaptorId: ownerId,
+              inoperative: false,
+            });
+          } else {
+            upsert({
+              possessionId,
+              disposition: prev?.disposition ?? "held",
+              lastKnownOwnerOrCaptorId: ownerId,
+              inoperative: true,
+              ...(prev?.captorRole !== undefined ? { captorRole: prev.captorRole } : {}),
+            });
+          }
+        } else {
+          upsert({
+            possessionId,
+            disposition: prev?.disposition ?? "held",
+            lastKnownOwnerOrCaptorId: ownerId,
+            inoperative: false,
+            ...(prev?.captorRole !== undefined ? { captorRole: prev.captorRole } : {}),
+          });
+        }
+        break;
+      }
+      case "possession.used":
+      case "possession.activated":
+      case "possession.expended": {
+        const possessionId = asStringId(data["possessionId"]);
+        if (!possessionId) break;
+        const prev = byId.get(possessionId);
+        const ownerId =
+          asStringId(data["operativeId"]) ??
+          asStringId(data["ownerOperativeId"]) ??
+          prev?.lastKnownOwnerOrCaptorId ??
+          null;
+        const removed =
+          evt.kind === "possession.expended" ||
+          data["expended"] === true ||
+          data["removed"] === true ||
+          data["singleUse"] === true;
+        if (data["returnedToDeck"] === true) {
+          byId.delete(possessionId);
+        } else {
+          upsert({
+            possessionId,
+            disposition: removed ? "removed" : (prev?.disposition ?? "held"),
+            lastKnownOwnerOrCaptorId: ownerId,
+            inoperative: removed ? false : (prev?.inoperative ?? false),
+            ...(!removed && prev?.captorRole !== undefined ? { captorRole: prev.captorRole } : {}),
+          });
+        }
+        break;
+      }
+      case "possession.repaired": {
+        const possessionId = asStringId(data["possessionId"]) ?? asStringId(data["itemId"]);
+        if (!possessionId) break;
+        const prev = byId.get(possessionId);
+        upsert({
+          possessionId,
+          disposition: "held",
+          lastKnownOwnerOrCaptorId:
+            asStringId(data["ownerOperativeId"]) ??
+            asStringId(data["operativeId"]) ??
+            prev?.lastKnownOwnerOrCaptorId ??
+            null,
+          inoperative: false,
+        });
+        break;
+      }
+      case "possession.lost":
+      case "possession.removed":
+      case "possession.destroyed": {
+        const possessionId = asStringId(data["possessionId"]);
+        if (!possessionId) break;
+        const prev = byId.get(possessionId);
+        upsert({
+          possessionId,
+          disposition: "removed",
+          lastKnownOwnerOrCaptorId:
+            asStringId(data["operativeId"]) ??
+            asStringId(data["ownerOperativeId"]) ??
+            prev?.lastKnownOwnerOrCaptorId ??
+            null,
+          inoperative: false,
+        });
+        break;
+      }
+      case "possession.returned_to_deck": {
+        const possessionId = asStringId(data["possessionId"]);
+        if (possessionId) {
+          byId.delete(possessionId);
+        }
+        break;
+      }
+      case "possession.confiscated": {
+        const possessionId = asStringId(data["possessionId"]);
+        if (!possessionId) break;
+        const prev = byId.get(possessionId);
+        const captorRole = asRole(data["captorRole"]);
+        upsert({
+          possessionId,
+          disposition: "confiscated",
+          lastKnownOwnerOrCaptorId:
+            asStringId(data["captorId"]) ??
+            asStringId(data["operativeId"]) ??
+            prev?.lastKnownOwnerOrCaptorId ??
+            null,
+          inoperative: prev?.inoperative ?? false,
+          ...(captorRole !== undefined ? { captorRole } : {}),
+        });
+        break;
+      }
+      case "possession.capture_negated":
+      case "possession.returned_from_confiscation":
+      case "opcombat.captures_negated":
+      case "opcombat.round_resolved": {
+        const returnedIds = [
+          ...asStringArray(data["returnedPossessionIds"]),
+          ...asStringArray(data["negatedPossessionIds"]),
+        ];
+        const ownerFallback = asStringId(data["operativeId"]) ?? asStringId(data["captiveId"]);
+        for (const possessionId of returnedIds) {
+          const prev = byId.get(possessionId);
+          upsert({
+            possessionId,
+            disposition: "held",
+            lastKnownOwnerOrCaptorId: ownerFallback ?? prev?.lastKnownOwnerOrCaptorId ?? null,
+            inoperative: prev?.inoperative ?? false,
+          });
+        }
+        if (
+          data["capturesNegated"] === true &&
+          data["confiscatedByCaptive"] !== null &&
+          typeof data["confiscatedByCaptive"] === "object" &&
+          !Array.isArray(data["confiscatedByCaptive"])
+        ) {
+          for (const [captiveId, ids] of Object.entries(
+            data["confiscatedByCaptive"] as Record<string, unknown>,
+          )) {
+            for (const possessionId of asStringArray(ids)) {
+              const prev = byId.get(possessionId);
+              upsert({
+                possessionId,
+                disposition: "held",
+                lastKnownOwnerOrCaptorId: captiveId,
+                inoperative: prev?.inoperative ?? false,
+              });
+            }
+          }
+        }
+        break;
+      }
+      case "operative.captured":
+      case "operative.eliminated":
+      case "operative.killed": {
+        const opId = asStringId(data["operativeId"]);
+        const captorId = asStringId(data["captorId"]) ?? opId;
+        const captorRole = asRole(data["captorRole"]);
+        for (const possessionId of asStringArray(data["confiscatedPossessionIds"])) {
+          const prev = byId.get(possessionId);
+          upsert({
+            possessionId,
+            disposition: "confiscated",
+            lastKnownOwnerOrCaptorId: captorId,
+            inoperative: prev?.inoperative ?? false,
+            ...(captorRole !== undefined ? { captorRole } : {}),
+          });
+        }
+        for (const possessionId of [
+          ...asStringArray(data["lostPossessionIds"]),
+          ...asStringArray(data["removedPossessionIds"]),
+        ]) {
+          const prev = byId.get(possessionId);
+          upsert({
+            possessionId,
+            disposition: "removed",
+            lastKnownOwnerOrCaptorId: opId ?? prev?.lastKnownOwnerOrCaptorId ?? null,
+            inoperative: false,
+          });
+        }
+        for (const possessionId of asStringArray(data["returnedToDeckPossessionIds"])) {
+          byId.delete(possessionId);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const entries = [...byId.values()];
+  if (hints.catalogOrdinalById !== undefined) {
+    const order = hints.catalogOrdinalById;
+    entries.sort(
+      (a, b) =>
+        (order.get(a.possessionId) ?? Number.MAX_SAFE_INTEGER) -
+        (order.get(b.possessionId) ?? Number.MAX_SAFE_INTEGER),
+    );
+  }
+  return entries;
 }

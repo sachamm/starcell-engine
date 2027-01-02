@@ -108,6 +108,8 @@ export interface ProvinceProjectionOptions extends MilitaryProjectionOptions {
   readonly possessionCountsVisible?: boolean;
   /** Viewer-authorized pool snapshot, frozen during concealed purchasing. */
   readonly visibleUnitPoolRemaining?: IdMap<number>;
+  /** Viewer-authorized FP map (redacts Insurgent FP under relocatable_extension and freezes in-window opposing FP). */
+  readonly visibleForcePointsByRole?: Readonly<Partial<Record<Role, number>>>;
 }
 
 function projectHq(slice: ProvinceProjectionInput, role: Role, options: ProvinceProjectionOptions) {
@@ -150,16 +152,55 @@ function projectHq(slice: ProvinceProjectionInput, role: Role, options: Province
   } as const;
 }
 
-function projectEconomy(economy: EconomyInput | undefined, role: Role, options: ProvinceProjectionOptions) {
+export interface ProjectedProvinceEconomy {
+  readonly forcePointsByRole?: Readonly<Partial<Record<Role, number>>>;
+  readonly currentTurnAccrualByRole?: Readonly<Partial<Record<Role, number>>>;
+  readonly purchasedCaps?: Readonly<Partial<Record<Role, IdMap<number>>>>;
+  readonly pdbUpgradesThisTurn?: IdMap<{ placedUp: boolean; levelsRaised: number; fpSpent: number }>;
+  readonly unitPoolRemaining?: IdMap<number>;
+}
+
+function projectEconomy(
+  economy: EconomyInput | undefined,
+  role: Role,
+  hqMode: "disabled" | "fixed_baseline" | "relocatable_extension",
+  options: ProvinceProjectionOptions,
+): ProjectedProvinceEconomy {
   if (!economy) return {};
   const caps = economy.purchasedCaps?.[role];
+  const opponentRole: Role = role === "insurgent" ? "hegemony" : "insurgent";
+  let forcePointsByRole: Partial<Record<Role, number>>;
+  if (options.visibleForcePointsByRole !== undefined) {
+    forcePointsByRole = { ...options.visibleForcePointsByRole };
+  } else {
+    forcePointsByRole = { [role]: economy.forcePointsByRole[role] };
+    // Hegemony FP is public; Insurgent FP is redacted from Hegemony under relocatable_extension.
+    if (role === "insurgent" || hqMode !== "relocatable_extension") {
+      forcePointsByRole[opponentRole] = economy.forcePointsByRole[opponentRole];
+    }
+  }
+  let unitPoolRemaining: Record<string, number>;
+  if (options.visibleUnitPoolRemaining !== undefined) {
+    unitPoolRemaining = { ...options.visibleUnitPoolRemaining };
+  } else if (economy.unitPoolRemaining !== undefined) {
+    unitPoolRemaining = {};
+    for (const [tplId, count] of Object.entries(economy.unitPoolRemaining)) {
+      const tpl = options.unitTemplatesById?.get(tplId);
+      if (tpl !== undefined && tpl.role !== role && tpl.hiddenStrength) {
+        continue;
+      }
+      unitPoolRemaining[tplId] = count;
+    }
+  } else {
+    unitPoolRemaining = {};
+  }
   return {
-    forcePointsByRole: { [role]: economy.forcePointsByRole[role] },
+    forcePointsByRole,
     ...(economy.currentTurnAccrualByRole && { currentTurnAccrualByRole: { [role]: economy.currentTurnAccrualByRole[role] } }),
     ...(caps && { purchasedCaps: { [role]: { ...caps } } }),
     ...(economy.pdbUpgradesThisTurn && { pdbUpgradesThisTurn: Object.fromEntries(
       Object.entries(economy.pdbUpgradesThisTurn).map(([id, entry]) => [id, { ...entry }])) }),
-    unitPoolRemaining: { ...options.visibleUnitPoolRemaining ?? economy.unitPoolRemaining },
+    unitPoolRemaining,
   };
 }
 
@@ -249,7 +290,7 @@ export function projectProvinceSlice(
     }));
   return {
     orbits, driftStacks, sovereigns, withheldUnits,
-    economy: projectEconomy(slice.economy, viewerRole, options),
+    economy: projectEconomy(slice.economy, viewerRole, slice.hq?.mode ?? "disabled", options),
     hq: projectHq(slice, viewerRole, options),
   };
 }

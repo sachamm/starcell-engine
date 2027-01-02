@@ -35,13 +35,20 @@ import {
   buildManifestOrderMaps,
   createObservationDeltaEvent,
   EphemeralHandleTable,
+  reduceDisclosedPossessionsFromEvents,
   stripForbiddenV2Keys,
   toObservedStateV2,
   type ManifestOrderMaps,
   type ObservationBatch,
   type ObservationEvent,
+  type ObservedConfiscatedOwnerMetadataV2,
+  type ObservedDisclosedPossessionV2,
+  type ObservedMissionSelectionContinuationV2,
+  type ObservedOperativeCombatContinuationV2,
+  type ObservedSearchContinuationV2,
   type ObservedStateV2,
 } from "./observation.js";
+import type { AliasFn } from "./projection/military.js";
 import type {
   ConcedeResult,
   PlayerSession,
@@ -51,7 +58,7 @@ import type {
   SessionResult,
   WireDecisionRequest,
 } from "./session.js";
-import type { GameOutcome } from "./frames.js";
+import type { GameOutcome, OperativeCombatFrame, ResolutionFrame, SearchFrame } from "./frames.js";
 import {
   collectConcealedEnemyUnitIds,
   computeCanonicalViewSignature,
@@ -424,6 +431,7 @@ interface SeatBase {
   lastPublicTurnStartObsSeq: number;
   handleTable: ReturnType<EphemeralHandleTable["serialize"]>;
   aliases: readonly { kind: AliasKind; next: number; entries: ReturnType<RuntimeHandles["entriesForKind"]> }[];
+  disclosedPossessions?: readonly ObservedDisclosedPossessionV2[];
 }
 
 export type HostSaveOptions = (Scv3SaveHeaderInput | { readonly header: Scv3SaveHeaderInput }) & {
@@ -539,6 +547,18 @@ function normalizeConcededBoard(board: StarSystemBoardState): StarSystemBoardSta
       preMoveLedger: {}, blockingLedgerByPlanet: {}, driftRecoveryEligibleStackIds: [], resolvingMissionEnvironId: null,
     },
   };
+}
+
+function findLastFrame<T extends ResolutionFrame>(
+  stack: readonly ResolutionFrame[] | undefined,
+  predicate: (frame: ResolutionFrame) => frame is T,
+): T | undefined {
+  if (!stack) return undefined;
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    const frame = stack[i]!;
+    if (predicate(frame)) return frame;
+  }
+  return undefined;
 }
 
 function aliasKind(id: string): AliasKind | null {
@@ -659,6 +679,426 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   #committedInPhase = 0;
   #beforeUndoCount = 0;
   #beforeUndoStack: readonly PhaseRewindCheckpoint[] = [];
+  #frozenPublicPoolByViewer: Record<Role, Readonly<Record<string, number>> | null> = {
+    insurgent: null,
+    hegemony: null,
+  };
+  #frozenPublicFpByViewer: Record<Role, number | null> = {
+    insurgent: null,
+    hegemony: null,
+  };
+  #disclosedPossessionsBaseByRole: Record<Role, readonly ObservedDisclosedPossessionV2[]> = {
+    insurgent: [],
+    hegemony: [],
+  };
+  readonly #possessionCatalogOrdinalById: ReadonlyMap<string, number>;
+  readonly #possessionNonRepairableById: ReadonlyMap<string, boolean>;
+
+  #makeProvinceAliasFn(role: Role): AliasFn {
+    return (id, kind) => {
+      if (kind === "scope") {
+        return this.#runtimeHandles[role].toAlias("scope", id);
+      }
+      const detected = aliasKind(id);
+      return detected ? this.#runtimeHandles[role].toAlias(detected, id) : id;
+    };
+  }
+
+  #isOpposingPurchaseWindowConcealed(
+    board: StarSystemBoardState,
+    viewerRole: Role,
+  ): boolean {
+    const province = board.province;
+    if (!province) return false;
+    const opponentRole: Role = viewerRole === "insurgent" ? "hegemony" : "insurgent";
+    const win = this.#state.activeDecisionWindow;
+    if (win) {
+      const prompts = win.mode === "single" ? [win.prompt] : win.prompts;
+      for (const p of prompts) {
+        if (
+          p.role === opponentRole &&
+          (p.kind === "province.purchaseUnits" || p.kind === "province.deployReinforcements")
+        ) {
+          return true;
+        }
+      }
+    }
+    const batches = province.economy?.pendingPurchases;
+    if (Array.isArray(batches)) {
+      for (const batch of batches) {
+        if (
+          batch &&
+          typeof batch === "object" &&
+          (batch as { role?: unknown }).role === opponentRole
+        ) {
+          const committed = (batch as { committedEntryOrders?: unknown }).committedEntryOrders;
+          if (!Array.isArray(committed) || committed.length === 0) {
+            return true;
+          }
+        }
+      }
+    }
+    const purchasingComplete = (province.economy as { purchasingComplete?: unknown } | undefined)
+      ?.purchasingComplete;
+    if (
+      province.clock.activeRole === opponentRole &&
+      purchasingComplete === false &&
+      this.#state.frameStack?.some(
+        (f) => f.kind === "province_setup_stage" || f.kind === "province_turn_economy",
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  #computeProvinceVisiblePoolAndFp(
+    board: StarSystemBoardState,
+    role: Role,
+  ): {
+    readonly visibleUnitPoolRemaining: Readonly<Record<string, number>>;
+    readonly visibleForcePointsByRole: Readonly<Partial<Record<Role, number>>>;
+  } {
+    const province = board.province!;
+    const economy = province.economy;
+    const opponentRole: Role = role === "insurgent" ? "hegemony" : "insurgent";
+    const hqMode = province.hq?.mode ?? this.#getRulesetConfig().hqMode ?? "disabled";
+    const concealed = this.#isOpposingPurchaseWindowConcealed(board, role);
+
+    const livePool = economy?.poolRemainingByTemplate ?? {};
+    const liveFp = economy?.forcePointsByRole ?? board.forcePointsByRole ?? { insurgent: 0, hegemony: 0 };
+
+    // Capture or clear frozen pre-window public snapshots for opposing hiddenStrength:false pools & FP.
+    if (concealed) {
+      if (this.#frozenPublicPoolByViewer[role] === null) {
+        const prevPool = this.#v2LatestSnapshotByRole?.[role]?.economy?.poolRemainingByTemplate;
+        if (prevPool !== undefined) {
+          const captured: Record<string, number> = {};
+          for (const [tplId, count] of Object.entries(prevPool)) {
+            const tpl = this.#unitTemplatesById.get(tplId);
+            if (tpl !== undefined && tpl.role === opponentRole && !tpl.hiddenStrength) {
+              captured[tplId] = count;
+            }
+          }
+          this.#frozenPublicPoolByViewer[role] = captured;
+        } else {
+          // Freshly constructed host mid-window: reconstruct pre-window pool by adding back uncommitted pending units.
+          const pendingByTpl = new Map<string, number>();
+          const batches = economy?.pendingPurchases ?? [];
+          for (const batch of batches) {
+            if (
+              batch &&
+              typeof batch === "object" &&
+              (batch as { role?: unknown }).role === opponentRole
+            ) {
+              const committed = (batch as { committedEntryOrders?: unknown }).committedEntryOrders;
+              const unitIds = (batch as { unitIds?: unknown }).unitIds;
+              if ((!Array.isArray(committed) || committed.length === 0) && Array.isArray(unitIds)) {
+                for (const uid of unitIds) {
+                  if (typeof uid !== "string") continue;
+                  const unit = board.units[uid];
+                  if (unit) {
+                    pendingByTpl.set(unit.templateId, (pendingByTpl.get(unit.templateId) ?? 0) + 1);
+                  }
+                }
+              }
+            }
+          }
+          const reconstructed: Record<string, number> = {};
+          for (const [tplId, count] of Object.entries(livePool)) {
+            const tpl = this.#unitTemplatesById.get(tplId);
+            if (tpl !== undefined && tpl.role === opponentRole && !tpl.hiddenStrength) {
+              reconstructed[tplId] = count + (pendingByTpl.get(tplId) ?? 0);
+            }
+          }
+          this.#frozenPublicPoolByViewer[role] = reconstructed;
+        }
+      }
+      if (this.#frozenPublicFpByViewer[role] === null) {
+        const prevOppFp = this.#v2LatestSnapshotByRole?.[role]?.economy?.forcePointsByRole?.[opponentRole];
+        if (typeof prevOppFp === "number") {
+          this.#frozenPublicFpByViewer[role] = prevOppFp;
+        }
+      }
+    } else {
+      this.#frozenPublicPoolByViewer[role] = null;
+      this.#frozenPublicFpByViewer[role] = null;
+    }
+
+    const visibleUnitPoolRemaining: Record<string, number> = {};
+    const frozenOppPool = this.#frozenPublicPoolByViewer[role];
+    for (const [tplId, count] of Object.entries(livePool)) {
+      const tpl = this.#unitTemplatesById.get(tplId);
+      if (tpl === undefined || tpl.role === role) {
+        visibleUnitPoolRemaining[tplId] = count;
+        continue;
+      }
+      // Opposing hiddenStrength: true templates are ALWAYS redacted.
+      if (tpl.hiddenStrength) {
+        continue;
+      }
+      // Opposing hiddenStrength: false templates freeze during concealed purchase windows.
+      if (concealed && frozenOppPool !== null && Object.hasOwn(frozenOppPool, tplId)) {
+        visibleUnitPoolRemaining[tplId] = frozenOppPool[tplId]!;
+      } else if (!concealed) {
+        visibleUnitPoolRemaining[tplId] = count;
+      }
+    }
+    if (concealed && frozenOppPool !== null) {
+      for (const [tplId, count] of Object.entries(frozenOppPool)) {
+        if (!Object.hasOwn(visibleUnitPoolRemaining, tplId)) {
+          visibleUnitPoolRemaining[tplId] = count;
+        }
+      }
+    }
+
+    const visibleForcePointsByRole: Partial<Record<Role, number>> = {
+      [role]: liveFp[role],
+    };
+    if (role === "hegemony" && hqMode === "relocatable_extension") {
+      // Insurgent FP is strictly redacted from Hegemony under relocatable_extension.
+    } else if (concealed) {
+      const frozenOppFp = this.#frozenPublicFpByViewer[role];
+      if (frozenOppFp !== null) {
+        visibleForcePointsByRole[opponentRole] = frozenOppFp;
+      }
+    } else {
+      visibleForcePointsByRole[opponentRole] = liveFp[opponentRole];
+    }
+
+    return { visibleUnitPoolRemaining, visibleForcePointsByRole };
+  }
+
+  #projectSearchContinuation(
+    role: Role,
+    wireReq: WireDecisionRequest | null,
+  ): ObservedSearchContinuationV2 | null {
+    const frame = findLastFrame(
+      this.#state.frameStack,
+      (f): f is SearchFrame => f.kind === "search",
+    );
+    if (!frame || frame.returnStage === "complete") {
+      return null;
+    }
+    const isHqSweep =
+      wireReq?.kind === "hq.sweep" ||
+      (frame as SearchFrame & { readonly isHqSweep?: boolean }).isHqSweep === true;
+    return {
+      searchScopeId: this.#runtimeHandles[role].toAlias("scope", frame.frameId),
+      searchingRole: frame.searchingRole,
+      targetEnvironId: frame.targetEnvironId,
+      targetGroupId: frame.targetGroupId,
+      remainingSearchTypes: [...frame.remainingSearchTypes],
+      chosenOrder: [...frame.chosenOrder],
+      returnStage: frame.returnStage,
+      ...(isHqSweep ? { isHqSweep: true } : {}),
+    };
+  }
+
+  #projectOperativeCombatContinuation(
+    board: StarSystemBoardState,
+    role: Role,
+  ): ObservedOperativeCombatContinuationV2 | null {
+    const frame = findLastFrame(
+      this.#state.frameStack,
+      (f): f is OperativeCombatFrame => f.kind === "operative_combat",
+    );
+    if (!frame || frame.returnStage === "complete") {
+      return null;
+    }
+    const rawConfiscated = frame.modifiers["confiscatedByCaptive"];
+    const authorizedConfiscated: Record<string, readonly string[]> = {};
+    if (rawConfiscated && typeof rawConfiscated === "object" && !Array.isArray(rawConfiscated)) {
+      for (const [captiveId, rawIds] of Object.entries(rawConfiscated as Record<string, unknown>)) {
+        if (!Array.isArray(rawIds)) continue;
+        const posIds = rawIds.filter((id): id is string => typeof id === "string" && id.length > 0);
+        const captiveRole = board.operatives[captiveId]?.role;
+        const authorized =
+          captiveRole === role ||
+          frame.attackerRole === role ||
+          posIds.some((pid) => board.possessions[pid]?.confiscatedByRole === role);
+        if (authorized) {
+          authorizedConfiscated[captiveId] = [...posIds];
+        }
+      }
+    }
+
+    const ownerMetadata: Record<string, ObservedConfiscatedOwnerMetadataV2> = {};
+    const rawOwnerMeta = frame.modifiers["confiscatedOwnerMetadata"];
+    if (rawOwnerMeta && typeof rawOwnerMeta === "object" && !Array.isArray(rawOwnerMeta)) {
+      for (const [captiveId, meta] of Object.entries(rawOwnerMeta as Record<string, unknown>)) {
+        if (board.operatives[captiveId]?.role !== role) continue;
+        if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+          const rec = meta as Record<string, unknown>;
+          const ids = Array.isArray(rec["ownedPossessionIds"])
+            ? rec["ownedPossessionIds"].filter((id): id is string => typeof id === "string")
+            : [];
+          const count =
+            typeof rec["possessionCount"] === "number" ? rec["possessionCount"] : ids.length;
+          ownerMetadata[captiveId] = { ownedPossessionIds: ids, possessionCount: count };
+        }
+      }
+    } else if (Object.keys(authorizedConfiscated).length > 0) {
+      for (const [captiveId, posIds] of Object.entries(authorizedConfiscated)) {
+        if (board.operatives[captiveId]?.role === role) {
+          ownerMetadata[captiveId] = {
+            ownedPossessionIds: [...posIds],
+            possessionCount: posIds.length,
+          };
+        }
+      }
+    }
+
+    const resolvedSquadProfile =
+      frame.modifiers["resolvedSquadProfile"] &&
+      typeof frame.modifiers["resolvedSquadProfile"] === "object" &&
+      !Array.isArray(frame.modifiers["resolvedSquadProfile"])
+        ? deepCloneJson(frame.modifiers["resolvedSquadProfile"] as Readonly<Record<string, unknown>>)
+        : undefined;
+    const creatureId =
+      typeof frame.modifiers["creatureId"] === "string" ? frame.modifiers["creatureId"] : undefined;
+    const creatureWounds =
+      typeof frame.modifiers["creatureWounds"] === "number"
+        ? frame.modifiers["creatureWounds"]
+        : undefined;
+
+    return {
+      combatScopeId: this.#runtimeHandles[role].toAlias("scope", frame.frameId),
+      source: frame.source,
+      environId: frame.environId,
+      attackerRole: frame.attackerRole,
+      defenderRole: frame.defenderRole,
+      ...(frame.source !== "squad" ? { attackerIds: [...frame.attackerIds] } : {}),
+      round: frame.round,
+      weaponMode: frame.weaponMode,
+      objective: frame.objective,
+      ...(creatureId !== undefined ? { creatureId } : {}),
+      ...(creatureWounds !== undefined ? { creatureWounds } : {}),
+      ...(resolvedSquadProfile !== undefined ? { resolvedSquadProfile } : {}),
+      ...(frame.consecutiveNonProgressRounds !== undefined
+        ? { consecutiveNonProgressRounds: frame.consecutiveNonProgressRounds }
+        : {}),
+      ...(frame.frozenParticipantBonuses !== undefined
+        ? { frozenParticipantBonuses: deepCloneJson(frame.frozenParticipantBonuses) }
+        : {}),
+      ...(frame.combatCaptiveIds.length > 0 ? { combatCaptiveIds: [...frame.combatCaptiveIds] } : {}),
+      ...(Object.keys(authorizedConfiscated).length > 0
+        ? { confiscatedByCaptive: authorizedConfiscated }
+        : {}),
+      ...(Object.keys(ownerMetadata).length > 0
+        ? { confiscatedOwnerMetadata: ownerMetadata }
+        : {}),
+      activeDefenderIds: [...frame.activeDefenderIds],
+      inactiveDefenderIds: [...frame.inactiveDefenderIds],
+      returnStage: frame.returnStage,
+    };
+  }
+
+  #projectMissionSelectionContinuation(
+    board: StarSystemBoardState,
+    role: Role,
+    wireReq: WireDecisionRequest | null,
+  ): ObservedMissionSelectionContinuationV2 | null | undefined {
+    const province = board.province;
+    if (!province) return undefined;
+    const phasingRole = province.clock.activeRole;
+    if (role !== phasingRole) {
+      // Strictly omitted for non-phasing opponent; clear to null only if transitioning from non-null.
+      const prev = this.#v2LatestSnapshotByRole?.[role]?.missionSelectionContinuation;
+      return prev !== undefined && prev !== null ? null : undefined;
+    }
+
+    const inMissionPhase =
+      province.clock.phase === "active_missions" || board.activeTurnPhase === "mission";
+    const resolvingEnvId = province.resolvingMissionEnvironId ?? null;
+    const hasMissionFrame = Boolean(
+      this.#state.frameStack?.some(
+        (f) =>
+          f.kind === "mission_environ" ||
+          f.kind === "mission_card" ||
+          f.kind === "mission_group_resolution" ||
+          f.kind === "bonus_draw_batch" ||
+          f.kind === "mission_cleanup",
+      ),
+    );
+    if (!inMissionPhase && resolvingEnvId === null && !hasMissionFrame) {
+      return null;
+    }
+
+    const extBoard = board as StarSystemBoardState & {
+      readonly completedMissionEnvironIds?: readonly string[];
+      readonly selectedMissionEnvironId?: string | null;
+      readonly rejectedMissionCodesByEnviron?: Readonly<Record<string, readonly string[]>>;
+      readonly missionAssignRetryCount?: number;
+    };
+
+    const hasExistingGroups = Object.values(board.missionGroups).some(
+      (g) => g.role === role && !g.completed && !g.aborted,
+    );
+
+    let stage: "choose_environ" | "assign_environ" | "resolve_existing" | "resolving" | null = null;
+    if (wireReq?.kind === "missions.chooseEnviron") {
+      stage = "choose_environ";
+    } else if (wireReq?.kind === "missions.assign") {
+      stage = "assign_environ";
+    } else if (resolvingEnvId !== null || hasMissionFrame) {
+      stage = "resolving";
+    } else if (hasExistingGroups) {
+      stage = "resolve_existing";
+    } else if (extBoard.selectedMissionEnvironId != null) {
+      stage = "assign_environ";
+    }
+
+    if (stage === null) {
+      return null;
+    }
+
+    const ctx = wireReq?.context ?? {};
+    const strArr = (val: unknown): string[] =>
+      Array.isArray(val) ? val.filter((x): x is string => typeof x === "string") : [];
+
+    const completedEnvironIds = [...(extBoard.completedMissionEnvironIds ?? [])];
+    const completedSet = new Set(completedEnvironIds);
+    const eligibleEnvironIds = strArr(ctx["eligibleEnvironIds"]);
+    const remainingFromCtx = strArr(ctx["remainingEnvironIds"]);
+    const remainingEnvironIds =
+      remainingFromCtx.length > 0
+        ? remainingFromCtx
+        : eligibleEnvironIds.filter((e) => !completedSet.has(e));
+    const selectedEnvironId =
+      resolvingEnvId ??
+      extBoard.selectedMissionEnvironId ??
+      (typeof ctx["environId"] === "string" ? ctx["environId"] : null);
+    const excludedFromCtx = strArr(ctx["excludedMissionCodes"]);
+    const excludedMissionCodes =
+      excludedFromCtx.length > 0
+        ? excludedFromCtx
+        : selectedEnvironId !== null
+          ? [...(extBoard.rejectedMissionCodesByEnviron?.[selectedEnvironId] ?? [])]
+          : [];
+
+    return {
+      stage,
+      selectedEnvironId,
+      remainingEnvironIds,
+      completedEnvironIds,
+      ...(typeof extBoard.missionAssignRetryCount === "number"
+        ? { assignRetryCount: extBoard.missionAssignRetryCount }
+        : {}),
+      eligibleEnvironIds,
+      eligibleOperativeIds: strArr(ctx["eligibleOperativeIds"]),
+      usableCampEnvironIds: strArr(ctx["usableCampEnvironIds"]),
+      eligibleMissionCodes: strArr(ctx["eligibleMissionCodes"]),
+      eligibleCampMissionCodes: strArr(ctx["eligibleCampMissionCodes"]),
+      excludedMissionCodes,
+      ...(typeof ctx["activeOperativesLteStartingCount"] === "boolean"
+        ? { activeOperativesLteStartingCount: ctx["activeOperativesLteStartingCount"] }
+        : {}),
+      ...(typeof ctx["reservePoolNonEmpty"] === "boolean"
+        ? { reservePoolNonEmpty: ctx["reservePoolNonEmpty"] }
+        : {}),
+    };
+  }
 
   #visibleCursor(role: Role, state = this.#state): number {
     return this.#eventPrefixDigest.visibleCountByRole[role] + countVisibleEventsForRole(state.events, role);
@@ -700,7 +1140,17 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#drafts[role].set(key, draftResumeKey);
     }
     return { ...prompt, kind, draftResumeKey, context: {
-      ...projectPromptContext(kind, raw, { isProvince: true, viewerRole: role, promptRole: role }),
+      ...projectPromptContext(kind, raw, {
+        isProvince: true,
+        viewerRole: role,
+        promptRole: role,
+        ...(state.board?.province?.clock?.activeRole !== undefined
+          ? {
+              phasingRole: state.board.province.clock.activeRole,
+              activeTurnRole: state.board.province.clock.activeRole,
+            }
+          : {}),
+      }),
       availableKinds: [...available],
     } };
   }
@@ -834,6 +1284,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ? deepCloneJson(this.#initialGenesisState.revealGrants)
         : undefined;
     this.#v2OrderMaps = buildManifestOrderMaps(this.#catalog);
+    this.#possessionCatalogOrdinalById = new Map(
+      this.#catalog.possessions.map((p, idx) => [p.id, idx] as const),
+    );
+    this.#possessionNonRepairableById = new Map(
+      this.#catalog.possessions.map((p) => [p.id, p.nonRepairable === true] as const),
+    );
     this.#initV2Streams();
     if (this.#state.board?.province) this.#captureCheckpoint();
   }
@@ -1262,6 +1718,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ruleset: this.#getRulesetConfig(),
       unitTemplatesById: this.#unitTemplatesById,
       arrivalCatalog: this.#catalog,
+      ...(state.board?.province !== undefined ? { aliasFn: this.#makeProvinceAliasFn(role) } : {}),
       ...(committedRoles !== undefined ? { barrierCommittedRoles: committedRoles } : {}),
       ...(seatToken !== undefined ? { seatPromptToken: seatToken } : {}),
       undoStatus,
@@ -1517,6 +1974,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     let matchedPrompt: VisiblePrompt | undefined;
     let internalPromptId: PromptId;
     const expectedSeatToken = this.#promptTokens.activeTokenByRole[role]?.publicToken;
+    const isProvinceSubmission = this.#state.board?.province !== undefined;
+    const submissionPhasingRole = isProvinceSubmission
+      ? (this.#state.board?.province?.clock?.activeRole ?? this.#state.activeTurnRole)
+      : this.#state.activeTurnRole;
     if (window.mode === "single") {
       if (window.prompt.role !== role) {
         return makeSeatError("UNEXPECTED_ROLE");
@@ -1529,7 +1990,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         promptId: expectedSeatToken,
         role: window.prompt.role,
         kind: window.prompt.kind,
-        context: projectPromptContext(window.prompt.kind, window.prompt.context),
+        context: projectPromptContext(window.prompt.kind, window.prompt.context, {
+          isProvince: isProvinceSubmission,
+          viewerRole: role,
+          promptRole: window.prompt.role,
+          ...(submissionPhasingRole !== undefined
+            ? { phasingRole: submissionPhasingRole, activeTurnRole: submissionPhasingRole }
+            : {}),
+        }),
       };
     } else {
       const rolePrompt = window.prompts.find((p) => p.role === role);
@@ -1544,7 +2012,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         promptId: expectedSeatToken,
         role: rolePrompt.role,
         kind: rolePrompt.kind,
-        context: projectPromptContext(rolePrompt.kind, rolePrompt.context),
+        context: projectPromptContext(rolePrompt.kind, rolePrompt.context, {
+          isProvince: isProvinceSubmission,
+          viewerRole: role,
+          promptRole: rolePrompt.role,
+          ...(submissionPhasingRole !== undefined
+            ? { phasingRole: submissionPhasingRole, activeTurnRole: submissionPhasingRole }
+            : {}),
+        }),
       };
     }
 
@@ -3471,15 +3946,20 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     }
     if (board?.province) {
       const economy = board.province.economy;
+      const { visibleUnitPoolRemaining, visibleForcePointsByRole } =
+        this.#computeProvinceVisiblePoolAndFp(board, role);
       const projected = projectProvinceSlice({ ...board, province: { ...board.province,
         ...(economy && { economy: { ...economy, forcePointsByRole: economy.forcePointsByRole ??
           board.forcePointsByRole ?? { insurgent: 0, hegemony: 0 } } }),
       } }, role, {
+        aliasFn: this.#makeProvinceAliasFn(role),
+        currentTurn: this.#state.turn,
         unitTemplatesById: this.#unitTemplatesById,
         ...(this.#state.revealGrants && { revealGrants: this.#state.revealGrants }),
         keepMobileRevealed: ruleset.variantFlags.keepMobileRevealed,
         possessionCountsVisible: ruleset.visibility.possessionCountsVisible,
-        visibleUnitPoolRemaining: economy?.poolRemainingByTemplate ?? {},
+        visibleUnitPoolRemaining,
+        visibleForcePointsByRole,
       })!;
       const table = this.#runtimeHandles[role];
       const contacts = new Set<string>();
@@ -3521,12 +4001,80 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         operatives: stack.operatives, transports: transports(stack.transports),
       }));
       table.pruneInactiveEntries({ concealedStack: contacts });
+
+      // Owner-only inoperative possessions (sorted by catalog ordinal).
+      const inoperativePossessionIds = Object.values(board.possessions)
+        .filter((p) => {
+          if (p.zone !== "owned" || p.ownerOperativeId === null) return false;
+          if (board.operatives[p.ownerOperativeId]?.role !== role) return false;
+          return (p as { readonly inoperative?: boolean }).inoperative === true;
+        })
+        .map((p) => p.id)
+        .sort(
+          (a, b) =>
+            (this.#possessionCatalogOrdinalById.get(a) ?? Number.MAX_SAFE_INTEGER) -
+            (this.#possessionCatalogOrdinalById.get(b) ?? Number.MAX_SAFE_INTEGER),
+        );
+
+      // Complete owner-only itemRespondOptOutsByRole (strictly [viewerRole]).
+      const itemRespondOptOutsByRole: Readonly<Partial<Record<Role, readonly string[]>>> = {
+        [role]: [...(board.itemRespondOptOutsByRole[role] ?? [])],
+      };
+
+      // Owner-only pendingOffMapRoster and pendingOffMapEntryByRole (strictly [viewerRole]).
+      const ownRoster = board.pendingOffMapRoster?.[role];
+      const pendingOffMapRoster =
+        ownRoster && (ownRoster.operativeIds.length > 0 || ownRoster.transportIds.length > 0)
+          ? {
+              [role]: {
+                operativeIds: [...ownRoster.operativeIds],
+                transportIds: [...ownRoster.transportIds],
+              },
+            }
+          : undefined;
+      const ownPendingEntry = board.province.pendingOffMapEntryByRole?.[role];
+      const pendingOffMapEntryByRole =
+        ownPendingEntry !== undefined ? { [role]: deepCloneJson(ownPendingEntry) } : undefined;
+
+      // Viewer-visible-only disclosedPossessionsByRole (<= 64 entries, event-only, never from hidden GameState).
+      const disclosedForViewer = reduceDisclosedPossessionsFromEvents(
+        this.#projectedEventsByRole[role],
+        {
+          nonRepairableById: this.#possessionNonRepairableById,
+          catalogOrdinalById: this.#possessionCatalogOrdinalById,
+        },
+        this.#disclosedPossessionsBaseByRole[role],
+      );
+      const disclosedPossessionsByRole = {
+        insurgent: role === "insurgent" ? disclosedForViewer : [],
+        hegemony: role === "hegemony" ? disclosedForViewer : [],
+      };
+
+      const searchContinuation = this.#projectSearchContinuation(role, wireReq);
+      const operativeCombatContinuation = this.#projectOperativeCombatContinuation(board, role);
+      const missionSelectionContinuation = this.#projectMissionSelectionContinuation(
+        board,
+        role,
+        wireReq,
+      );
+
       return this.#alias(role, { ...baseV2, planets, orbits, driftStacks, hq: projected.hq,
         turnSlot: board.province.clock.turnSlot, playerTurnOrdinal: board.province.clock.playerTurnOrdinal,
         withheldUnits: projected.withheldUnits, oncePerGameCreaturesUsed: board.oncePerGameCreaturesUsed,
+        inoperativePossessionIds,
+        itemRespondOptOutsByRole,
+        disclosedPossessionsByRole,
+        searchContinuation,
+        operativeCombatContinuation,
+        ...(missionSelectionContinuation !== undefined ? { missionSelectionContinuation } : {}),
+        ...(pendingOffMapRoster !== undefined ? { pendingOffMapRoster } : {}),
+        ...(pendingOffMapEntryByRole !== undefined ? { pendingOffMapEntryByRole } : {}),
         ...(economy && { economy: {
-          forcePointsByRole: { [role]: economy.forcePointsByRole?.[role] ?? board.forcePointsByRole?.[role] ?? 0 },
-          poolRemainingByTemplate: economy.poolRemainingByTemplate ?? {},
+          forcePointsByRole: projected.economy.forcePointsByRole ?? visibleForcePointsByRole,
+          poolRemainingByTemplate: projected.economy.unitPoolRemaining ?? visibleUnitPoolRemaining,
+          ...(projected.economy.purchasedCaps !== undefined
+            ? { purchasedCaps: projected.economy.purchasedCaps }
+            : {}),
         } }),
         ...(board.publicEliminatedUnitCountsByTemplate && { publicEliminatedUnitCountsByTemplate: board.publicEliminatedUnitCountsByTemplate }),
         ...(board.publicEliminatedUnitCountsByAffinity && { publicEliminatedUnitCountsByAffinity: board.publicEliminatedUnitCountsByAffinity }),
@@ -3691,6 +4239,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
 
   #seatBase(role: Role) {
     const table = this.#runtimeHandles[role];
+    const disclosed = this.#v2LatestSnapshotByRole[role].disclosedPossessionsByRole?.[role] ?? [];
     return {
       obsSeq: this.#v2LatestSnapshotByRole[role].obsSeq,
       promptOrdinal: this.#v2PromptOrdinalsByRole[role],
@@ -3699,6 +4248,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       aliases: ALIAS_KINDS.map(kind => ({
         kind, next: table.getNextAliasOrdinal(kind), entries: table.entriesForKind(kind),
       })),
+      ...(disclosed.length > 0 ? { disclosedPossessions: deepCloneJson(disclosed) } : {}),
     };
   }
 
@@ -3797,6 +4347,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     }
     this.#runtimeHandles[role] = table;
     this.#v2HandleTables[role] = EphemeralHandleTable.restore(base.handleTable);
+    this.#disclosedPossessionsBaseByRole[role] = base.disclosedPossessions
+      ? deepCloneJson(base.disclosedPossessions)
+      : [];
     this.#v2PromptOrdinalsByRole[role] = base.promptOrdinal;
     this.#v2TokenCounterByRole[role] = base.promptOrdinal;
     this.#lastPublicTurnStartObsSeqByRole[role] = base.lastPublicTurnStartObsSeq;
@@ -3835,6 +4388,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#replayFloorObsSeqByRole = sandbox.#replayFloorObsSeqByRole;
     this.#importedViewerObsSeqByRole = sandbox.#importedViewerObsSeqByRole;
     this.#lastPublicTurnStartObsSeqByRole = sandbox.#lastPublicTurnStartObsSeqByRole;
+    this.#disclosedPossessionsBaseByRole = sandbox.#disclosedPossessionsBaseByRole;
+    this.#frozenPublicPoolByViewer = sandbox.#frozenPublicPoolByViewer;
+    this.#frozenPublicFpByViewer = sandbox.#frozenPublicFpByViewer;
     this.#playbackBase = sandbox.#playbackBase;
     this.#v2EventsByRole = sandbox.#v2EventsByRole;
     this.#v2LatestSnapshotByRole = sandbox.#v2LatestSnapshotByRole;
@@ -3985,8 +4541,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       }
     }
     if (this.#state.board?.province) {
+      const phasingRole = this.#state.board.province.clock.activeRole;
       const visible = this.#hubPrompt(this.#state, { ...prompt,
-        context: projectPromptContext(prompt.kind, context, { isProvince: true, viewerRole: role, promptRole: role }) });
+        context: projectPromptContext(prompt.kind, context, {
+          isProvince: true,
+          viewerRole: role,
+          promptRole: role,
+          phasingRole,
+          activeTurnRole: phasingRole,
+        }) });
       return { promptOrdinal: tokenInfo.promptOrdinal, decisionToken: tokenInfo.decisionToken,
         kind: visible.kind, deadlinePhase: this.#state.phase, context: this.#alias(role, visible.context),
         ...(visible.draftResumeKey && { draftResumeKey: visible.draftResumeKey }) };
@@ -3996,7 +4559,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       decisionToken: tokenInfo.decisionToken,
       kind: prompt.kind,
       deadlinePhase: this.#state.phase,
-      context: projectPromptContext(prompt.kind, context),
+      context: projectPromptContext(prompt.kind, context, {
+        isProvince: false,
+        viewerRole: role,
+        promptRole: role,
+      }),
     };
   }
 
