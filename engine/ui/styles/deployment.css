@@ -7,7 +7,8 @@
   color: var(--sp-gold);
   background: transparent;
   border: 0;
-  min-height: 26px;
+  min-height: 32px;
+  min-width: 32px;
   padding: 1px 0;
   text-decoration: underline dotted;
   text-underline-offset: 4px;
@@ -45,7 +46,7 @@
 .sp-deploy-panel .sp-force-card { padding: 3px; gap: 2px; }
 .sp-force-card .sp-deploy-card-select-btn {
   background: transparent;
-  border-color: transparent;
+  border-color: var(--sp-border-control);
   padding: 2px 6px;
   gap: 8px;
   font-size: 13px;
@@ -62,8 +63,8 @@
 }
 .sp-force-card .sp-deploy-select-row { gap: 3px; }
 .sp-force-card .sp-deploy-select-row > * {
-  min-height: 30px;
-  border-color: var(--sp-border);
+  min-height: 32px; min-width: 32px;
+  border-color: var(--sp-border-control);
   background: var(--sp-panel);
 }
 .sp-force-card .sp-deploy-select-row button { font-size: 18px; padding: 0; }
@@ -100,7 +101,7 @@
   margin-right: auto;
   font-size: 13px;
 }
-.sp-deploy-banner .sp-deploy-return { min-height: 28px; }
+.sp-deploy-banner .sp-deploy-return { min-height: 32px; min-width: 32px; }
 .sp-deploy-banner .sp-deploy-return.sp-drop-ready { opacity: 1; }
 .sp-deploy-cell { min-width: 190px; }
 .sp-planet-deploy-eligible .sp-environ-cards-grid { grid-auto-rows: auto; }
@@ -115,7 +116,8 @@
 .sp-planet-deploy-ineligible .sp-wedge[aria-pressed="true"] text { fill: var(--sp-text); }
 .sp-planet-deploy-ineligible .sp-environ-card[aria-pressed="true"] {
   background: var(--sp-panel);
-  box-shadow: none;
+  --sp-shadow-state: 0 0 0 0 transparent;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 .sp-staged-pieces {
   display: flex;
@@ -127,7 +129,7 @@
 .sp-location:has(.sp-environ-deploy-blocked) .sp-staged-pieces { border-color: var(--sp-alert); }
 .sp-deploy-cell .sp-staged-pieces { padding: 4px 0 0; border: none; }
 .sp-staged-piece {
-  min-height: 28px;
+  min-height: 32px; min-width: 32px;
   max-width: 100%;
   overflow-wrap: anywhere;
   padding: 3px 6px;
@@ -135,7 +137,7 @@
   line-height: 1.2;
   gap: 4px;
   color: var(--sp-text);
-  border-color: var(--sp-border-strong);
+  border-color: var(--sp-border-control);
 }
 .sp-staged-piece[aria-pressed="true"] { color: var(--sp-gold); border-color: currentColor; }
 

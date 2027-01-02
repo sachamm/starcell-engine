@@ -21,7 +21,7 @@ export function ScenarioBriefingModal({
   role,
   factionName,
   assetMap,
-  tutorialEnabled,
+  tutorialEnabled: requestedTutorial,
   onDeploy,
   onClose,
 }: ScenarioBriefingModalProps) {
@@ -32,6 +32,7 @@ export function ScenarioBriefingModal({
     return null;
   }
 
+  const tutorialEnabled = scenario.tier === "star_system" && requestedTutorial;
   const artPath = scenario.assetRefs?.briefingArt;
   const artUrl = artPath !== undefined ? assetMap[artPath] : undefined;
   const briefing = scenario.briefing;
@@ -54,7 +55,7 @@ export function ScenarioBriefingModal({
       >
         <header class="sp-launch-heading">
           <div>
-            <div class="sp-launch-label">Operation Dossier · Tier 1 Star System</div>
+            <div class="sp-launch-label">Operation Dossier · {scenario.tier === "province" ? "Tier 2 Province" : scenario.tier === "galactic" ? "Tier 3 Galactic" : "Tier 1 Star System"}</div>
             <h2 id="sp-briefing-title">
               {scenario.name}
             </h2>
@@ -113,7 +114,7 @@ export function ScenarioBriefingModal({
         )}
 
         <footer class="sp-launch-footer">
-          {!tutorialEnabled && (
+          {scenario.tier === "star_system" && !tutorialEnabled && (
             <button type="button" onClick={() => onDeploy(true)}>
               Deploy with Guided Tutorial
             </button>

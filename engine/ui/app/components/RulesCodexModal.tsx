@@ -1,3 +1,6 @@
+import { resolveCharacterDef } from "../../../core/character-resolve.js";
+import { getReferenceTables } from "../../../rules/queries/reference-tables.js";
+import { ShortcutRows, type UpdateShortcut } from "./ShortcutRow.js";
 import { Portrait } from "./Artwork.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { PublicCatalog } from "../../../core/client.js";
@@ -22,7 +25,7 @@ export interface RulesCodexModalProps {
   readonly shortcutsEnabled: boolean;
   readonly shortcuts: ShortcutMap;
   readonly onToggleShortcutsEnabled: (enabled: boolean) => void;
-  readonly onUpdateShortcut: (key: keyof ShortcutMap, value: string) => void;
+  readonly onUpdateShortcut: UpdateShortcut;
   readonly onReplayTutorial?: () => void;
   readonly onClose: () => void;
 }
@@ -74,21 +77,25 @@ export function RulesCodexModal({
   const matchingRules = tab === "rules"
     ? GLOSSARY_SECTIONS.filter(s => matches(s.title, s.summary, s.bullets))
     : [];
+  const tier = catalog?.ruleset.tier ?? "star_system";
+  const { characters = [], substituteTemplates = [] } = catalog ?? {};
   const matchingMissions = tab === "missions" && catalog !== null
-    ? catalog.missions.filter(m => m.availableTiers.includes("star_system") &&
+    ? catalog.missions.filter(m => m.availableTiers.includes(tier) &&
         matches(m.code, m.name, m.description, m.role, m.tacticalHint, formatBonusDrawFormulaText(m.bonusDrawFormula)))
     : [];
   const matchingTables = tab === "tables"
-    ? referenceTables.filter(t => matches(t.title, t.subtitle, t.columns, t.notes, t.rows.map(r => r.rowLabel)))
+    ? (catalog ? getReferenceTables(tier, catalog.ruleset.tableOverrides) : referenceTables).filter(t => matches(t.title, t.subtitle, t.columns, t.notes, t.rows.map(r => r.rowLabel)))
     : [];
   const matchingChars = tab === "dossiers" && dossierFilter === "characters" && catalog !== null
-    ? catalog.characters
-        .filter((c) => !catalog.scenarioOperativeIds || catalog.scenarioOperativeIds.includes(c.id))
+    ? [...characters.filter(c => !catalog.scenarioOperativeIds || catalog.scenarioOperativeIds.includes(c.id)),
+        ...(tier === "star_system" ? [] : substituteTemplates)]
+        .map(c => resolveCharacterDef(catalog, c))
+        .filter(c => c !== undefined)
         .filter(c => matches(c.name, c.role, c.title, c.bio, c.tacticalHint))
     : [];
   const matchingUnits = tab === "dossiers" && dossierFilter === "units" && catalog !== null
     ? catalog.units
-        .filter((u) => u.availableTiers.includes("star_system"))
+        .filter((u) => u.availableTiers.includes(tier))
         .filter(u => matches(u.name, u.role, u.description, u.mobile ? "Mobile" : "Static", u.tacticalHint))
     : [];
   const matchingPlanets = tab === "dossiers" && dossierFilter === "planets" && catalog !== null
@@ -104,7 +111,7 @@ export function RulesCodexModal({
     ? catalog.transports.filter(t => matches("transport", t.name, t.description, t.tacticalHint))
     : [];
   const matchingRoadmap = tab === "roadmap"
-    ? variantCatalog.filter(v => matches(v.id, v.summary, v.flag, v.profiles, v.applicableTiers))
+    ? variantCatalog.filter(v => !catalog || v.applicableTiers.includes(tier)).filter(v => matches(v.id, v.summary, v.flag, v.profiles, v.applicableTiers))
     : [];
   const matchCount = tab === "rules" ? matchingRules.length
     : tab === "missions" ? matchingMissions.length
@@ -158,7 +165,7 @@ export function RulesCodexModal({
               ["missions", "Missions"],
               ["tables", "Reference Tables"],
               ["dossiers", "Dossiers"],
-              ["roadmap", "Future Roadmap"],
+              ["roadmap", "Rule Variants"],
               ["shortcuts", "Shortcuts"],
             ] as const
           ).map(([id, label]) => (
@@ -238,7 +245,7 @@ export function RulesCodexModal({
                         <div>
                           <strong>{`${m.code} — ${m.name}`}</strong>
                           <div class="sp-muted" style="font-size:11px;">
-                            {`${m.role === "insurgent" ? "Insurgent" : "Hegemony"} · ${m.minLetters}–${m.maxLetters} letter(s)`}
+                            {`${m.role === "insurgent" ? "Insurgent" : "Hegemony"} · ${m.code === "E" && tier !== "star_system" ? "1 friendly / 2 neutral" : `${m.minLetters}–${m.maxLetters}`} letter(s)`}
                           </div>
                         </div>
                       </div>
@@ -429,11 +436,9 @@ export function RulesCodexModal({
           {tab === "roadmap" && (
             <div style="display:flex;flex-direction:column;gap:12px;">
               <section class="sp-section sp-manual-roadmap">
-                <h4>Expansion Architecture — Already Built Into the Engine</h4>
+                <h4>Rule variants</h4>
                 <p class="sp-muted" style="margin:0;font-size:12.5px;">
-                  The Star System Edition runs on the exact same clean-room simulation kernel as Tier 2 Province
-                  and Tier 3 Galactic campaigns. Below are all {variantCatalog.length} typed rules variants queued
-                  for interactive campaign play.
+                  Choose a preset in operation setup, then adjust individual rules for the selected tier.
                 </p>
               </section>
               <div class="sp-codex-grid">
@@ -468,36 +473,7 @@ export function RulesCodexModal({
                 />
                 <span>Enable single-key shortcuts</span>
               </label>
-              {(
-                [
-                  ["toggleView", "Toggle Map / List View"],
-                  ["openDecision", "Open Decision Drawer"],
-                  ["undo", "Undo Last Reversible Step"],
-                  ["skipPlayback", "Skip Remaining Playback Beats"],
-                  ["openHelp", "Open Help & Shortcuts"],
-                ] as const
-              ).map(([id, label]) => (
-                <label
-                  key={id}
-                  style="display:flex;justify-content:space-between;align-items:center;gap:8px;"
-                >
-                  <span>{label}</span>
-                  <input
-                    type="text"
-                    onFocus={e => e.currentTarget.select()}
-                    maxLength={1}
-                    style="width:52px;text-align:center;"
-                    aria-label={`${label} codex key`}
-                    value={shortcuts[id]}
-                    onInput={(e) => {
-                      const val = (e.currentTarget as HTMLInputElement).value.trim().slice(0, 1);
-                      if (val.length === 1) {
-                        onUpdateShortcut(id, val.toLowerCase());
-                      }
-                    }}
-                  />
-                </label>
-              ))}
+              <ShortcutRows shortcuts={shortcuts} update={onUpdateShortcut} />
             </section>
           )}
         </div>

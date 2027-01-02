@@ -1,3 +1,4 @@
+import type { PostMatchDisclosurePayload } from "../../../core/session.js";
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { EventLogEntry, ObservedState, PublicCatalog, Role } from "../../../core/client.js";
 import type { TerminalOutcomeViewModel } from "../../view-model/live-decision.js";
@@ -8,6 +9,9 @@ import { Artwork } from "./Artwork.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
 export interface PostMatchModalProps {
+  readonly replayFloorObsSeq?: number;
+  readonly replayFloorTurn?: number;
+  readonly disclosure?: PostMatchDisclosurePayload | null;
   readonly open: boolean;
   readonly outcome: TerminalOutcomeViewModel;
   readonly observed: ObservedState;
@@ -30,7 +34,7 @@ function caption(event: ReplayEntry) {
     .filter(Boolean).join(" · ");
 }
 
-function OperationReplay({ entries, role }: { entries: readonly ReplayEntry[]; role: Role }) {
+function OperationReplay({ entries, role, floor, total }: { floor: number | null; total: number | undefined; entries: readonly ReplayEntry[]; role: Role }) {
   const [selected, setSelected] = useState<number | null>(null);
   const [highlights, setHighlights] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -96,7 +100,9 @@ function OperationReplay({ entries, role }: { entries: readonly ReplayEntry[]; r
           {highlights ? "Show all events" : "Key events only"}
         </button>
       </div>
+      {floor !== null && <strong>Retained history from Turn {floor}</strong>}
       {activity && <small class="sp-report-activity">{activity}</small>}
+      {total !== undefined && <small>{total} total match actions</small>}
       {!current ? (
         <p>{highlights ? "No key events in this replay." : "No recorded events in this session."}</p>
       ) : (
@@ -163,6 +169,8 @@ export function PostMatchModal(props: PostMatchModalProps) {
     [seededEvents, playbackLog, observed, catalog, outcome.headline]);
   if (!open) return null;
 
+  const disclosure = props.disclosure?.authorized === true ? props.disclosure : null;
+  const floor = (props.replayFloorObsSeq ?? 0) > 0 ? props.replayFloorTurn ?? entries[0]?.turn ?? observed.turn : null;
   const winner = catalog.factions.find(f => f.role === outcome.winner);
   const crest = winner?.assetRefs?.crest && assetMap[winner.assetRefs.crest];
   const artRef = catalog.scenarioAssetRefs?.briefingArt;
@@ -212,6 +220,12 @@ export function PostMatchModal(props: PostMatchModalProps) {
             </table>
             <small>Casualty counts refer to each side’s own operatives.</small>
             {factions.filter(f => f.intel).map(f => <div key={f.role} class="sp-report-intel">{sideName(f.role)} intelligence objective secured</div>)}
+            {disclosure && <>
+              <h4>Headquarters disclosure</h4>
+              <p>{disclosure.secretBaseLocationId ?? (disclosure.secretBaseRevealed ? "Revealed" : "Undisclosed")}</p>
+              {disclosure.provinceDisclosure?.hqHistory.map(fact =>
+                <p key={fact.id}>Turn {fact.turn} · {fact.text}</p>)}
+            </>}
             {planets.length > 0 && (
               <div class="sp-report-worlds">
                 <h4>Planetary control</h4>
@@ -224,7 +238,7 @@ export function PostMatchModal(props: PostMatchModalProps) {
               </div>
             )}
           </section>
-          <OperationReplay entries={entries} role={observed.viewerRole} />
+          <OperationReplay floor={floor} total={disclosure?.totalAuthoritativeActions} entries={entries} role={observed.viewerRole} />
         </div>
         <footer class="sp-report-footer">
           <button type="button" onClick={props.onMainMenu}>Main Menu</button>

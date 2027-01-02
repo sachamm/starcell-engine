@@ -1,10 +1,12 @@
 import { Artwork } from "./Artwork.js";
 import { useContext, useState } from "preact/hooks";
-import type { CampaignPack } from "../../../core/campaign.js";
+import type { CampaignManifest, FactionsDef } from "../../../core/campaign.js";
+import type { PublicScenarioSummary } from "../../../core/catalog.js";
 import type { SaveSlotMetadata } from "../../view-model/save-slots.js";
 
 export interface HomeScreenProps {
-  readonly campaign: CampaignPack;
+  readonly campaign: { readonly manifest: CampaignManifest; readonly factions: FactionsDef };
+  readonly scenarios?: readonly PublicScenarioSummary[];
   readonly assetMap: Readonly<Record<string, string>>;
   readonly autosave: SaveSlotMetadata | null;
   readonly tutorialCompleted: boolean;
@@ -19,7 +21,7 @@ export interface HomeScreenProps {
 }
 
 export function HomeScreen({
-  campaign,
+  campaign, scenarios,
   assetMap,
   autosave,
   tutorialCompleted,
@@ -36,6 +38,12 @@ export function HomeScreen({
 
   const original = campaign.manifest.assetRefs?.titleKeyArt;
   const keyArtUrl = useContext(Artwork) === null && original && assetMap[original] ? assetMap[original] : new URL("../../media/horizon.webp", import.meta.url).href;
+  // Public packs carry summaries directly. Legacy callers may pass them separately.
+  const summaries = scenarios ?? ("scenarios" in campaign && Array.isArray(campaign.scenarios)
+    ? campaign.scenarios.filter((s): s is PublicScenarioSummary => typeof s?.playable === "boolean")
+    : []);
+  const playable = summaries.length ? summaries.filter(s => s.playable) : undefined;
+  const tutorialAvailable = !playable || playable.some(s => s.tier === "star_system");
   const recommendTutorial = autosave === null && !tutorialCompleted;
 
   return (
@@ -45,7 +53,7 @@ export function HomeScreen({
 
       <div class="sp-home-content">
         <div class="sp-home-hero">
-          <div class="sp-launch-label">Star System Edition · v{campaign.manifest.version}</div>
+          <div class="sp-launch-label">{playable?.some(s => s.tier === "province") ? "Province" : "Star System"} Edition · v{campaign.manifest.version}</div>
           <h1 class="sp-home-title">{campaign.manifest.name}</h1>
           <p class="sp-home-subtitle">
             {campaign.manifest.description ??
@@ -62,17 +70,17 @@ export function HomeScreen({
                 </span>
               </button>
             )}
-            <button
+            {tutorialAvailable && <button
               type="button"
               class={recommendTutorial ? "sp-home-btn-lg sp-btn-primary" : "sp-home-btn-lg"}
               onClick={onStartTutorial}
             >
               <span>Guided Tutorial</span>
               <span class="sp-home-btn-tag">{tutorialCompleted ? "Replay" : "Recommended"}</span>
-            </button>
+            </button>}
             <button
               type="button"
-              class={tutorialCompleted && autosave === null ? "sp-home-btn-lg sp-btn-primary" : "sp-home-btn-lg"}
+              class={(!tutorialAvailable || tutorialCompleted) && autosave === null ? "sp-home-btn-lg sp-btn-primary" : "sp-home-btn-lg"}
               onClick={onNewOperation}
             >
               New Operation <span aria-hidden="true">→</span>

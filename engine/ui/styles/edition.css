@@ -1,7 +1,7 @@
 
 .sp-header button.sp-pill-vp:not(.sp-btn-active) {
   background: var(--sp-canvas);
-  border-color: var(--sp-border-strong);
+  border-color: var(--sp-border-control);
 }
 .sp-header .sp-pill-vp span { color: var(--sp-gold); }
 .sp-header .sp-more { display: none; }
@@ -54,13 +54,14 @@
   flex: none;
   background-repeat: no-repeat;
   border-radius: 4px;
-  border: 1px solid var(--sp-border-strong);
-  box-shadow: inset 0 0 0 1px #ffffff14;
+  border: 1px solid var(--sp-border-control);
+  --sp-shadow-state: inset 0 0 0 1px #ffffff14;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 .sp-setup-brief {
   padding: 10px 12px;
   background: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-left: 3px solid var(--sp-gold);
   border-radius: 3px;
 }
@@ -72,11 +73,11 @@
 .sp-panorama[data-scene="approach"] { background-position: 45% 33.4%; }
 .sp-launch-story .sp-briefing-banner.sp-panorama { height: clamp(120px, 19vh, 180px); flex: none; }
 .sp-report .sp-report-hero {
-  background: linear-gradient(90deg, #071523fa, #0715239f, #071523ab),
+  background: linear-gradient(90deg, #071523fa, #071523d9),
     url("../media/operations.webp") 55% 66.6% / auto 405% no-repeat;
 }
 .sp-mission-console .sp-deck-header[data-illustrated="true"] {
-  background: linear-gradient(90deg, #071523f7, #0715239f),
+  background: linear-gradient(90deg, #071523fa, #071523d9),
     url("../media/operations.webp") 60% 99.9% / auto 405% no-repeat;
 }
 .sp-modal.sp-preferences {
@@ -93,7 +94,7 @@
 .sp-preferences label { display: flex; align-items: center; gap: 8px; min-height: 40px; cursor: pointer; }
 .sp-preferences label select { margin-left: auto; max-width: 60%; }
 .sp-preferences input { accent-color: var(--sp-gold); }
-.sp-preferences input[type="range"] { width: 44%; }
+.sp-preferences input[type="range"] { min-block-size: 32px; width: 44%; }
 .sp-preferences input[type="checkbox"] { width: 17px; height: 17px; margin: 0; flex: none; }
 @media (max-width: 760px) {
   .sp-modal.sp-preferences { display: flex; }

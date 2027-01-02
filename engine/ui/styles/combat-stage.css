@@ -33,7 +33,7 @@
   margin-top: 10px;
   padding: 12px 13px;
   border-radius: 7px;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   background: linear-gradient(170deg, #132435, #0a1520 75%);
 }
 .sp-combat-stage-head {
@@ -60,7 +60,7 @@
   margin-bottom: 10px;
   border-radius: 5px;
   background: #07121cc9;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   border-left: 3px solid var(--sp-gold);
 }
 .sp-dice-pair,
@@ -83,24 +83,24 @@
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   background: var(--sp-surface);
   color: var(--sp-text);
   font: 700 .76rem/1.3 var(--sp-font-mono);
   white-space: nowrap;
 }
 .sp-outcome-chip[data-tone="hit"] {
-  border-color: #4ee3be77;
+  border-color: #4EE3BE;
   background: #123b35;
   color: #8cf5d8;
 }
 .sp-outcome-chip[data-tone="danger"] {
-  border-color: #f26c6c88;
+  border-color: #F26C6C;
   background: #3d161b;
   color: #ffb8b8;
 }
 .sp-outcome-chip[data-tone="warn"] {
-  border-color: #efb84988;
+  border-color: #EFB849;
   background: #35280d;
   color: #ffd780;
 }
@@ -116,14 +116,14 @@
   padding: 4px 6px;
   border-radius: 4px;
   background: var(--sp-canvas);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   font: 800 .72rem/1 var(--sp-font-mono);
   color: var(--sp-gold);
 }
 .sp-combat-side {
   padding: 8px 9px;
   border-radius: 5px;
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   background: #0a1622;
   min-width: 0;
 }
@@ -156,7 +156,7 @@
   padding: 2px 6px;
   border-radius: 3px;
   background: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   font-size: .78rem;
 }
 .sp-unit-chip b { color: var(--sp-gold); font-family: var(--sp-font-mono); }
@@ -170,7 +170,7 @@
   padding: 2px 6px;
   border-radius: 4px;
   background: #13283d;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   font-size: .78rem;
 }
 .sp-leader-badge b { font-family: var(--sp-font-mono); color: #8be5d2; }
@@ -192,7 +192,7 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
 }
 .sp-pip-healthy { background: #3fd1a8; border-color: #3fd1a8; }
 .sp-pip-wounded { background: #e85d5d; border-color: #f28585; }
@@ -207,7 +207,8 @@
   border: 1px solid var(--sp-brass);
   border-left: 3px solid var(--sp-gold);
   background: linear-gradient(95deg, #172a3ef5, #0c1824eb);
-  box-shadow: 0 4px 14px #0005;
+  --sp-shadow-state: 0 4px 14px #0005;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 .sp-battle-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 .sp-battle-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }

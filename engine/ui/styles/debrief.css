@@ -4,7 +4,8 @@
   padding: 0;
   gap: 0;
   overflow-wrap: anywhere;
-  box-shadow: 0 16px 80px #0009;
+  --sp-shadow-state: 0 16px 80px #0009;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 .sp-report > * { flex-shrink: 0; }
 .sp-report :is(h2, h3, h4, p) { margin: 0; }
@@ -25,7 +26,7 @@
   border-bottom: 1px solid var(--sp-border-strong);
 }
 .sp-report .sp-report-hero[data-art="campaign"] {
-  background: linear-gradient(95deg, #081423fc 12%, #061120c9 51%, #0b172143),
+  background: linear-gradient(90deg, #071523fa, #071523d9),
               var(--report-art) center 43% / cover;
 }
 .sp-report-hero[data-result="Defeat"] { --result: #ffa1ae; }
@@ -74,7 +75,7 @@
 .sp-report-play { min-width: 88px; }
 .sp-report-play span { color: var(--sp-gold); }
 .sp-report-cursor { margin: 8px 0 14px; font: .85rem var(--sp-font-mono); color: var(--sp-text-muted); }
-.sp-report-cursor input { flex: 1; min-width: 0; cursor: pointer; }
+.sp-report-cursor input { flex: 1; min-width: 32px; min-block-size: 32px; cursor: pointer; }
 .sp-report-event-list {
   flex: auto;
   height: clamp(174px, 31vh, 375px);
@@ -104,7 +105,7 @@
 .sp-report-event-list [role="option"]:hover { background: var(--sp-panel); }
 .sp-report-event-list [aria-selected="true"] { background: var(--sp-surface-alt); border-color: var(--sp-gold); }
 .sp-report-event-list small { color: var(--sp-text-muted); display: block; margin-bottom: 2px; }
-.sp-report-event-list [aria-selected="true"] small { color: var(--sp-gold); }
+.sp-report-event-list [aria-selected="true"] small { color: var(--sp-text); }
 .sp-report-footer { border-top: 1px solid var(--sp-border); padding: 14px 24px; flex-wrap: wrap; }
 .sp-report-footer button:first-child { margin-right: auto; }
 @media (max-width: 900px) {
