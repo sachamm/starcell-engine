@@ -1,8 +1,21 @@
 import { resolveCharacterDefById } from "./conditions.js";
 import { computeEnvironStackingUsage } from "./stacking.js";
 import { resolveProvincePossessionDurability } from "./possessions.js";
-import { hypergeometricAtLeastK, binomialAtLeastK } from "./province-queries.js";
+import { hypergeometricAtLeastK, binomialAtLeastK, provinceLossMultiplier } from "./province-queries.js";
+import {
+  clampMilitaryColumnBigInt,
+  computeUnshiftedMilitaryColumnIndexBigInt,
+  lookupMilitaryCrtCell,
+  MILITARY_CRT_COLUMNS,
+  resolveDefenseBaseDamageEffect,
+  type MilitaryCrtProfile,
+} from "./tables/military-crt.js";
 import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
+import {
+  resolveEffectiveUnitTemplate,
+  templateSupportsEnvironType,
+  unitCanOccupySurface,
+} from "../../core/unit-resolve.js";
 import type {
   CharacterDef,
   Effect,
@@ -359,24 +372,30 @@ export function createRulesQuerySet(
     },
 
     // 2. previewDefenseFire
-    previewDefenseFire(view, _catalog, params): Preview<DefenseFirePreview> {
+    previewDefenseFire(view, catalog, params): Preview<DefenseFirePreview> {
       const planet = findPlanet(view, params.planetId);
       if (planet === undefined || planet.pdbStatus !== "up" || planet.pdbLevel === 0) {
         return { kind: "unknown", reason: "not_applicable" };
       }
 
       const col = planet.pdbLevel === 2 ? 7 : 5; // 3-1 for Level 2, 1-1 for Level 1
+      const crtProfile: MilitaryCrtProfile =
+        catalog.ruleset.tier === "province" ? "province_strict" : "legacy";
       let minLoss = Number.POSITIVE_INFINITY;
       let maxLoss = 0;
       let downCount = 0;
       let dropCount = 0;
 
       for (let d = 1; d <= 6; d += 1) {
-        const [baseDmg, unitLoss] = MILITARY_CRT[d - 1]![col]!;
-        if (unitLoss < minLoss) minLoss = unitLoss;
-        if (unitLoss > maxLoss) maxLoss = unitLoss;
-        if (baseDmg >= 2) downCount += 1;
-        if (baseDmg >= 3) dropCount += 1;
+        const cell = lookupMilitaryCrtCell(col, d, catalog.ruleset.tableOverrides, crtProfile);
+        if (cell.defenderLoss < minLoss) minLoss = cell.defenderLoss;
+        if (cell.defenderLoss > maxLoss) maxLoss = cell.defenderLoss;
+        const dmgEffect = resolveDefenseBaseDamageEffect(
+          cell.attackerLoss,
+          catalog.ruleset.tableOverrides,
+        );
+        if (dmgEffect === "flip_down" || dmgEffect === "flip_down_and_reduce") downCount += 1;
+        if (dmgEffect === "flip_down_and_reduce") dropCount += 1;
       }
 
       const breakdown: CheckBreakdown = {
@@ -632,117 +651,460 @@ export function createRulesQuerySet(
       if (loc === undefined || envDef === undefined) {
         return { kind: "unknown", reason: "not_applicable" };
       }
-      const { environ } = loc;
+      const { environ, planet } = loc;
+      const isProvince = catalog.ruleset.tier === "province";
+      const crtProfile: MilitaryCrtProfile = isProvince ? "province_strict" : "legacy";
       const defenderRole = oppositeRole(params.attackerRole);
-      let attMin = 0;
-      let attMax = 0;
-      let defMin = 0;
-      let defMax = 0;
-      let concealed = false;
-      let insHasAffinity = false;
+      const determinedAssault =
+        isProvince &&
+        (params as { readonly determinedAssault?: boolean }).determinedAssault === true;
+      const largeBattle =
+        isProvince && catalog.ruleset.variantFlags.largeBattleCasualtyScaling === true;
 
-      for (const entry of environ.military) {
-        if (entry.kind === "revealed_unit") {
-          const tmpl = findUnitTemplate(catalog, entry.templateId);
-          if (entry.role === "insurgent" && tmpl?.environAffinity === envDef.environType) {
-            insHasAffinity = true;
-          }
-          if (entry.role === params.attackerRole) {
-            attMin += entry.environCombat;
-            attMax += entry.environCombat;
+      // Shared specialist-participation helper for both revealed and concealed stacks
+      const analyzeSide = (role: Role) => {
+        let revealedOrdinaryCount = 0;
+        let revealedOrdinaryStrBig = 0n;
+        let revealedSpecialistCount = 0;
+        let revealedSpecialistStrBig = 0n;
+        let revealedHasElite = false;
+        let revealedInsHasAffinity = false;
+        let concealedCount = 0;
+
+        for (const entry of environ.military) {
+          if (entry.role !== role) continue;
+          if (entry.kind === "revealed_unit") {
+            const rawTpl = findUnitTemplate(catalog, entry.templateId);
+            const effTpl =
+              rawTpl !== undefined
+                ? isProvince
+                  ? resolveEffectiveUnitTemplate(rawTpl, "province")
+                  : rawTpl
+                : undefined;
+            const effCombat = isProvince
+              ? (effTpl?.environCombat ?? entry.environCombat)
+              : entry.environCombat;
+            if (role === "insurgent") {
+              const aff = entry.environAffinity ?? effTpl?.environAffinity;
+              if (aff === envDef.environType) {
+                revealedInsHasAffinity = true;
+              }
+            }
+            if (isProvince && effTpl?.unitClass === "specialist_ambush") {
+              revealedSpecialistCount += 1;
+              revealedSpecialistStrBig += BigInt(Math.max(0, effCombat));
+            } else if (!isProvince || effCombat > 0) {
+              revealedOrdinaryCount += 1;
+              revealedOrdinaryStrBig += BigInt(Math.max(0, effCombat));
+              if (isProvince && role === "hegemony" && effTpl?.unitClass === "elite") {
+                revealedHasElite = true;
+              }
+            }
           } else {
-            defMin += entry.environCombat;
-            defMax += entry.environCombat;
-          }
-        } else {
-          concealed = true;
-          if (entry.role === params.attackerRole) {
-            attMin += entry.count;
-            attMax += entry.count * 3;
-          } else {
-            defMin += entry.count;
-            defMax += entry.count * 3;
+            concealedCount += entry.count;
           }
         }
-      }
 
-      if (attMax <= 0 || defMax <= 0) {
+        let minStrBig: bigint;
+        let maxStrBig: bigint;
+        let canConcealedBeElite = false;
+        let canConcealedHaveAffinity = false;
+        const canAttack = isProvince
+          ? revealedOrdinaryCount > 0 || concealedCount > 0
+          : revealedOrdinaryCount + concealedCount > 0;
+
+        if (concealedCount === 0) {
+          if (isProvince) {
+            const str = revealedOrdinaryCount > 0 ? revealedOrdinaryStrBig : revealedSpecialistStrBig;
+            minStrBig = str;
+            maxStrBig = str;
+          } else {
+            minStrBig = revealedOrdinaryStrBig;
+            maxStrBig = revealedOrdinaryStrBig;
+          }
+        } else if (isProvince) {
+          const candidates = catalog.units
+            .map((t) => resolveEffectiveUnitTemplate(t, "province"))
+            .filter(
+              (t) =>
+                t.role === role &&
+                t.availableTiers.includes("province") &&
+                unitCanOccupySurface(t),
+            );
+          const ordinaryCandidates = candidates.filter(
+            (t) => t.unitClass !== "specialist_ambush" && t.environCombat > 0,
+          );
+          const canConcealedBeSpecialist = candidates.some(
+            (t) => t.unitClass === "specialist_ambush",
+          );
+          canConcealedBeElite =
+            role === "hegemony" &&
+            candidates.some((t) => t.unitClass === "elite" && t.hiddenStrength !== false);
+          canConcealedHaveAffinity =
+            role === "insurgent" &&
+            candidates.some(
+              (t) =>
+                templateSupportsEnvironType(t, envDef.environType) &&
+                (t.environAffinity === envDef.environType ||
+                  t.purchasableEnvironTypes?.includes(envDef.environType) === true),
+            );
+          const minOrdinary =
+            ordinaryCandidates.length > 0
+              ? Math.min(...ordinaryCandidates.map((t) => t.environCombat))
+              : 1;
+          const maxOrdinary =
+            ordinaryCandidates.length > 0
+              ? Math.max(...ordinaryCandidates.map((t) => t.environCombat))
+              : 3;
+
+          if (revealedOrdinaryCount > 0) {
+            minStrBig = canConcealedBeSpecialist
+              ? revealedOrdinaryStrBig
+              : revealedOrdinaryStrBig + BigInt(concealedCount) * BigInt(minOrdinary);
+            maxStrBig = revealedOrdinaryStrBig + BigInt(concealedCount) * BigInt(maxOrdinary);
+          } else {
+            const minUnit = canConcealedBeSpecialist ? Math.min(1, minOrdinary) : minOrdinary;
+            minStrBig =
+              revealedSpecialistStrBig + BigInt(concealedCount) * BigInt(minUnit);
+            maxStrBig =
+              ordinaryCandidates.length > 0
+                ? BigInt(concealedCount) * BigInt(maxOrdinary)
+                : revealedSpecialistStrBig + BigInt(concealedCount);
+          }
+        } else {
+          minStrBig = revealedOrdinaryStrBig + BigInt(concealedCount);
+          maxStrBig = revealedOrdinaryStrBig + BigInt(concealedCount) * 3n;
+        }
+
+        return {
+          concealedCount,
+          minStrBig,
+          maxStrBig,
+          revealedHasElite,
+          canConcealedBeElite,
+          revealedInsHasAffinity,
+          canConcealedHaveAffinity,
+          canAttack,
+        };
+      };
+
+      const attSide = analyzeSide(params.attackerRole);
+      const defSide = analyzeSide(defenderRole);
+      const concealed = attSide.concealedCount > 0 || defSide.concealedCount > 0;
+
+      if (
+        attSide.maxStrBig <= 0n ||
+        defSide.maxStrBig <= 0n ||
+        (isProvince && (!attSide.canAttack || (!concealed && (attSide.minStrBig <= 0n || defSide.minStrBig <= 0n))))
+      ) {
         return { kind: "unknown", reason: "not_applicable" };
       }
 
-      const attLeader =
-        params.attackerLeaderId !== undefined && params.attackerLeaderId !== null
-          ? (findChar(catalog, params.attackerLeaderId)?.leadership ?? 0)
-          : 0;
-      const defLeader =
-        params.defenderLeaderId !== undefined && params.defenderLeaderId !== null
-          ? (findChar(catalog, params.defenderLeaderId)?.leadership ?? 0)
-          : 0;
-
-      const buildPreviewFor = (attStr: number, defStr: number): MilitaryCombatPreview => {
-        const baseCol = militaryOddsBaseColumn(attStr, defStr);
-        let shift = attLeader - defLeader;
-        const terms: Term[] = [];
-        if (attLeader !== defLeader) {
-          terms.push({ label: "Leadership Differential", delta: attLeader - defLeader });
+      const resolveLeaderBigInt = (
+        leaderId: OperativeId | null | undefined,
+        combatSide: "attacker" | "defender",
+      ): bigint => {
+        if (leaderId === undefined || leaderId === null) return 0n;
+        if (!isProvince) {
+          return BigInt(findChar(catalog, leaderId)?.leadership ?? 0);
         }
-        if (insHasAffinity) {
-          const d = params.attackerRole === "insurgent" ? 1 : -1;
-          shift += d;
-          terms.push({ label: "Insurgent Environ Affinity", delta: d });
+        const sovDef = catalog.sovereigns?.find((s) => s.id === leaderId);
+        if (sovDef !== undefined) {
+          return BigInt(Math.max(0, sovDef.groundLeadership ?? 0));
         }
-        if (envDef.actionSection === "special") {
-          const hegHasLeader =
-            (params.attackerRole === "hegemony" && attLeader > 0) ||
-            (defenderRole === "hegemony" && defLeader > 0);
-          if (!hegHasLeader) {
-            const d = params.attackerRole === "insurgent" ? 1 : -1;
-            shift += d;
-            terms.push({ label: "Special Environ (No Hegemony Leader)", delta: d });
+        const charDef = findChar(catalog, leaderId);
+        if (charDef === undefined) return 0n;
+        const base = charDef.groundLeadership ?? charDef.leadership;
+        const hasRoyal =
+          charDef.royalHomePlanetIds?.includes(planet.id) === true;
+        const royaltyBonus = hasRoyal && base > 0 ? 1 : 0;
+        const op = findOperative(view, leaderId);
+        let modDeltaBig = 0n;
+        if (op?.statModifiers !== undefined) {
+          for (const mod of op.statModifiers) {
+            if (mod.stat !== "leadership") continue;
+            if (
+              mod.combatSide !== undefined &&
+              mod.combatSide !== "any" &&
+              mod.combatSide !== combatSide
+            ) {
+              continue;
+            }
+            modDeltaBig += BigInt(mod.delta);
           }
         }
-        if (params.isRebellionCombat === true && attLeader === 0) {
-          shift += 1;
+        const total = BigInt(base) + BigInt(royaltyBonus) + modDeltaBig;
+        return total > 0n ? total : 0n;
+      };
+
+      const attLeaderBig = resolveLeaderBigInt(params.attackerLeaderId, "attacker");
+      const defLeaderBig = resolveLeaderBigInt(params.defenderLeaderId, "defender");
+      const leaderDiffBig = attLeaderBig - defLeaderBig;
+      const hegHasLeader =
+        (params.attackerRole === "hegemony" &&
+          params.attackerLeaderId !== undefined &&
+          params.attackerLeaderId !== null) ||
+        (defenderRole === "hegemony" &&
+          params.defenderLeaderId !== undefined &&
+          params.defenderLeaderId !== null);
+      const insHasLeader =
+        (params.attackerRole === "insurgent" &&
+          params.attackerLeaderId !== undefined &&
+          params.attackerLeaderId !== null) ||
+        (defenderRole === "insurgent" &&
+          params.defenderLeaderId !== undefined &&
+          params.defenderLeaderId !== null);
+
+      const insSide = params.attackerRole === "insurgent" ? attSide : defSide;
+      const hegSide = params.attackerRole === "hegemony" ? attSide : defSide;
+      const insHasAffinity = insSide.revealedInsHasAffinity;
+      const hegHasElite = isProvince && hegSide.revealedHasElite;
+
+      const hasAttachedSovereignInEnviron = (): boolean => {
+        if (!isProvince) return false;
+        const sovs = (
+          view as {
+            readonly sovereigns?: Readonly<
+              Record<
+                string,
+                {
+                  readonly status?: string;
+                  readonly activated?: boolean;
+                  readonly location?:
+                    | { readonly kind: "environ"; readonly environId: EnvironId }
+                    | { readonly kind: "orbit"; readonly planetId: PlanetId };
+                  readonly environId?: EnvironId | null;
+                  readonly currentMilitaryUnitId?: UnitId | null;
+                  readonly attachedMilitaryUnitId?: UnitId | null;
+                }
+              >
+            >;
+          }
+        ).sovereigns;
+        if (sovs === undefined) return false;
+        return Object.values(sovs).some((s) => {
+          const isSummoned = s.status === "summoned" || s.activated === true;
+          const atEnv =
+            (s.location?.kind === "environ" && s.location.environId === params.environId) ||
+            s.environId === params.environId;
+          const attached =
+            (s.currentMilitaryUnitId !== undefined && s.currentMilitaryUnitId !== null) ||
+            (s.attachedMilitaryUnitId !== undefined && s.attachedMilitaryUnitId !== null);
+          return isSummoned && atEnv && attached;
+        });
+      };
+      const postEliminationSquadRisk =
+        environ.operatives.some((o) => o.lane === "military_stack") ||
+        hasAttachedSovereignInEnviron();
+
+      const computeShiftBig = (useInsAffinity: boolean, useHegElite: boolean): bigint => {
+        let shiftBig = leaderDiffBig;
+        const insDir = params.attackerRole === "insurgent" ? 1n : -1n;
+        if (useInsAffinity) {
+          shiftBig += insDir;
+        }
+        if (envDef.actionSection === "special" && !hegHasLeader && !useHegElite) {
+          shiftBig += insDir;
+        }
+        if (params.isRebellionCombat === true && !insHasLeader) {
+          shiftBig += 1n;
+        }
+        if (determinedAssault) {
+          shiftBig -= 2n;
+        }
+        return shiftBig;
+      };
+
+      const buildPreviewFor = (
+        attStrBig: bigint,
+        defStrBig: bigint,
+        useInsAffinity: boolean,
+        useHegElite: boolean,
+        overrideRanges?: {
+          readonly attackerLossRange: readonly [number, number];
+          readonly defenderLossRange: readonly [number, number];
+        },
+      ): MilitaryCombatPreview => {
+        const baseCol = computeUnshiftedMilitaryColumnIndexBigInt(attStrBig, defStrBig);
+        const terms: Term[] = [];
+        if (leaderDiffBig !== 0n) {
+          terms.push({ label: "Leadership Differential", delta: Number(leaderDiffBig) });
+        }
+        if (useInsAffinity) {
+          const d = params.attackerRole === "insurgent" ? 1 : -1;
+          terms.push({ label: "Insurgent Environ Affinity", delta: d });
+        }
+        if (envDef.actionSection === "special" && !hegHasLeader && !useHegElite) {
+          const d = params.attackerRole === "insurgent" ? 1 : -1;
+          terms.push({ label: "Special Environ (No Hegemony Leader)", delta: d });
+        }
+        if (params.isRebellionCombat === true && !insHasLeader) {
           terms.push({ label: "Immediate Rebellion Combat (No Leader)", delta: 1 });
         }
+        if (determinedAssault) {
+          terms.push({ label: "Determined Assault", delta: -2 });
+        }
 
-        const finalCol = clampMilitaryColumn(baseCol + shift);
+        const shiftBig = computeShiftBig(useInsAffinity, useHegElite);
+        const finalCol = clampMilitaryColumnBigInt(BigInt(baseCol) + shiftBig);
+        const multiplier = isProvince
+          ? provinceLossMultiplier(attStrBig + defStrBig, largeBattle, determinedAssault)
+          : 1;
+
         let attLossMin = Number.POSITIVE_INFINITY;
         let attLossMax = 0;
         let defLossMin = Number.POSITIVE_INFINITY;
         let defLossMax = 0;
         for (let d = 1; d <= 6; d += 1) {
-          const [al, dl] = MILITARY_CRT[d - 1]![finalCol]!;
+          const cell = lookupMilitaryCrtCell(
+            finalCol,
+            d,
+            catalog.ruleset.tableOverrides,
+            crtProfile,
+          );
+          const al = cell.attackerLoss * multiplier;
+          const dl = cell.defenderLoss * multiplier;
           if (al < attLossMin) attLossMin = al;
           if (al > attLossMax) attLossMax = al;
           if (dl < defLossMin) defLossMin = dl;
           if (dl > defLossMax) defLossMax = dl;
         }
-        const postEliminationSquadRisk = environ.operatives.some((o) => o.lane === "military_stack");
         return {
           breakdown: {
             title: "Military Combat",
-            baseLabel: `${attStr} vs ${defStr} (${MILITARY_COLUMN_LABELS[baseCol] ?? "1-1"})`,
+            baseLabel: `${attStrBig} vs ${defStrBig} (${MILITARY_COLUMN_LABELS[baseCol] ?? "1-1"})`,
             terms,
             finalColumnOrTarget: MILITARY_COLUMN_LABELS[finalCol] ?? "1-1",
             notes: postEliminationSquadRisk
               ? ["Operatives stacked with totally eliminated military face an immediate Enemy Squad."]
               : [],
           },
-          attackerLossRange: [attLossMin === Number.POSITIVE_INFINITY ? 0 : attLossMin, attLossMax],
-          defenderLossRange: [defLossMin === Number.POSITIVE_INFINITY ? 0 : defLossMin, defLossMax],
+          attackerLossRange: overrideRanges?.attackerLossRange ?? [
+            attLossMin === Number.POSITIVE_INFINITY ? 0 : attLossMin,
+            attLossMax,
+          ],
+          defenderLossRange: overrideRanges?.defenderLossRange ?? [
+            defLossMin === Number.POSITIVE_INFINITY ? 0 : defLossMin,
+            defLossMax,
+          ],
           postEliminationSquadRisk,
         };
       };
 
       if (concealed) {
+        const effAttMin = attSide.minStrBig > 0n ? attSide.minStrBig : 1n;
+        const effDefMin = defSide.minStrBig > 0n ? defSide.minStrBig : 1n;
+        const minBaseCol = computeUnshiftedMilitaryColumnIndexBigInt(effAttMin, defSide.maxStrBig);
+        const maxBaseCol = computeUnshiftedMilitaryColumnIndexBigInt(attSide.maxStrBig, effDefMin);
+
+        const insAffinityStates: readonly boolean[] =
+          !insHasAffinity && insSide.canConcealedHaveAffinity ? [false, true] : [insHasAffinity];
+        const hegEliteStates: readonly boolean[] =
+          isProvince && !hegHasElite && hegSide.canConcealedBeElite ? [false, true] : [hegHasElite];
+
+        const shiftVariants: { readonly shift: bigint; readonly aff: boolean; readonly elite: boolean }[] = [];
+        for (const aff of insAffinityStates) {
+          for (const elite of hegEliteStates) {
+            shiftVariants.push({ shift: computeShiftBig(aff, elite), aff, elite });
+          }
+        }
+        shiftVariants.sort((a, b) => (a.shift < b.shift ? -1 : a.shift > b.shift ? 1 : 0));
+        const minShiftVariant = shiftVariants[0]!;
+        const maxShiftVariant = shiftVariants[shiftVariants.length - 1]!;
+
+        // Enumerate ALL attainable final shifted columns 0..10 (capturing non-monotone interior overrides!)
+        const attainableFinalCols = new Set<number>();
+        for (let baseCol = minBaseCol; baseCol <= maxBaseCol; baseCol += 1) {
+          for (const sv of shiftVariants) {
+            const fc = clampMilitaryColumnBigInt(BigInt(baseCol) + sv.shift);
+            if (fc >= 0 && fc < MILITARY_CRT_COLUMNS.length) {
+              attainableFinalCols.add(fc);
+            }
+          }
+        }
+
+        // Enumerate ALL attainable VAR-EO-02 / Determined Assault multipliers
+        const attainableMultipliers = new Set<number>();
+        if (isProvince) {
+          const minTotal = effAttMin + effDefMin;
+          const maxTotal = attSide.maxStrBig + defSide.maxStrBig;
+          attainableMultipliers.add(provinceLossMultiplier(minTotal, largeBattle, determinedAssault));
+          attainableMultipliers.add(provinceLossMultiplier(maxTotal, largeBattle, determinedAssault));
+          if (largeBattle) {
+            if (minTotal < 20n && maxTotal >= 20n) {
+              attainableMultipliers.add(provinceLossMultiplier(20n, true, determinedAssault));
+            }
+            if (minTotal < 40n && maxTotal >= 40n) {
+              attainableMultipliers.add(provinceLossMultiplier(40n, true, determinedAssault));
+            }
+          }
+        } else {
+          attainableMultipliers.add(1);
+        }
+
+        let globalAttMin = Number.POSITIVE_INFINITY;
+        let globalAttMax = 0;
+        let globalDefMin = Number.POSITIVE_INFINITY;
+        let globalDefMax = 0;
+        for (const fc of attainableFinalCols) {
+          for (let d = 1; d <= 6; d += 1) {
+            const cell = lookupMilitaryCrtCell(
+              fc,
+              d,
+              catalog.ruleset.tableOverrides,
+              crtProfile,
+            );
+            for (const mult of attainableMultipliers) {
+              const al = cell.attackerLoss * mult;
+              const dl = cell.defenderLoss * mult;
+              if (al < globalAttMin) globalAttMin = al;
+              if (al > globalAttMax) globalAttMax = al;
+              if (dl < globalDefMin) globalDefMin = dl;
+              if (dl > globalDefMax) globalDefMax = dl;
+            }
+          }
+        }
+        const safeAttMin = globalAttMin === Number.POSITIVE_INFINITY ? 0 : globalAttMin;
+        const safeDefMin = globalDefMin === Number.POSITIVE_INFINITY ? 0 : globalDefMin;
+
+        const rawLower = buildPreviewFor(
+          effAttMin,
+          defSide.maxStrBig,
+          minShiftVariant.aff,
+          minShiftVariant.elite,
+        );
+        const rawUpper = buildPreviewFor(
+          attSide.maxStrBig,
+          effDefMin,
+          maxShiftVariant.aff,
+          maxShiftVariant.elite,
+        );
+
         return {
           kind: "bounded",
-          lower: buildPreviewFor(attMin, defMax),
-          upper: buildPreviewFor(attMax, defMin),
+          lower: {
+            ...rawLower,
+            attackerLossRange: [
+              Math.min(rawLower.attackerLossRange[0], safeAttMin),
+              Math.max(rawLower.attackerLossRange[1], globalAttMax),
+            ],
+            defenderLossRange: [safeDefMin, rawLower.defenderLossRange[1]],
+          },
+          upper: {
+            ...rawUpper,
+            attackerLossRange: [safeAttMin, rawUpper.attackerLossRange[1]],
+            defenderLossRange: [
+              Math.min(rawUpper.defenderLossRange[0], globalDefMax),
+              Math.max(rawUpper.defenderLossRange[1], globalDefMax),
+            ],
+          },
         };
       }
-      return { kind: "exact", value: buildPreviewFor(attMin, defMin) };
+
+      return {
+        kind: "exact",
+        value: buildPreviewFor(attSide.minStrBig, defSide.minStrBig, insHasAffinity, hegHasElite),
+      };
     },
 
     // 6. previewOperativeCombatRound
@@ -1575,28 +1937,52 @@ export function createRulesQuerySet(
     },
 
     // 10. previewLossAllocation
-    previewLossAllocation(view, _catalog, params): Preview<LossAllocationPreview> {
+    previewLossAllocation(view, catalog, params): Preview<LossAllocationPreview> {
       const loc = findEnviron(view, params.environId);
       if (loc === undefined) {
         return { kind: "unknown", reason: "not_applicable" };
       }
+      const isProvince = catalog.ruleset.tier === "province";
       const friendlyUnits = loc.environ.military.filter(
         (m): m is Extract<typeof m, { readonly kind: "revealed_unit" }> =>
           m.kind === "revealed_unit" && m.role === view.viewerRole,
       );
-      const weights = friendlyUnits.map((u) => u.environCombat);
+      const isSpecialist = (templateId: string): boolean => {
+        if (!isProvince) return false;
+        const tpl = findUnitTemplate(catalog, templateId);
+        return tpl !== undefined && resolveEffectiveUnitTemplate(tpl, "province").unitClass === "specialist_ambush";
+      };
+      const effCombatOf = (u: Extract<(typeof loc.environ.military)[number], { readonly kind: "revealed_unit" }>): number => {
+        if (!isProvince) return u.environCombat;
+        const tpl = findUnitTemplate(catalog, u.templateId);
+        return tpl !== undefined ? resolveEffectiveUnitTemplate(tpl, "province").environCombat : u.environCombat;
+      };
+      const ordinaryUnits = isProvince
+        ? friendlyUnits.filter((u) => !isSpecialist(u.templateId) && effCombatOf(u) > 0)
+        : friendlyUnits;
+      const eligibleUnits = isProvince && ordinaryUnits.length > 0 ? ordinaryUnits : friendlyUnits;
+      const eligibleIds = new Set(eligibleUnits.map((u) => u.unitId));
+
+      const weights = eligibleUnits.map((u) => effCombatOf(u));
       const maxFeasibleRemoval = maxSubsetSumAtMost(weights, params.lossCeiling);
       const selectedSet = new Set(params.selectedUnitIds);
       let selectedStrength = 0;
+      let selectedExcludedSpecialist = false;
       for (const u of friendlyUnits) {
-        if (selectedSet.has(u.unitId)) {
-          selectedStrength += u.environCombat;
+        if (!selectedSet.has(u.unitId)) continue;
+        if (isProvince && ordinaryUnits.length > 0 && !eligibleIds.has(u.unitId)) {
+          selectedExcludedSpecialist = true;
+          continue;
         }
+        selectedStrength += effCombatOf(u);
       }
 
       let valid = true;
       let reason: string | null = null;
-      if (selectedStrength > params.lossCeiling) {
+      if (selectedExcludedSpecialist) {
+        valid = false;
+        reason = "Specialist ambush units cannot soak voluntary losses in a mixed stack.";
+      } else if (selectedStrength > params.lossCeiling) {
         valid = false;
         reason = `Selected strength (${selectedStrength}) exceeds loss ceiling (${params.lossCeiling}).`;
       } else if (selectedStrength < maxFeasibleRemoval) {

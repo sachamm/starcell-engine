@@ -1,5 +1,10 @@
 import { PDB_RAKING_COLUMN } from "./tables/pdb-space.js";
-import { clampMilitaryColumnBigInt } from "./tables/military-crt.js";
+import {
+  clampMilitaryColumnBigInt,
+  computeUnshiftedMilitaryColumnIndexBigInt,
+  lookupMilitaryCrtCell,
+  type MilitaryCrtProfile,
+} from "./tables/military-crt.js";
 import { computeMilitaryHyperjumpProfile, resolveHyperjumpRoll } from "./tables/hyperjump.js";
 import { DEFAULT_HQ_CONCEALMENT_MODIFIER, getHqCooldownConfig, getHqRelocationCost } from "./hq-config.js";
 /**
@@ -11,7 +16,7 @@ import { DEFAULT_HQ_CONCEALMENT_MODIFIER, getHqCooldownConfig, getHqRelocationCo
 
 import type { SpaceRouteDef, StarSystemDef } from "../../core/campaign.js";
 import type { Preview } from "../../core/client.js";
-import type { HqMode } from "../../core/config.js";
+import type { HqMode, RuleTableMap } from "../../core/config.js";
 import type {
   EntityId,
   EnvironId,
@@ -356,19 +361,31 @@ export function previewOrbitalInterception(
   };
 }
 
+function sumBigIntComponents(values: readonly (number | bigint)[]): bigint {
+  let total = 0n;
+  for (const v of values) {
+    total += BigInt(v);
+  }
+  return total;
+}
+
 // --- 3. previewSpaceCombat ---
 
 export interface SpaceCombatPreviewInput {
   readonly determinedAssault?: boolean;
   readonly largeBattleCasualtyScaling?: boolean;
-  readonly attackerSpaceStrength: number;
-  readonly defenderSpaceStrength: number;
-  readonly attackerSpaceLeadership: number;
-  readonly defenderSpaceLeadership: number;
+  readonly attackerSpaceStrength?: number | bigint;
+  readonly defenderSpaceStrength?: number | bigint;
+  readonly attackerUnitStrengths?: readonly (number | bigint)[];
+  readonly defenderUnitStrengths?: readonly (number | bigint)[];
+  readonly attackerSpaceLeadership: number | bigint;
+  readonly defenderSpaceLeadership: number | bigint;
   readonly attackerPosture?: "standard" | "press" | "evasive" | "withdraw";
   readonly defenderPosture?: "standard" | "press" | "evasive" | "withdraw";
   readonly extraColumnShift?: number;
   readonly concealedEnemyUnits?: boolean;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly crtProfile?: MilitaryCrtProfile;
 }
 
 export interface SpaceCombatPreview {
@@ -385,11 +402,19 @@ export function previewSpaceCombat(
   if (input.concealedEnemyUnits) {
     return { kind: "unknown", reason: "concealed_enemy_units" };
   }
-  if (input.attackerSpaceStrength <= 0 || input.defenderSpaceStrength <= 0) {
+  const attBig =
+    input.attackerUnitStrengths !== undefined
+      ? sumBigIntComponents(input.attackerUnitStrengths)
+      : BigInt(input.attackerSpaceStrength ?? 0);
+  const defBig =
+    input.defenderUnitStrengths !== undefined
+      ? sumBigIntComponents(input.defenderUnitStrengths)
+      : BigInt(input.defenderSpaceStrength ?? 0);
+  if (attBig <= 0n || defBig <= 0n) {
     return { kind: "unknown", reason: "incomplete_draft" };
   }
 
-  const baseCol = militaryOddsBaseColumn(input.attackerSpaceStrength, input.defenderSpaceStrength);
+  const baseCol = computeUnshiftedMilitaryColumnIndexBigInt(attBig, defBig);
   const terms: Term[] = [];
   let shift = input.determinedAssault ? -2 : 0;
   if (input.determinedAssault) terms.push({ label: "Determined assault", delta: -2 });
@@ -415,10 +440,19 @@ export function previewSpaceCombat(
   }
 
   const finalCol = clampMilitaryColumnBigInt(BigInt(baseCol) + leadDiff + BigInt(shift));
-  const multiplier = provinceLossMultiplier(BigInt(input.attackerSpaceStrength) + BigInt(input.defenderSpaceStrength),
-    input.largeBattleCasualtyScaling, input.determinedAssault);
-  const atkLosses = MILITARY_CRT.map((row) => row[finalCol]![0] * multiplier);
-  const defLosses = MILITARY_CRT.map((row) => row[finalCol]![1] * multiplier);
+  const multiplier = provinceLossMultiplier(
+    attBig + defBig,
+    input.largeBattleCasualtyScaling,
+    input.determinedAssault,
+  );
+  const profile: MilitaryCrtProfile = input.crtProfile ?? "province_strict";
+  const atkLosses: number[] = [];
+  const defLosses: number[] = [];
+  for (let die = 1; die <= 6; die += 1) {
+    const cell = lookupMilitaryCrtCell(finalCol, die, input.tableOverrides, profile);
+    atkLosses.push(cell.attackerLoss * multiplier);
+    defLosses.push(cell.defenderLoss * multiplier);
+  }
   const attackerLossRange: readonly [number, number] = [Math.min(...atkLosses), Math.max(...atkLosses)];
   const defenderLossRange: readonly [number, number] = [Math.min(...defLosses), Math.max(...defLosses)];
 
@@ -431,7 +465,7 @@ export function previewSpaceCombat(
       defenderLossRange,
       breakdown: Object.freeze({
         title: "Space Combat Odds",
-        baseLabel: `${input.attackerSpaceStrength}:${input.defenderSpaceStrength} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
+        baseLabel: `${attBig}:${defBig} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
         terms: Object.freeze(terms),
         finalColumnOrTarget: MILITARY_COLUMN_LABELS[finalCol]!,
         notes: Object.freeze([
@@ -446,8 +480,11 @@ export function previewSpaceCombat(
 
 export interface RakingFirePreviewInput {
   readonly pdbLevel: 1 | 2;
-  readonly targetStrength: number;
+  readonly targetStrength?: number | bigint;
+  readonly targetUnitStrengths?: readonly (number | bigint)[];
   readonly extraColumnShift?: number;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly crtProfile?: MilitaryCrtProfile;
 }
 
 export interface RakingFirePreview {
@@ -459,12 +496,21 @@ export interface RakingFirePreview {
 }
 
 export function previewRakingFire(input: RakingFirePreviewInput): Preview<RakingFirePreview> {
-  if (input.targetStrength <= 0) {
+  const targetBig =
+    input.targetUnitStrengths !== undefined
+      ? sumBigIntComponents(input.targetUnitStrengths)
+      : BigInt(input.targetStrength ?? 0);
+  if (targetBig <= 0n) {
     return { kind: "unknown", reason: "incomplete_draft" };
   }
   const baseCol = PDB_RAKING_COLUMN[input.pdbLevel];
   const finalCol = clampMilitaryColumn(baseCol + (input.extraColumnShift ?? 0));
-  const targetLosses = MILITARY_CRT.map((row) => row[finalCol]![1]);
+  const profile: MilitaryCrtProfile = input.crtProfile ?? "province_strict";
+  const targetLosses: number[] = [];
+  for (let die = 1; die <= 6; die += 1) {
+    const cell = lookupMilitaryCrtCell(finalCol, die, input.tableOverrides, profile);
+    targetLosses.push(cell.defenderLoss);
+  }
   const targetLossRange: readonly [number, number] = [
     Math.min(...targetLosses),
     Math.max(...targetLosses),
@@ -556,11 +602,16 @@ export interface DeterminedAssaultPreviewInput {
   readonly largeBattleCasualtyScaling?: boolean;
   readonly declarerRole: Role;
   readonly attackerRole: Role;
-  readonly attackingUnitStrengths: readonly number[];
-  readonly defenderStrength: number;
+  readonly attackingUnitStrengths: readonly (number | bigint)[];
+  readonly defenderStrength?: number | bigint;
+  readonly defenderUnitStrengths?: readonly (number | bigint)[];
   readonly targetIsPdb: boolean;
-  readonly leaderDifferential?: number;
+  readonly leaderDifferential?: number | bigint;
+  readonly attackerLeadership?: number | bigint;
+  readonly defenderLeadership?: number | bigint;
   readonly extraColumnShift?: number;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly crtProfile?: MilitaryCrtProfile;
 }
 
 export interface DeterminedAssaultPreview {
@@ -587,12 +638,17 @@ export function previewDeterminedAssault(
   } else if (input.attackingUnitStrengths.length === 0) {
     eligible = false;
     ineligibilityReason = "No participating attacking units.";
-  } else if (input.attackingUnitStrengths.some((s) => s < 3)) {
+  } else if (input.attackingUnitStrengths.some((s) => BigInt(s) < 3n)) {
     eligible = false;
     ineligibilityReason = "Every participating attacking unit must have strength >= 3.";
   }
 
-  if (!eligible || input.defenderStrength <= 0) {
+  const defBig =
+    input.defenderUnitStrengths !== undefined
+      ? sumBigIntComponents(input.defenderUnitStrengths)
+      : BigInt(input.defenderStrength ?? 0);
+
+  if (!eligible || defBig <= 0n) {
     return {
       kind: "exact",
       value: Object.freeze({
@@ -613,17 +669,30 @@ export function previewDeterminedAssault(
     };
   }
 
-  const attackerStrength = input.attackingUnitStrengths.reduce((a, b) => a + BigInt(b), 0n);
-  const baseCol = militaryOddsBaseColumn(attackerStrength, input.defenderStrength);
-  const lead = input.leaderDifferential ?? 0;
+  const attackerStrength = sumBigIntComponents(input.attackingUnitStrengths);
+  const baseCol = computeUnshiftedMilitaryColumnIndexBigInt(attackerStrength, defBig);
+  const leadBig =
+    input.leaderDifferential !== undefined
+      ? BigInt(input.leaderDifferential)
+      : BigInt(input.attackerLeadership ?? 0) - BigInt(input.defenderLeadership ?? 0);
   const extra = input.extraColumnShift ?? 0;
-  const finalCol = clampMilitaryColumnBigInt(BigInt(baseCol - 2) + BigInt(lead) + BigInt(extra));
-  const multiplier = provinceLossMultiplier(attackerStrength + BigInt(input.defenderStrength), input.largeBattleCasualtyScaling, true);
-  const atkLosses = MILITARY_CRT.map((row) => row[finalCol]![0] * multiplier);
-  const defLosses = MILITARY_CRT.map((row) => row[finalCol]![1] * multiplier);
+  const finalCol = clampMilitaryColumnBigInt(BigInt(baseCol) - 2n + leadBig + BigInt(extra));
+  const multiplier = provinceLossMultiplier(
+    attackerStrength + defBig,
+    input.largeBattleCasualtyScaling,
+    true,
+  );
+  const profile: MilitaryCrtProfile = input.crtProfile ?? "province_strict";
+  const atkLosses: number[] = [];
+  const defLosses: number[] = [];
+  for (let die = 1; die <= 6; die += 1) {
+    const cell = lookupMilitaryCrtCell(finalCol, die, input.tableOverrides, profile);
+    atkLosses.push(cell.attackerLoss * multiplier);
+    defLosses.push(cell.defenderLoss * multiplier);
+  }
 
   const terms: Term[] = [{ label: "Determined Assault shift", delta: -2 }];
-  if (lead !== 0) terms.push({ label: "Leadership differential", delta: lead });
+  if (leadBig !== 0n) terms.push({ label: "Leadership differential", delta: Number(leadBig) });
   if (extra !== 0) terms.push({ label: "Extra column shift", delta: extra });
 
   return {
@@ -636,12 +705,12 @@ export function previewDeterminedAssault(
       doubledAttackerLossRange: Object.freeze([Math.min(...atkLosses), Math.max(...atkLosses)] as const),
       doubledDefenderLossRange: Object.freeze([Math.min(...defLosses), Math.max(...defLosses)] as const),
       breakdown: Object.freeze({
-        title: "Determined Assault (-2 Shift, 2x Losses Both Sides)",
-        baseLabel: `${attackerStrength}:${input.defenderStrength} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
+        title: `Determined Assault (-2 Shift, ${multiplier}x Losses Both Sides)`,
+        baseLabel: `${attackerStrength}:${defBig} (${MILITARY_COLUMN_LABELS[baseCol]!})`,
         terms: Object.freeze(terms),
         finalColumnOrTarget: MILITARY_COLUMN_LABELS[finalCol]!,
         notes: Object.freeze([
-          "All participating attacking units have strength >= 3; PDB targets excluded; losses doubled for BOTH sides.",
+          `All participating attacking units have strength >= 3; PDB targets excluded; losses scaled ${multiplier}x for BOTH sides.`,
         ]),
       }),
     }),

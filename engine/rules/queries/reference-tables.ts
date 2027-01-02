@@ -3,12 +3,12 @@
  * Safe for `engine/ui/**` import (zero host/core-state/Node/internal-rules imports).
  */
 
+import type { RuleTableMap, RulesTier } from "../../core/config.js";
 import {
   DETECTION_COLUMN_LABELS,
   DETECTION_TABLE,
   HIDING_VALUE_LABELS,
   MILITARY_COLUMN_LABELS,
-  MILITARY_CRT,
   OPC_BREAK_ACTIVE,
   OPC_BREAK_INACTIVE,
   OPC_COLUMN_LABELS,
@@ -16,6 +16,7 @@ import {
   SEARCH_TABLE,
   SEARCH_VALUE_LABELS,
 } from "./tables.js";
+import { lookupMilitaryCrtCell, MILITARY_CRT_COLUMNS } from "./tables/military-crt.js";
 
 export interface ReferenceTableSection {
   readonly id: string;
@@ -42,9 +43,22 @@ function formatOpcCell(cell: (typeof OPERATIVE_CRT)[number][number]): string {
 }
 
 /**
- * Returns the complete authoritative Star System reference tables for the in-game Codex.
+ * Returns the complete authoritative reference tables for the in-game Codex,
+ * routing Military CRT cells through `lookupMilitaryCrtCell(..., profile)`.
  */
-export function getStarSystemReferenceTables(): readonly ReferenceTableSection[] {
+export function getReferenceTables(
+  tier: RulesTier = "star_system",
+  tableOverrides?: Partial<RuleTableMap>,
+): readonly ReferenceTableSection[] {
+  const crtProfile = tier === "province" ? "province_strict" : "legacy";
+  const militaryRows = [1, 2, 3, 4, 5, 6].map((die) => ({
+    rowLabel: `Roll ${die}`,
+    cells: MILITARY_CRT_COLUMNS.map((_colKey, colIdx) => {
+      const cell = lookupMilitaryCrtCell(colIdx, die, tableOverrides, crtProfile);
+      return `${cell.attackerLoss} / ${cell.defenderLoss}`;
+    }),
+  }));
+
   return [
     {
       id: "detection",
@@ -83,10 +97,7 @@ export function getStarSystemReferenceTables(): readonly ReferenceTableSection[]
       title: "Military Combat Results Table",
       subtitle: "Attacker SP loss / Defender SP loss (odds round in defender's favor before leader shifts).",
       columns: [...MILITARY_COLUMN_LABELS],
-      rows: MILITARY_CRT.map((row, idx) => ({
-        rowLabel: `Roll ${idx + 1}`,
-        cells: row.map(([att, def]) => `${att} / ${def}`),
-      })),
+      rows: militaryRows,
       notes: [
         "Losses are fulfilled using WHOLE units maximizing fulfilled SP WITHOUT exceeding the budget.",
         "Example: two 3-SP units taking 2 SP loss remain completely intact.",
@@ -163,4 +174,13 @@ export function getStarSystemReferenceTables(): readonly ReferenceTableSection[]
       ],
     },
   ];
+}
+
+/**
+ * Returns the complete authoritative Star System reference tables for the in-game Codex.
+ */
+export function getStarSystemReferenceTables(
+  tableOverrides?: Partial<RuleTableMap>,
+): readonly ReferenceTableSection[] {
+  return getReferenceTables("star_system", tableOverrides);
 }

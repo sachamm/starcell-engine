@@ -1,16 +1,42 @@
 import type { DecisionPrompt, DecisionWindow } from "../../core/decisions.js";
 import type { Role, UnitId } from "../../core/ids.js";
 import type { GameState } from "../../core/state.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { FrameHandler } from "../contracts.js";
 import {
   appendDomainEvent,
   eliminateUnitWithReveal,
+  findUnitTemplate,
+  getOnMapUnitsInEnviron,
   getUnitEnvironStrength,
   makePrompt,
   requireBoard,
 } from "../politics/state-helpers.js";
 
 const CANONICAL_ROLES: readonly Role[] = ["insurgent", "hegemony"];
+
+function getEffectiveLossUnitStrength(
+  state: GameState,
+  campaign: Parameters<typeof getUnitEnvironStrength>[1],
+  unit: NonNullable<ReturnType<typeof requireBoard>["units"][UnitId]>,
+): number {
+  const board = requireBoard(state);
+  if (board.province === undefined) {
+    return getUnitEnvironStrength(unit, campaign);
+  }
+  const tpl = findUnitTemplate(campaign, unit.templateId);
+  if (tpl === undefined) return 0;
+  return resolveEffectiveUnitTemplate(tpl, "province").environCombat;
+}
+
+function isProvinceSpecialistAmbush(
+  campaign: Parameters<typeof getUnitEnvironStrength>[1],
+  templateId: string,
+): boolean {
+  const tpl = findUnitTemplate(campaign, templateId);
+  if (tpl === undefined) return false;
+  return resolveEffectiveUnitTemplate(tpl, "province").unitClass === "specialist_ambush";
+}
 
 export function validateRoleSelection(
   state: GameState,
@@ -25,6 +51,14 @@ export function validateRoleSelection(
   const seen = new Set<UnitId>();
   let totalValue = 0;
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
+  const eligibleHasOrdinary =
+    isProvince &&
+    context === "military_combat" &&
+    eligibleUnitIds.some((uid) => {
+      const u = board.units[uid];
+      return u !== undefined && !isProvinceSpecialistAmbush(campaign, u.templateId);
+    });
 
   for (const unitId of selectedUnitIds) {
     if (seen.has(unitId)) {
@@ -38,8 +72,14 @@ export function validateRoleSelection(
     if (unit === undefined || unit.status === "eliminated") {
       return { valid: false, reason: `Unit "${unitId}" is no longer active.` };
     }
+    if (eligibleHasOrdinary && isProvinceSpecialistAmbush(campaign, unit.templateId)) {
+      return {
+        valid: false,
+        reason: `Specialist ambush unit "${unitId}" cannot soak voluntary losses in a mixed stack.`,
+      };
+    }
     totalValue +=
-      context === "stack_overflow" ? 1 : getUnitEnvironStrength(unit, campaign);
+      context === "stack_overflow" ? 1 : getEffectiveLossUnitStrength(state, campaign, unit);
   }
 
   if (totalValue > lossCeiling) {
@@ -108,7 +148,7 @@ export const lossAllocationFrameHandler: FrameHandler<"loss_allocation"> = (
         } else {
           const u = boardForPrompt.units[uid];
           eligibleUnitStrengths[uid] =
-            u !== undefined ? getUnitEnvironStrength(u, services.context.campaign) : 1;
+            u !== undefined ? getEffectiveLossUnitStrength(nextState, services.context.campaign, u) : 1;
         }
       }
       const prompted = makePrompt(nextState, role, decisionKind, {
@@ -191,6 +231,7 @@ export const lossAllocationFrameHandler: FrameHandler<"loss_allocation"> = (
   // Apply losses simultaneously in canonical role order (insurgent then hegemony)
   let nextState = state;
   const eliminatedByRole: Record<Role, UnitId[]> = { insurgent: [], hegemony: [] };
+  const isProvince = requireBoard(state).province !== undefined;
 
   for (const role of CANONICAL_ROLES) {
     const chosen = selections[role] ?? [];
@@ -202,6 +243,39 @@ export const lossAllocationFrameHandler: FrameHandler<"loss_allocation"> = (
         frame.context,
       );
       eliminatedByRole[role].push(unitId);
+    }
+
+    // Province Seg 6: same-transaction auto-elimination of co-located specialist_ambush
+    // when all ordinary friendly units are wiped out, BEFORE post-elimination squad check.
+    if (isProvince && frame.context === "military_combat") {
+      const preBoard = requireBoard(state);
+      const hadOrdinary = frame.eligibleUnitSnapshot[role].some((uid) => {
+        const u = preBoard.units[uid];
+        return u !== undefined && !isProvinceSpecialistAmbush(services.context.campaign, u.templateId);
+      });
+      if (hadOrdinary) {
+        const postBoard = requireBoard(nextState);
+        const remainingOnMap = getOnMapUnitsInEnviron(postBoard, frame.environId, role);
+        const remainingOrdinary = remainingOnMap.filter((u) => {
+          const tpl = findUnitTemplate(services.context.campaign, u.templateId);
+          if (tpl === undefined) return false;
+          const eff = resolveEffectiveUnitTemplate(tpl, "province");
+          return eff.unitClass !== "specialist_ambush" && eff.environCombat > 0;
+        });
+        if (remainingOrdinary.length === 0) {
+          for (const rem of remainingOnMap) {
+            if (isProvinceSpecialistAmbush(services.context.campaign, rem.templateId)) {
+              nextState = eliminateUnitWithReveal(
+                nextState,
+                services.context.campaign,
+                rem.id,
+                "specialist_ambush_auto_elimination",
+              );
+              eliminatedByRole[role].push(rem.id);
+            }
+          }
+        }
+      }
     }
   }
 
