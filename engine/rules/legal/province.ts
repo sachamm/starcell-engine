@@ -279,7 +279,9 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
     const mode = d["deploymentKind"], placements = d["placements"], orders = d["personalEntryOrders"];
     if (!onlyKeys(d, "role", "deploymentKind", "instanceId", "placements", "personalEntryOrders") ||
         d["role"] !== role || !Array.isArray(placements) || (orders !== undefined && !Array.isArray(orders)) ||
-        (d["instanceId"] !== undefined && !id(d["instanceId"]))) return false;
+        (d["instanceId"] !== undefined && !id(d["instanceId"])) ||
+        (typeof ctx["deploymentKind"] === "string" && mode !== ctx["deploymentKind"]) ||
+        (typeof ctx["instanceId"] === "string" && d["instanceId"] !== undefined && d["instanceId"] !== ctx["instanceId"])) return false;
     if (mode === "personal_off_map_manifest") {
       if (placements.length || !Array.isArray(orders)) return false;
     } else if (!placements.length || (mode !== "staged_purchase" && mode !== "scheduled_reinforcement")) return false;

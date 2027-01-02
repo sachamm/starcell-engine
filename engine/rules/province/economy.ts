@@ -8,7 +8,7 @@ import type { ProvinceEconomyState, ProvinceState, ProvinceValidationError } fro
 
 import type { CampaignPack, ScenarioDef } from "../../core/campaign.js";
 import type { GameAction } from "../../core/actions.js";
-import type { GameState, UnitState } from "../../core/state.js";
+import type { GameState, StarSystemBoardState, UnitState } from "../../core/state.js";
 import type { EnvironType } from "../../core/ids.js";
 import type { ProvinceSetupStageFrame, ProvinceTurnEconomyFrame, StepResult } from "../../core/frames.js";
 import { computeActualController } from "../../core/projection/board.js";
@@ -918,6 +918,39 @@ export function recordProvinceEntryDeparture(board: ProvinceBoard, ids: readonly
   return withEconomy(board, { scheduledReserveUnitIds: [...pending] });
 }
 
+/**
+ * Canonical Province unit elimination accounting:
+ * increments `poolRemainingByTemplate`, syncs `unitPoolRemaining` via `withEconomy`,
+ * and updates `publicEliminatedUnitCountsByTemplate` / `publicEliminatedUnitCountsByAffinity`
+ * while preserving the `status: "eliminated"` record on `board.units` until checkpoint pruning.
+ */
+export function recordProvinceUnitElimination<B extends StarSystemBoardState>(
+  board: B,
+  unit: UnitState,
+  campaign: CampaignPack,
+): B {
+  if (!board.province || unit.status === "pool" || unit.status === "eliminated") return board;
+  const current = board.units[unit.id];
+  if (!current || current.status === "pool" || current.status === "eliminated") return board;
+  const units = {
+    ...board.units,
+    [unit.id]: {
+      ...current,
+      status: "eliminated" as const,
+      planetId: null,
+      environId: null,
+      carrierUnitId: null,
+      orbitalStackKind: null,
+    },
+  };
+  const counted = incrementPublicCount({ ...board, units } as unknown as ProvinceBoard, unit, campaign, false);
+  const pool = counted.province.economy?.poolRemainingByTemplate;
+  if (!pool) return counted as unknown as B;
+  return withEconomy(counted, {
+    poolRemainingByTemplate: { ...pool, [unit.templateId]: (pool[unit.templateId] ?? 0) + 1 },
+  }) as unknown as B;
+}
+
 export function returnToProvincePool(board: ProvinceBoard, id: string, campaign: CampaignPack): ProvinceBoard {
   const unit = board.units[id];
   if (!unit || unit.status === "pool" || unit.status === "eliminated") return board;
@@ -1279,7 +1312,14 @@ export const handleProvinceTurnEconomyFrame: FrameHandler<"province_turn_economy
   const economy = board.province.economy;
   const pending = pendingBatch(board);
   if (pending || (needsRoster() && economy.purchasingComplete)) {
-    return economyPrompt(state, board, frame, "province.deployReinforcements", { role, queuedReinforcementCount: pending?.unitIds.length ?? 0 });
+    return economyPrompt(state, board, frame, "province.deployReinforcements", {
+      role,
+      deploymentKind: pending
+        ? (pending.occurrenceId ? "scheduled_reinforcement" : "staged_purchase")
+        : "personal_off_map_manifest",
+      ...(pending ? { instanceId: pending.occurrenceId ?? pending.id } : {}),
+      queuedReinforcementCount: pending?.unitIds.length ?? 0,
+    });
   }
   const availableFp = economy.forcePointsByRole[role];
   return economy.purchasingComplete

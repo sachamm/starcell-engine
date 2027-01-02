@@ -10,7 +10,7 @@ import type { DomainModule, FrameHandler, RuleContext, RulesKernel } from "../co
 import { createIntentKernel } from "../legal/index.js";
 import { ws3bDomainModule } from "../missions/module.js";
 import { ws3aDomainModule } from "../politics/module.js";
-import { handleProvinceControlCheckpointFrame, provincePhaseDriver, provinceVictoryData } from "./phase-driver.js";
+import { checkImmediateProvinceVictory, handleProvinceControlCheckpointFrame, provincePhaseDriver, provinceVictoryData } from "./phase-driver.js";
 import { handleProvinceRepairWindowFrame, handleProvinceSovereignGrantFrame } from "./sovereigns-and-repair.js";
 import type { ProvinceBoard } from "./types.js";
 import { handleProvinceDominoCascadeFrame } from "./domino.js";
@@ -101,7 +101,12 @@ export function composeProvinceKernel(context: RuleContext): RulesKernel {
           const updated: ProvinceBoard = { ...board, province: { ...board.province, planets } };
           state = { ...state, board: updated };
         }
-        return { ...result, state: latchProvinceCourierInterruption(state) };
+        state = latchProvinceCourierInterruption(state);
+        if (step.kind !== "terminal") {
+          const immediate = checkImmediateProvinceVictory(state, context);
+          if (immediate) return immediate;
+        }
+        return { ...result, state };
       };
       return [kind, observed];
     })) as typeof kernel.handlers,
