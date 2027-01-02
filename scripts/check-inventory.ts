@@ -34,6 +34,7 @@ export interface InventoryDecisionKindEntry {
   readonly tier: InventoryTier;
   readonly subsystem: string;
   readonly surface: "map" | "slideover" | "inspect" | "bar";
+  readonly testIds?: readonly string[];
   readonly verificationStatus: VerificationStatus;
 }
 
@@ -42,6 +43,7 @@ export interface InventoryQueryEntry {
   readonly queryName: string;
   readonly tier: InventoryTier;
   readonly subsystem: string;
+  readonly testIds?: readonly string[];
   readonly verificationStatus: VerificationStatus;
 }
 
@@ -52,6 +54,7 @@ export interface InventoryVariantEntry {
   readonly profile: readonly ("optional_balance" | "extended_overhaul")[];
   readonly applicableTiers: readonly InventoryTier[];
   readonly summary: string;
+  readonly testIds?: readonly string[];
   readonly verificationStatus: VerificationStatus;
 }
 
@@ -60,6 +63,7 @@ export interface InventoryErrataEntry {
   readonly errataId: string;
   readonly applicableTiers: readonly InventoryTier[];
   readonly summary: string;
+  readonly testIds?: readonly string[];
   readonly verificationStatus: VerificationStatus;
 }
 
@@ -131,6 +135,28 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
     if (!setB.has(item)) return false;
   }
   return true;
+}
+
+function validateOptionalTestIds(
+  testIds: unknown,
+  verificationStatus: unknown,
+  label: string,
+  kindLabel: string,
+  errors: string[],
+): void {
+  if (testIds === undefined) {
+    return;
+  }
+  if (
+    !Array.isArray(testIds) ||
+    testIds.some((t) => typeof t !== "string" || t.trim().length === 0)
+  ) {
+    errors.push(`${label}: testIds must be an array of non-empty strings.`);
+    return;
+  }
+  if (verificationStatus === "verified" && testIds.length === 0) {
+    errors.push(`${label}: verified ${kindLabel} must list at least one testId.`);
+  }
 }
 
 export function validateRequirementsInventory(data: unknown): InventoryCheckResult {
@@ -257,6 +283,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (!isValidEnumString(d.surface, VALID_SURFACES)) {
       errors.push(`${label}: invalid surface "${String(d.surface)}".`);
     }
+    validateOptionalTestIds(d.testIds, d.verificationStatus, label, "decisionKind", errors);
     if (!isValidEnumString(d.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(d.verificationStatus)}".`);
     }
@@ -375,6 +402,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof q.subsystem !== "string" || q.subsystem.trim().length === 0) {
       errors.push(`${label}: missing subsystem.`);
     }
+    validateOptionalTestIds(q.testIds, q.verificationStatus, label, "query", errors);
     if (!isValidEnumString(q.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(q.verificationStatus)}".`);
     }
@@ -516,6 +544,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof v.summary !== "string" || v.summary.trim().length === 0) {
       errors.push(`${label}: missing summary.`);
     }
+    validateOptionalTestIds(v.testIds, v.verificationStatus, label, "variant", errors);
     if (!isValidEnumString(v.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(v.verificationStatus)}".`);
     }
@@ -564,6 +593,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof e.summary !== "string" || e.summary.trim().length === 0) {
       errors.push(`${label}: missing summary.`);
     }
+    validateOptionalTestIds(e.testIds, e.verificationStatus, label, "errata", errors);
     if (!isValidEnumString(e.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(e.verificationStatus)}".`);
     }

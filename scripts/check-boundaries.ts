@@ -192,29 +192,35 @@ function loadPackageSelfExports(rootDir: string): PackageSelfExports | null {
   }
 }
 
+function stripImportQuery(specifier: string): string {
+  const idx = specifier.search(/[?#]/);
+  return idx === -1 ? specifier : specifier.slice(0, idx);
+}
+
 function resolveImportTarget(
   rootDir: string,
   fromFileRel: string,
   specifier: string,
   selfExports: PackageSelfExports | null,
 ): { readonly resolved: string | null; readonly unresolvedSelfRef?: boolean } {
+  const cleanSpec = stripImportQuery(specifier);
   if (selfExports !== null) {
     if (
-      specifier === selfExports.packageName ||
-      specifier.startsWith(`${selfExports.packageName}/`)
+      cleanSpec === selfExports.packageName ||
+      cleanSpec.startsWith(`${selfExports.packageName}/`)
     ) {
-      const mapped = selfExports.subpathToSourceRel.get(specifier);
+      const mapped = selfExports.subpathToSourceRel.get(cleanSpec);
       if (mapped !== undefined) {
         return { resolved: mapped };
       }
       return { resolved: null, unresolvedSelfRef: true };
     }
   }
-  if (!specifier.startsWith(".")) {
+  if (!cleanSpec.startsWith(".")) {
     return { resolved: null };
   }
   const fromDir = path.dirname(path.resolve(rootDir, fromFileRel));
-  const rawTarget = path.resolve(fromDir, specifier);
+  const rawTarget = path.resolve(fromDir, cleanSpec);
   const stripped = rawTarget.replace(/\.(js|mjs|cjs|jsx)$/, "");
   const candidates = [
     rawTarget,
@@ -232,21 +238,39 @@ function resolveImportTarget(
 }
 
 function isNodeSpecifier(specifier: string): boolean {
-  if (specifier.startsWith("node:")) {
+  const clean = stripImportQuery(specifier);
+  if (clean.startsWith("node:")) {
     return true;
   }
-  if (NODE_BUILTINS.has(specifier)) {
+  if (NODE_BUILTINS.has(clean)) {
     return true;
   }
-  const base = specifier.split("/")[0] ?? specifier;
+  const base = clean.split("/")[0] ?? clean;
   return NODE_BUILTINS.has(base);
 }
 
 function isUiPackageSpecifier(specifier: string): boolean {
-  const pkg = specifier.startsWith("@")
-    ? specifier.split("/").slice(0, 2).join("/")
-    : (specifier.split("/")[0] ?? specifier);
+  const clean = stripImportQuery(specifier);
+  const pkg = clean.startsWith("@")
+    ? clean.split("/").slice(0, 2).join("/")
+    : (clean.split("/")[0] ?? clean);
   return UI_RUNTIME_PACKAGES.has(pkg);
+}
+
+function isVirtualSpecifier(specifier: string): boolean {
+  return stripImportQuery(specifier).startsWith("virtual:");
+}
+
+function isHostVirtualSpecifier(specifier: string): boolean {
+  const clean = stripImportQuery(specifier);
+  return (
+    clean === "virtual:starcell-campaign-host" ||
+    clean.startsWith("virtual:starcell-campaign-host/")
+  );
+}
+
+export function isWorkerRoot(rel: string): boolean {
+  return rel === "engine/ai/worker-entry.ts" || rel.startsWith("engine/ui/worker/");
 }
 
 function isSimIsolatedFile(rel: string): boolean {
@@ -263,6 +287,7 @@ const FORBIDDEN_HOST_TARGETS = new Set([
   "engine/core/host.ts",
   "engine/core/rng.ts",
   "engine/core/rng-v2.ts",
+  "engine/core/rng-adapter.ts",
   "engine/core/projection.ts",
   "engine/core/projection/index.ts",
   "engine/core/state.ts",
@@ -275,6 +300,29 @@ const FORBIDDEN_HOST_TARGETS = new Set([
   "engine/loader/node.ts",
   "engine/loader/fs-utils.ts",
 ]);
+
+function isForbiddenForWorker(targetRel: string): string | null {
+  if (FORBIDDEN_HOST_TARGETS.has(targetRel)) {
+    return `Worker must not depend (directly or transitively) on authoritative/host module "${targetRel}".`;
+  }
+  if (targetRel.startsWith("engine/core/scheduler/")) {
+    return `Worker must not depend on core scheduler module "${targetRel}".`;
+  }
+  if (targetRel.startsWith("engine/ui/") && !targetRel.startsWith("engine/ui/worker/")) {
+    return `Worker must not depend on UI module "${targetRel}".`;
+  }
+  if (
+    targetRel.startsWith("engine/rules/") &&
+    !targetRel.startsWith("engine/rules/queries/") &&
+    !targetRel.startsWith("engine/rules/forward-model/") &&
+    !targetRel.startsWith("engine/rules/legal/") &&
+    !targetRel.startsWith("engine/rules/tables/") &&
+    targetRel !== "engine/rules/policies/index.ts"
+  ) {
+    return `Worker may only import pure queries, forward-model, legal, tables, and policies/index from engine/rules (found "${targetRel}").`;
+  }
+  return null;
+}
 
 function isForbiddenForAi(targetRel: string): string | null {
   if (FORBIDDEN_HOST_TARGETS.has(targetRel)) {
@@ -290,14 +338,11 @@ function isForbiddenForAi(targetRel: string): string | null {
     targetRel.startsWith("engine/rules/") &&
     !targetRel.startsWith("engine/rules/queries/") &&
     !targetRel.startsWith("engine/rules/forward-model/") &&
-    targetRel !== "engine/rules/tables/military-crt.ts" &&
-    targetRel !== "engine/rules/tables/operative-crt.ts" &&
-    targetRel !== "engine/rules/tables/search.ts" &&
-    targetRel !== "engine/rules/tables/detection.ts" &&
-    targetRel !== "engine/rules/policies/index.ts" &&
-    targetRel !== "engine/rules/legal/types.ts"
+    !targetRel.startsWith("engine/rules/tables/") &&
+    !targetRel.startsWith("engine/rules/legal/") &&
+    targetRel !== "engine/rules/policies/index.ts"
   ) {
-    return `AI may only import pure queries, forward-model, CRT/search tables, and legal/types from engine/rules (found "${targetRel}").`;
+    return `AI may only import pure queries, forward-model, tables, legal, and policies/index from engine/rules (found "${targetRel}").`;
   }
   return null;
 }
@@ -314,6 +359,9 @@ function isForbiddenForUi(fromRel: string, targetRel: string): string | null {
   }
   if (targetRel.startsWith("engine/ai/")) {
     return `UI (outside app/main.tsx) must not depend on AI module "${targetRel}".`;
+  }
+  if (targetRel.startsWith("engine/ui/worker/")) {
+    return `UI (outside app/main.tsx) must not depend on worker module "${targetRel}".`;
   }
   if (
     targetRel.startsWith("engine/rules/") &&
@@ -392,6 +440,7 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
     }
 
     // 1. Direct external package checks & unresolved self-references
+    const workerRoot = isWorkerRoot(startRel);
     for (const edge of edges) {
       if (edge.unresolvedSelfRef === true) {
         violations.push({
@@ -401,13 +450,13 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
           reason: `Unresolved package self-reference "${edge.specifier}" is not an approved subpath export.`,
         });
       }
-      if (isSimIsolatedFile(startRel)) {
+      if (workerRoot) {
         if (isNodeSpecifier(edge.specifier)) {
           violations.push({
             file: startRel,
             specifier: edge.specifier,
             target: edge.specifier,
-            reason: "Simulation/view-model modules must never import Node built-ins.",
+            reason: "Worker modules must never import Node built-ins.",
           });
         }
         if (isUiPackageSpecifier(edge.specifier)) {
@@ -415,17 +464,62 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
             file: startRel,
             specifier: edge.specifier,
             target: edge.specifier,
-            reason: "Simulation/view-model modules must never import UI/DOM frameworks.",
+            reason: "Worker modules must never import UI/DOM frameworks.",
           });
         }
-      }
-      if (startRel.startsWith("engine/ui/") && isNodeSpecifier(edge.specifier)) {
-        violations.push({
-          file: startRel,
-          specifier: edge.specifier,
-          target: edge.specifier,
-          reason: "Browser UI modules must never import Node built-ins.",
-        });
+        if (isVirtualSpecifier(edge.specifier)) {
+          violations.push({
+            file: startRel,
+            specifier: edge.specifier,
+            target: edge.specifier,
+            reason: `Worker modules must never import virtual module "${edge.specifier}".`,
+          });
+        }
+      } else {
+        if (isSimIsolatedFile(startRel)) {
+          if (isNodeSpecifier(edge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: edge.specifier,
+              target: edge.specifier,
+              reason: "Simulation/view-model modules must never import Node built-ins.",
+            });
+          }
+          if (isUiPackageSpecifier(edge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: edge.specifier,
+              target: edge.specifier,
+              reason: "Simulation/view-model modules must never import UI/DOM frameworks.",
+            });
+          }
+          if (isVirtualSpecifier(edge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: edge.specifier,
+              target: edge.specifier,
+              reason: `Simulation/view-model modules must never import virtual module "${edge.specifier}".`,
+            });
+          }
+        }
+        if (startRel.startsWith("engine/ui/")) {
+          if (isNodeSpecifier(edge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: edge.specifier,
+              target: edge.specifier,
+              reason: "Browser UI modules must never import Node built-ins.",
+            });
+          }
+          if (startRel !== "engine/ui/app/main.tsx" && isHostVirtualSpecifier(edge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: edge.specifier,
+              target: edge.specifier,
+              reason: `UI (outside app/main.tsx) must never import host virtual module "${edge.specifier}".`,
+            });
+          }
+        }
       }
     }
 
@@ -451,7 +545,17 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
           reason: "Simulation/view-model modules must never depend on engine/ui/app/**.",
         });
       }
-      if (startRel.startsWith("engine/ai/")) {
+      if (workerRoot) {
+        const workerErr = isForbiddenForWorker(target);
+        if (workerErr !== null) {
+          violations.push({
+            file: startRel,
+            specifier: current.firstSpec,
+            target,
+            reason: workerErr,
+          });
+        }
+      } else if (startRel.startsWith("engine/ai/")) {
         const aiErr = isForbiddenForAi(target);
         if (aiErr !== null) {
           violations.push({
@@ -461,8 +565,7 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
             reason: aiErr,
           });
         }
-      }
-      if (startRel.startsWith("engine/ui/")) {
+      } else if (startRel.startsWith("engine/ui/")) {
         const uiErr = isForbiddenForUi(startRel, target);
         if (uiErr !== null) {
           violations.push({
@@ -476,15 +579,70 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
 
       const nextEdges = directImports.get(target) ?? [];
       for (const nextEdge of nextEdges) {
-        if ((isSimIsolatedFile(startRel) || startRel.startsWith("engine/ui/")) && isNodeSpecifier(nextEdge.specifier)) {
-          violations.push({
-            file: startRel,
-            specifier: current.firstSpec,
-            target: `${target} -> ${nextEdge.specifier}`,
-            reason: startRel.startsWith("engine/ui/")
-              ? "Browser UI modules must not transitively depend on Node built-ins."
-              : "Simulation/view-model modules must not transitively depend on Node built-ins.",
-          });
+        if (workerRoot) {
+          if (isNodeSpecifier(nextEdge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: "Worker modules must not transitively depend on Node built-ins.",
+            });
+          }
+          if (isUiPackageSpecifier(nextEdge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: "Worker modules must not transitively depend on UI/DOM frameworks.",
+            });
+          }
+          if (isVirtualSpecifier(nextEdge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: `Worker modules must not transitively depend on virtual module "${nextEdge.specifier}".`,
+            });
+          }
+        } else {
+          if ((isSimIsolatedFile(startRel) || startRel.startsWith("engine/ui/")) && isNodeSpecifier(nextEdge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: startRel.startsWith("engine/ui/")
+                ? "Browser UI modules must not transitively depend on Node built-ins."
+                : "Simulation/view-model modules must not transitively depend on Node built-ins.",
+            });
+          }
+          if (isSimIsolatedFile(startRel) && isUiPackageSpecifier(nextEdge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: "Simulation/view-model modules must not transitively depend on UI/DOM frameworks.",
+            });
+          }
+          if (isSimIsolatedFile(startRel) && isVirtualSpecifier(nextEdge.specifier)) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: `Simulation/view-model modules must not transitively depend on virtual module "${nextEdge.specifier}".`,
+            });
+          }
+          if (
+            startRel.startsWith("engine/ui/") &&
+            startRel !== "engine/ui/app/main.tsx" &&
+            isHostVirtualSpecifier(nextEdge.specifier)
+          ) {
+            violations.push({
+              file: startRel,
+              specifier: current.firstSpec,
+              target: `${target} -> ${nextEdge.specifier}`,
+              reason: `UI (outside app/main.tsx) must not transitively depend on host virtual module "${nextEdge.specifier}".`,
+            });
+          }
         }
         if (nextEdge.resolved !== null && !visited.has(nextEdge.resolved)) {
           visited.add(nextEdge.resolved);
