@@ -652,9 +652,6 @@ function settle(state: GameState, frame: Parent, f: Flight, context: Context, se
     returnedBoard = returnToProvincePool(returnedBoard, id, context.campaign);
     delete cargo[id];
   }
-  if (board.province !== undefined && lostAll.length) {
-    next = pruneDanglingRevealGrants({ ...next, board: returnedBoard });
-  }
   const postUnits = { ...returnedBoard.units };
   const driftStacks = { ...province.driftStacks };
   const orbits = { ...returnedBoard.province.orbits } as Record<string, Orbits[string]>;
@@ -718,7 +715,9 @@ function settle(state: GameState, frame: Parent, f: Flight, context: Context, se
       },
     },
   };
-  return resume(expire(next, f, context), frame, context);
+  next = expire(next, f, context);
+  if (lostAll.length || wiped) next = pruneDanglingRevealGrants(next);
+  return resume(next, frame, context);
 }
 
 function canLoad(context: Context, carrier: UnitState, ground: UnitState, used: number) {
