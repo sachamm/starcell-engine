@@ -8,7 +8,7 @@ import { canonicalStringify } from "../canonical.js";
 import type { DecisionWindow, PendingDecision } from "../decisions.js";
 import type { DomainEvent } from "../events.js";
 import type { GameOutcome, ResolutionFrame, ResolutionFrameKind, StepResult } from "../frames.js";
-import { getTotalDraws } from "../rng.js";
+import { getTotalDrawsAny } from "../rng-adapter.js";
 import type { GameState } from "../state.js";
 import type { SchedulerRunResult, TransactionUndoFlags } from "./types.js";
 
@@ -164,7 +164,7 @@ function detectStepUndoFlags(
     (activeFrameKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS[activeFrameKind]) ||
     (pushedOrContinuedKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS[pushedOrContinuedKind]);
 
-  const rngConsumed = getTotalDraws(nextState.rng) > getTotalDraws(prevState.rng);
+  const rngConsumed = getTotalDrawsAny(nextState.rng) > getTotalDrawsAny(prevState.rng);
   const irreversibleEffect =
     rngConsumed ||
     step.kind === "terminal" ||
