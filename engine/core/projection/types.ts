@@ -45,6 +45,10 @@ export interface ObservedConcealedStack {
   readonly environId: EnvironId;
   readonly role: Role;
   readonly count: number;
+  readonly cargoGroups?: readonly {
+    readonly carrierHandle: string;
+    readonly cargoUnitIds: readonly UnitId[];
+  }[];
 }
 
 export type ObservedMilitaryEntry = ObservedRevealedUnit | ObservedConcealedStack;

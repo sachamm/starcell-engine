@@ -98,7 +98,7 @@ import {
 } from "./replay.js";
 import { createRngForTier, restoreAnyRng } from "./rng-adapter.js";
 import { ALIAS_KINDS, EphemeralHandleTable as RuntimeHandles, isRawGeneratedId,
-  formatConcealedStackRawKey, type ConcealedStackLocationKind, resolveAliasedActionFields, type AliasKind } from "./ephemeral-handles.js";
+  formatCargoCarrierRawKey, formatConcealedStackRawKey, type ConcealedStackLocationKind, resolveAliasedActionFields, type AliasKind } from "./ephemeral-handles.js";
 import { advanceEventPrefixDigest, createInitialEventPrefixDigest, PUBLIC_HISTORY_ROLLOVER_BYTES,
   PUBLIC_HISTORY_ROLLOVER_EVENTS, RECENT_ACTION_SUFFIX_MAX_ACTIONS, RECENT_ACTION_SUFFIX_MAX_BYTES,
   deflateRaw, inflateRawExact } from "./scv3-codec.js";
@@ -106,6 +106,7 @@ import { computeStateHashV3, encodeUtf8, encodeScv3SaveEnvelope, decodeScv3SaveE
   type Scv3SaveHeaderInput, type Scv3ProvinceSaveInput } from "./replay.js";
 import { foldObservations } from "./observation.js";
 import { projectProvinceSlice } from "./projection/index.js";
+import { isUnitVisibleToViewer } from "./projection/military.js";
 import type { RetainedPlaybackWindow } from "./client.js";
 import { recordPhaseRewindCheckpoint, clearPhaseRewindCheckpoints, compactRewindLineageSummaries,
   createEmptyInterveningBarrierSummary, evaluatePhaseRewindEligibility, restoreFromPhaseRewindCheckpoint,
@@ -1003,9 +1004,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     if (!province) return undefined;
     const phasingRole = province.clock.activeRole;
     if (role !== phasingRole) {
-      // Strictly omitted for non-phasing opponent; clear to null only if transitioning from non-null.
-      const prev = this.#v2LatestSnapshotByRole?.[role]?.missionSelectionContinuation;
-      return prev !== undefined && prev !== null ? null : undefined;
+      // Strictly omitted for non-phasing opponent (pure function of state).
+      return undefined;
     }
 
     const inMissionPhase =
@@ -3764,8 +3764,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const movedOperativeIds = Object.values(this.#state.board?.operatives ?? {})
       .filter(op => op.role === role && op.movedThisSegment)
       .map(op => op.id);
-    const mission = this.#state.frameStack?.find(frame =>
-      frame.kind === "mission_environ" && frame.phasingRole === role);
+    const publicMission = this.#state.frameStack?.find(frame => frame.kind === "mission_environ");
+    const mission = publicMission?.phasingRole === role ? publicMission : undefined;
     const losses = wireReq?.kind === "loss.allocate" ? this.#state.frameStack?.find(frame =>
       frame.kind === "loss_allocation" && frame.context === "military_combat" &&
       frame.environId === wireReq.context["environId"]) : undefined;
@@ -3835,23 +3835,73 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             disabledThisPhase: op.disabledThisPhase, transportId: op.transportId, guardedById: null,
             ownedPossessionIds: null, possessionCount: null }];
         }),
-      } : fire && board ? {
-        planetId: fire.planetId, destinationEnvironId: fire.destinationEnvironId,
-        cohortCount: fire.frozenCohortUnitIds.length,
-        ...(role === fire.targetRole && {
-          units: fire.frozenCohortUnitIds.map(id => ({ id, templateId: board.units[id]!.templateId })),
-          passengers: (move?.passengerIds ?? []).flatMap(id => {
-            const op = board.operatives[id];
-            if (!op || op.role !== role || op.lane !== "in_transit") return [];
-            const ownedPossessionIds = Object.values(board.possessions).filter(p =>
-              p.zone === "owned" && p.ownerOperativeId === id).map(p => p.id).sort();
-            return [{ id, role, environId: fire.destinationEnvironId, lane: "military_stack" as const,
-              wounds: op.wounds, detected: op.detected, actedThisTurn: op.actedThisTurn,
-              disabledThisPhase: op.disabledThisPhase, transportId: op.transportId, guardedById: op.guardedById,
-              ownedPossessionIds, possessionCount: ownedPossessionIds.length }];
+      } : fire && board ? (() => {
+        const table = this.#runtimeHandles[role];
+        const aliasUnit = this.#makeProvinceAliasFn(role);
+        const projOpts = {
+          unitTemplatesById: this.#unitTemplatesById,
+          ...(this.#state.revealGrants && { revealGrants: this.#state.revealGrants }),
+          keepMobileRevealed: ruleset.variantFlags.keepMobileRevealed,
+          currentTurn: this.#state.turn,
+          isProvince: board.province !== undefined,
+        };
+        const transitCargoGroups =
+          board.province !== undefined && role !== fire.targetRole
+            ? (() => {
+                const orderedCarriers = [...fire.frozenCohortUnitIds].sort(
+                  (a, b) => (board.units[a]?.creationOrdinal ?? 0) - (board.units[b]?.creationOrdinal ?? 0),
+                );
+                const orderedUnits = Object.values(board.units).sort(
+                  (a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0),
+                );
+                const groups: { readonly carrierHandle: string; readonly cargoUnitIds: readonly string[] }[] = [];
+                let carrierOrd = 0;
+                for (const carrierId of orderedCarriers) {
+                  const carrier = board.units[carrierId];
+                  if (!carrier) continue;
+                  if (isUnitVisibleToViewer(carrier, role, this.#unitTemplatesById.get(carrier.templateId), projOpts)) {
+                    continue;
+                  }
+                  const visibleCargo = orderedUnits
+                    .filter(
+                      (u) =>
+                        u.status === "loaded_cargo" &&
+                        u.carrierUnitId === carrierId &&
+                        isUnitVisibleToViewer(u, role, this.#unitTemplatesById.get(u.templateId), projOpts),
+                    )
+                    .map((u) => aliasUnit(u.id, "unit"));
+                  if (visibleCargo.length > 0) {
+                    groups.push({
+                      carrierHandle: table.toAlias(
+                        "concealedCargoCarrier",
+                        formatCargoCarrierRawKey(0, carrierOrd++),
+                      ),
+                      cargoUnitIds: visibleCargo,
+                    });
+                  }
+                }
+                return groups;
+              })()
+            : [];
+        return {
+          planetId: fire.planetId, destinationEnvironId: fire.destinationEnvironId,
+          cohortCount: fire.frozenCohortUnitIds.length,
+          ...(transitCargoGroups.length > 0 ? { cargoGroups: transitCargoGroups } : {}),
+          ...(role === fire.targetRole && {
+            units: fire.frozenCohortUnitIds.map(id => ({ id, templateId: board.units[id]!.templateId })),
+            passengers: (move?.passengerIds ?? []).flatMap(id => {
+              const op = board.operatives[id];
+              if (!op || op.role !== role || op.lane !== "in_transit") return [];
+              const ownedPossessionIds = Object.values(board.possessions).filter(p =>
+                p.zone === "owned" && p.ownerOperativeId === id).map(p => p.id).sort();
+              return [{ id, role, environId: fire.destinationEnvironId, lane: "military_stack" as const,
+                wounds: op.wounds, detected: op.detected, actedThisTurn: op.actedThisTurn,
+                disabledThisPhase: op.disabledThisPhase, transportId: op.transportId, guardedById: op.guardedById,
+                ownedPossessionIds, possessionCount: ownedPossessionIds.length }];
+            }),
           }),
-        }),
-      } : null,
+        };
+      })() : null,
       // Both ceilings are public in military_combat.rolled. Never copy the peer's selection.
       lossContext: losses?.kind === "loss_allocation" && wireReq
         ? { ...wireReq.context, opposingLossCeiling: losses.lossCeiling[role === "insurgent" ? "hegemony" : "insurgent"] }
@@ -3915,6 +3965,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...(drawnCard && "drawnPlanetLoyalty" in drawnCard && typeof drawnCard.drawnPlanetLoyalty === "number" &&
           { drawnPlanetLoyalty: drawnCard.drawnPlanetLoyalty }),
         ...(interrupted?.kind === "mission_card" && { interruptedCardId: interrupted.cardId }),
+      } : board?.province && publicMission?.kind === "mission_environ" ? {
+        environId: publicMission.environId, drawCount: publicMission.drawCount, drawLimit: publicMission.drawLimit,
       } : null,
       obsSeq,
       tier: ruleset.tier,
@@ -3970,7 +4022,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         const key = formatConcealedStackRawKey(location);
         contacts.add(key);
         const handle = table.getAlias("concealedStack", key) ?? table.rotateConcealedStackHandle(location, obsSeq);
-        return { ...entry, handle, firstObservedSeq: table.fromAlias(handle)!.firstObservedSeq ?? obsSeq };
+        const stackOrd = table.fromAlias(handle)?.aliasOrdinal ?? 1;
+        const cargoGroups = entry.cargoGroups?.map((group, carrierOrd) => ({
+          carrierHandle: table.toAlias("concealedCargoCarrier", formatCargoCarrierRawKey(stackOrd, carrierOrd)),
+          cargoUnitIds: group.cargoUnitIds,
+        }));
+        return { ...entry, handle, firstObservedSeq: table.fromAlias(handle)!.firstObservedSeq ?? obsSeq,
+          ...(cargoGroups !== undefined && cargoGroups.length > 0 ? { cargoGroups } : {}) };
       });
       let surfaceIndex = 0;
       const planets = baseV2.planets.map(p => ({ ...p, environs: p.environs.map(e => ({

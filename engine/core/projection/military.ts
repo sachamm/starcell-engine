@@ -256,6 +256,10 @@ export function projectMilitaryEntries(
 ): ObservedMilitaryEntry[] {
   const revealed: ObservedRevealedUnit[] = [];
   const concealedCounts = new Map<Role, number>();
+  const concealedCargoGroups = new Map<
+    Role,
+    { readonly carrierHandle: string; readonly cargoUnitIds: readonly UnitId[] }[]
+  >();
   const ordered = [...units].sort(options.isProvince
     ? (a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)
     : (a, b) => compareOrdinal(a.id, b.id));
@@ -285,6 +289,21 @@ export function projectMilitaryEntries(
       });
     } else {
       concealedCounts.set(unit.role, (concealedCounts.get(unit.role) ?? 0) + 1);
+      if (options.isProvince) {
+        const visibleCargo = ordered
+          .filter(
+            (u) =>
+              u.status === "loaded_cargo" &&
+              u.carrierUnitId === unit.id &&
+              isUnitVisibleToViewer(u, viewerRole, options.unitTemplatesById?.get(u.templateId), options),
+          )
+          .map((u) => options.aliasFn?.(u.id, "unit") ?? u.id);
+        if (visibleCargo.length > 0) {
+          const list = concealedCargoGroups.get(unit.role) ?? [];
+          list.push({ carrierHandle: unit.id, cargoUnitIds: visibleCargo });
+          concealedCargoGroups.set(unit.role, list);
+        }
+      }
     }
   }
 
@@ -292,11 +311,13 @@ export function projectMilitaryEntries(
   for (const role of ["insurgent", "hegemony"] as const) {
     const count = concealedCounts.get(role);
     if (count !== undefined && count > 0) {
+      const cargoGroups = concealedCargoGroups.get(role);
       concealed.push({
         kind: "concealed_stack",
         environId,
         role,
         count,
+        ...(cargoGroups !== undefined && cargoGroups.length > 0 ? { cargoGroups } : {}),
       });
     }
   }

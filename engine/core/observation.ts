@@ -533,6 +533,7 @@ export interface ObservationPatchV2
   readonly hq?: ObservedHqViewV2 | null;
   readonly pendingOffMapRoster?: ObservedStateV2["pendingOffMapRoster"] | null;
   readonly pendingOffMapEntryByRole?: ObservedStateV2["pendingOffMapEntryByRole"] | null;
+  readonly omitMissionSelectionContinuation?: true;
 }
 
 export interface ObservationBatch {
@@ -1116,6 +1117,9 @@ function applyObservationPatch(
   if (patch.pendingOffMapEntryByRole === null) {
     delete baseState["pendingOffMapEntryByRole"];
   }
+  if (patch.omitMissionSelectionContinuation === true) {
+    delete baseState["missionSelectionContinuation"];
+  }
 
   return {
     ...(baseState as unknown as ObservedStateV2),
@@ -1618,8 +1622,11 @@ export function createObservationDeltaEvent(
     patch["searchContinuation"] =
       next.searchContinuation === null ? null : deepCloneJson(next.searchContinuation);
   }
-  if (
-    next.missionSelectionContinuation !== undefined &&
+  if (next.missionSelectionContinuation === undefined) {
+    if (prev.missionSelectionContinuation !== undefined) {
+      patch["omitMissionSelectionContinuation"] = true;
+    }
+  } else if (
     JSON.stringify(prev.missionSelectionContinuation) !==
       JSON.stringify(next.missionSelectionContinuation)
   ) {

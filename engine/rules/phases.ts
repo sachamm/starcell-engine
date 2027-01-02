@@ -1956,21 +1956,78 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               (m) => m.role === activeRole && m.availableTiers.includes(services.context.ruleset.config.tier),
             );
             const canCoAssign = envOps.length >= 2 || (envOps.length >= 1 && campUsableHere);
+            const isProvinceMissionEligible = (
+              code: MissionCode,
+              coAssignedCodesInEnviron?: readonly MissionCode[],
+            ): boolean => {
+              if (envOps.length === 0) return false;
+              for (const primary of envOps) {
+                if (
+                  buildMissionProfile(
+                    curState,
+                    {
+                      environId: targetEnvId,
+                      missionCode: code,
+                      role: activeRole,
+                      memberIds: [primary.id],
+                      isCamp: false,
+                      ...(coAssignedCodesInEnviron !== undefined ? { coAssignedCodesInEnviron } : {}),
+                    },
+                    services.context,
+                  ).eligible
+                ) {
+                  return true;
+                }
+                if (
+                  envOps.length > 1 &&
+                  buildMissionProfile(
+                    curState,
+                    {
+                      environId: targetEnvId,
+                      missionCode: code,
+                      role: activeRole,
+                      memberIds: [primary.id, ...envOps.filter((o) => o.id !== primary.id).map((o) => o.id)],
+                      isCamp: false,
+                      ...(coAssignedCodesInEnviron !== undefined ? { coAssignedCodesInEnviron } : {}),
+                    },
+                    services.context,
+                  ).eligible
+                ) {
+                  return true;
+                }
+              }
+              return false;
+            };
             const baseCoCodes: readonly MissionCode[] = canCoAssign
               ? roleMissions
                   .filter((m) => (m.code === "D" || m.code === "C") && !excludedSet.has(m.code))
                   .filter((m) =>
-                    buildMissionProfile(
-                      curState,
-                      {
-                        environId: targetEnvId,
-                        missionCode: m.code,
-                        role: activeRole,
-                        memberIds: envOps.map((o) => o.id),
-                        isCamp: envOps.length === 0,
-                      },
-                      services.context,
-                    ).eligible,
+                    curBoard.province
+                      ? (envOps.length > 0 && isProvinceMissionEligible(m.code)) ||
+                        (campUsableHere &&
+                          m.allowedForCamp &&
+                          buildMissionProfile(
+                            curState,
+                            {
+                              environId: targetEnvId,
+                              missionCode: m.code,
+                              role: activeRole,
+                              memberIds: [],
+                              isCamp: true,
+                            },
+                            services.context,
+                          ).eligible)
+                      : buildMissionProfile(
+                          curState,
+                          {
+                            environId: targetEnvId,
+                            missionCode: m.code,
+                            role: activeRole,
+                            memberIds: envOps.map((o) => o.id),
+                            isCamp: envOps.length === 0,
+                          },
+                          services.context,
+                        ).eligible,
                   )
                   .map((m) => m.code)
               : [];
@@ -1982,18 +2039,20 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const coCodes = baseCoCodes.filter((c) => c !== m.code);
               if (
                 envOps.length > 0 &&
-                buildMissionProfile(
-                  curState,
-                  {
-                    environId: targetEnvId,
-                    missionCode: m.code,
-                    role: activeRole,
-                    memberIds: envOps.map((o) => o.id),
-                    isCamp: false,
-                    coAssignedCodesInEnviron: coCodes,
-                  },
-                  services.context,
-                ).eligible
+                (curBoard.province
+                  ? isProvinceMissionEligible(m.code, coCodes)
+                  : buildMissionProfile(
+                      curState,
+                      {
+                        environId: targetEnvId,
+                        missionCode: m.code,
+                        role: activeRole,
+                        memberIds: envOps.map((o) => o.id),
+                        isCamp: false,
+                        coAssignedCodesInEnviron: coCodes,
+                      },
+                      services.context,
+                    ).eligible)
               ) {
                 eligibleMissionCodes.push(m.code);
               }
