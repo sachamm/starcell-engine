@@ -1400,3 +1400,86 @@ test("Province healing: surface, orbit, drift (same-entry vs cross-drift-entry &
   assert.equal(natRes.state.board!.operatives["op_ins_02"]!.wounds, 0);
   assert.equal(natRes.state.board!.operatives["op_ins_acted"]!.wounds, 2);
 });
+
+test("Province combat item.respond maps active_missions to mission across engage and posture stages", () => {
+  const breachItem: PossessionDef = {
+    id: "pos_breach_test",
+    name: "Breach Test",
+    classificationByProfile: STD_CLASS,
+    nonRepairable: false,
+    modes: [
+      {
+        id: "mode_breach_pdb",
+        label: "Flip Opponent PDB Down",
+        trigger: "on_activated_use",
+        activationWindows: [{ turn: "actor", phase: "mission" }],
+        when: { kind: "base_state", owner: "opponent", status: "up" },
+        durability: { kind: "single_use", returnToDeck: true },
+        effects: [{ kind: "set_pdb_status", owner: "opponent", status: "down" }],
+      },
+    ],
+  };
+
+  for (const returnStage of ["engage", "posture"] as const) {
+    const { state, services } = makeFixture({ possessions: [breachItem] });
+    const baseBoard = state.board! as ProvinceBoard;
+    const activeState: GameState = {
+      ...state,
+      phase: "active_missions",
+      activeTurnRole: "insurgent",
+      board: {
+        ...baseBoard,
+        planets: {
+          ...baseBoard.planets,
+          pln_01: {
+            ...baseBoard.planets["pln_01"]!,
+            controlState: "hegemony_controlled",
+            pdbStatus: "up",
+          },
+        },
+        possessions: {
+          pos_breach_test: {
+            id: "pos_breach_test",
+            zone: "owned",
+            ownerOperativeId: "op_ins_01",
+            confiscatedByRole: null,
+            usedThisPhaseCount: {},
+            declaredInContext: null,
+          },
+        },
+      },
+    };
+    const frame: OperativeCombatFrame = {
+      kind: "operative_combat",
+      frameId: `frame_breach_${returnStage}`,
+      environId: "env_urban",
+      source: "operatives",
+      attackerRole: "hegemony",
+      defenderRole: "insurgent",
+      attackerIds: ["op_heg_01"],
+      defenderIds: ["op_ins_01"],
+      activeDefenderIds: ["op_ins_01"],
+      inactiveDefenderIds: [],
+      round: 2,
+      weaponMode: null,
+      objective: "kill",
+      posture: null,
+      modifiers: {},
+      rolls: null,
+      pendingWoundAllocations: {},
+      combatCaptiveIds: [],
+      returnStage,
+    };
+    const res = handleOperativeCombatFrame(activeState, frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: {
+        kind: "item.respond",
+        payload: { possessionId: "pos_breach_test", modeId: "mode_breach_pdb" },
+      },
+    });
+    assert.equal(res.step.kind, "continue", `stage ${returnStage} should continue without fault`);
+    assert.equal(res.state.board!.planets["pln_01"]!.pdbStatus, "down");
+    assert.equal(res.state.board!.possessions["pos_breach_test"]!.zone, "deck");
+  }
+});

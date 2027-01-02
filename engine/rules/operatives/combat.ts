@@ -1635,12 +1635,15 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
           }
           const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
-          const currentPhase: "movement" | "search" | "mission" =
-            state.phase === "mission"
+          const currentPhaseRaw = isProvince
+            ? activationPhaseOf(state.phase)
+            : state.phase === "mission"
               ? "mission"
               : state.phase === "movement" || state.phase === "military_combat"
                 ? "movement"
                 : "search";
+          const currentPhase: "movement" | "search" | "mission" =
+            currentPhaseRaw === "none" ? "search" : currentPhaseRaw;
           const checkCtx = {
             trigger: modeDef.trigger,
             activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
@@ -2032,12 +2035,15 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
           }
           const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
-          const currentPhase: "movement" | "search" | "mission" =
-            state.phase === "mission"
+          const currentPhaseRaw = isProvince
+            ? activationPhaseOf(state.phase)
+            : state.phase === "mission"
               ? "mission"
               : state.phase === "movement" || state.phase === "military_combat"
                 ? "movement"
                 : "search";
+          const currentPhase: "movement" | "search" | "mission" =
+            currentPhaseRaw === "none" ? "search" : currentPhaseRaw;
           const checkCtx = {
             trigger: modeDef.trigger,
             activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
