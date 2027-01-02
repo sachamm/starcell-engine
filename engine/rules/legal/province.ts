@@ -1,3 +1,6 @@
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
+import { getHqRelocationCost } from "../queries/hq-config.js";
+import type { ObservedHqViewV2 } from "../../core/observation.js";
 import type { GameAction, ObservedState, PublicCatalog, VisiblePrompt } from "../../core/client.js";
 import type { EnvironType, Role } from "../../core/ids.js";
 import type { ObservedProvinceEconomyV2, ObservedSovereignV2 } from "../../core/observation.js";
@@ -22,7 +25,12 @@ type Drift = Stack & { id?: string; systemId?: string; driftSystemId?: string; s
 type Sovereign = { status: string; controller: Role | null; location: { environId?: string; planetId?: string };
   currentMilitaryUnitId?: string | null };
 interface ProvinceObservation {
-  readonly orbits?: Readonly<Record<string, Stack & { interceptionStack?: Stack | null }>>;
+  readonly hq?: ObservedHqViewV2;
+  readonly searchersConsumedThisPhase?: readonly string[];
+  readonly hqSearchGroupsUsedThisPhase?: readonly string[];
+  readonly closedHqSweepEnvironIds?: readonly string[];
+  readonly planetsById?: Readonly<Record<string, { orbitalRescueUsedThisPhase?: boolean }>>;
+  readonly orbits?: Readonly<Record<string, Stack & { orbitalRescueUsedThisPhase?: boolean; missionGroups?: Area["missionGroups"]; interceptionStack?: Stack | null }>>;
   readonly driftStacks?: Readonly<Record<string, Drift>> | readonly Drift[];
   readonly sovereigns?: Readonly<Record<string, Sovereign>> | readonly ObservedSovereignV2[];
   readonly economy?: Partial<Omit<ObservedProvinceEconomyV2, "pdbUpgradesThisTurn">> & {
@@ -102,7 +110,8 @@ function capacity(t: EffectiveUnitTemplate, catalog: PublicCatalog) {
   return catalog.ruleset.corrections.cargoCapacityPolicy === "template_capacity" ? t.transportCapacity ?? 0 : 1;
 }
 
-export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, catalog: PublicCatalog): LegalActionSet {
+export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, catalog: PublicCatalog,
+  searchItems?: (env: string, owners: readonly string[]) => readonly string[]): LegalActionSet {
   const { kind, role, context: ctx } = prompt;
   const slice = provinceObservation(view);
   const economy = slice.economy;
@@ -594,6 +603,104 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
       (u.role === role && (space ? u.spaceCombat : u.environCombat) >= 3));
   }
 
+  const corrections = catalog.ruleset.corrections;
+  const maintenance = corrections.driftAllowsMaintenanceActions ?? corrections.clarificationProfile !== "strict_baseline";
+  const character = (op: Area["operatives"][number]) => [...catalog.characters, ...catalog.substituteTemplates ?? []]
+    .find(c => c.id === (op.characterDefId ?? op.id));
+  const active = (op: Area["operatives"][number]) => op.role === role && !op.disabledThisPhase &&
+    (op.lane === "mission_stack" || op.lane === "military_stack");
+
+  function repairs() {
+    const choices: { repairer: Draft; itemId: string; itemKind: string; automatic: boolean }[] = [];
+    for (const area of areas) {
+      if ((area.kind === "drift" && !maintenance) ||
+          (ctx["environId"] && (area.kind !== "environ" || area.id !== ctx["environId"])) ||
+          (ctx["planetId"] && (area.kind === "environ" ? parent(area.id)?.id : area.id) !== ctx["planetId"])) continue;
+      const ops = area.stack.operatives.filter(active);
+      for (const op of ops) {
+        if (ctx["eligibleOperativeIds"] && !offered(op.id, ctx["eligibleOperativeIds"])) continue;
+        const repairer = { kind: "operative", operativeId: op.id };
+        const automatic = !!character(op)?.autoRepairAllStacked;
+        if (role === "insurgent") for (const owner of ops) {
+          if (owner.id !== op.id && (!automatic || op.lane !== owner.lane ||
+              ("currentMilitaryUnitId" in op ? op.currentMilitaryUnitId : null) !==
+              ("currentMilitaryUnitId" in owner ? owner.currentMilitaryUnitId : null))) continue;
+          for (const itemId of owner.ownedPossessionIds ?? []) {
+            const def = catalog.possessions.find(p => p.id === itemId);
+            if (def?.lifecycleMode === "repairable" && !def.nonRepairable &&
+                offered(itemId, slice.inoperativePossessionIds ?? ctx["possessionIds"]) &&
+                (!ctx["possessionIds"] || offered(itemId, ctx["possessionIds"])))
+              choices.push({ repairer, itemId, itemKind: "possession", automatic });
+          }
+        }
+        const itemId = op.transportId;
+        if (itemId && op.transportDamaged && catalog.transports.some(t => t.id === itemId && !t.nonRepairable))
+          choices.push({ repairer, itemId, itemKind: "transport", automatic });
+      }
+      for (const tr of area.stack.transports ?? []) {
+        const itemId = tr.transportId ?? tr.id, unitId = tr.currentMilitaryUnitId;
+        if (!itemId || tr.role !== role || !tr.damaged || !catalog.transports.some(t => t.id === itemId && !t.nonRepairable)) continue;
+        if (unitId && units.get(unitId)?.area === area && ours(unitId) && units.get(unitId)?.unit.unitClass === "elite")
+          choices.push({ repairer: { kind: "elite_unit", unitId }, itemId, itemKind: "transport", automatic: false });
+      }
+    }
+    return choices;
+  }
+  const repairChoices = kind === "province.repairPossession" ? repairs() : [];
+  const home = ctx["environId"];
+  const grantId = ctx["sovereignId"] ?? catalog.sovereigns?.find(s => s.homeEnvironId === home &&
+    sovereigns.some(active => active.id === s.id && active.environId === home))?.id;
+  function grant(d: Draft) {
+    const env = parent(home)?.environs.find(e => e.id === home);
+    if (!env || (ctx["planetId"] && parent(home)?.id !== ctx["planetId"]) ||
+        !onlyKeys(d, "role", "sovereignId", "environId", "purchases") || d["role"] !== role ||
+        d["sovereignId"] !== grantId || d["environId"] !== home || !Array.isArray(d["purchases"]) ||
+        !sovereigns.some(s => s.id === grantId && s.environId === home) ||
+        !catalog.sovereigns?.some(s => s.id === grantId && s.homeEnvironId === home &&
+          s.sovereignConfig.alignmentEligibility.includes(role))) return false;
+    let budget = BigInt(env.resourceRating), slots = freeSlots(env.id);
+    const seen = new Set<string>(), used = { ...economy?.purchasedCaps?.[role] };
+    const pool = economy?.unitPoolRemaining ?? economy?.poolRemainingByTemplate;
+    for (const line of d["purchases"]) {
+      if (!onlyKeys(line, "unitTemplateId", "count")) return false;
+      const key = line["unitTemplateId"], n = line["count"];
+      const t = id(key) && templates.get(key);
+      if (!t || !take(seen, [t.id]) || !natural(n) || !n || n > 250 || n > (pool?.[t.id] ?? 0) ||
+          t.role !== role || !t.availableTiers.includes("province") || !templateSupportsEnvironType(t, env.environType) ||
+          !unitCanOccupySurface(t) || (t.recruitmentSources && !t.recruitmentSources.includes("sovereign_local")) ||
+          (role === "insurgent" && (t.unitClass === "elite" ||
+            (!env.resourceStarred && t.spaceCombat === 3 && [2, 4].includes(t.environCombat))))) return false;
+      budget -= BigInt(n) * BigInt(t.forcePointCost);
+      if (t.unitClass !== "specialist_ambush") slots -= n;
+      for (const tag of ["elite", "specialist_ambush", "atrocity"] as const) {
+        if (tag === "atrocity" ? !t.atrocityCapabilities?.length : t.unitClass !== tag) continue;
+        const cap = catalog.specialPurchaseCapsByRole?.[role]?.[tag];
+        used[tag] = (used[tag] ?? 0) + n;
+        if (used[tag] > (cap ?? (tag === "atrocity" && cap === undefined ? 0 : Infinity))) return false;
+      }
+    }
+    return budget >= 0n && slots >= 0;
+  }
+
+  function pilotEligible(d: Draft, rescue: boolean) {
+    const area = actorArea(d["pilotId"]), op = observedActor(d["pilotId"]);
+    const def = op && character(op);
+    const tr = area?.stack.transports?.find(t => (t.id ?? t.transportId) === d["transportId"]);
+    return !!area && area.kind !== "drift" && !!op && !!def && active(op) && !op.transportDamaged &&
+      (!tr || (!tr.damaged && tr.role === role && tr.ownerOperativeId === op.id)) &&
+      !!op.transportId && op.transportId === d["transportId"] && catalog.transports.some(t => t.id === op.transportId) &&
+      getEffectiveOperativeStat({ wounds: op.wounds, activeModifiers: op.statModifiers ?? [] }, def, "navigation") >= (rescue ? 2 : 1);
+  }
+
+  function publicSite(e: unknown) {
+    const p = parent(e);
+    return !!p && matches(e, "environId") && matches(p.id, "planetId") &&
+      offered(e, ctx["eligibleEnvironIds"] ?? [ctx["environId"]]) &&
+      !catalog.systems.find(s => s.id === system(p.id))?.hqForbidden &&
+      !Object.values(catalog.populationHomeworlds ?? {}).some(ids => ids.includes(p.id)) &&
+      p.environs.find(a => a.id === e)?.isHqEligible !== false;
+  }
+
   function canPass() {
     if (ctx["mandatory"] === true || ctx["canPass"] === false) return false;
     switch (kind) {
@@ -601,6 +708,12 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
         [...templates.values()].some(t => t.forcePointCost <= fp && t.role === role && t.availableTiers.includes("province") &&
           (t.purchasableEnvironTypes ?? [t.environAffinity]).some(environType => purchase({ role, source: "setup_fp",
             purchases: [{ unitTemplateId: t.id, count: 1, environType }] }))));
+      case "province.repairPossession": return ctx["canPass"] === true || Array.isArray(ctx["eligibleOperativeIds"]) ||
+        Array.isArray(ctx["possessionIds"]) || repairChoices.length > 0;
+      case "province.orbitalRescue": return !!planet(ctx["planetId"]);
+      case "province.summonSovereign": return grant({ role, sovereignId: grantId, environId: home, purchases: [] });
+      case "hq.sweep": case "hq.initiateRelocation": return catalog.ruleset.hqMode === "relocatable_extension" &&
+        role === (kind === "hq.sweep" ? "hegemony" : "insurgent");
       case "province.upgradePdb": return !setup;
       case "space.declareBattle": return ctx["targetKind"] !== "interception";
       case "space.hyperjump": case "ops.move": return !roster?.committedPersonalEntryOrders?.length;
@@ -631,10 +744,62 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
     if (!record(d) || role !== view.viewerRole || (ctx["role"] !== undefined && ctx["role"] !== role)) return false;
     if (kind === "province.purchaseUnits" && (!natural(fp) || ctx["turn"] !== view.turn || ctx["role"] !== role))
       return false;
+    if (kind === "hq.sweep" && d["pass"] === true && "environId" in d)
+      return canPass() && onlyKeys(d, "pass", "environId") && publicSite(d["environId"]);
     if (d["pass"] !== undefined) return onlyKeys(d, "pass") && d["pass"] === true && canPass();
     const p = d["planetId"], battle = d["battleId"];
     const atPlanet = matches(p, "planetId") && !!planet(p);
     switch (kind) {
+      case "province.repairPossession": {
+        const r = d["repairer"], items = d["declaredItemIds"] ?? [];
+        if (!onlyKeys(d, "repairer", "itemId", "itemKind", "declaredItemIds") || !record(r) || !ids(items)) return false;
+        const same = (o: typeof repairChoices[number]) => onlyKeys(r, ...Object.keys(o.repairer)) &&
+          Object.entries(o.repairer).every(([k,v]) => r[k] === v);
+        return repairChoices.some(o => same(o) && o.itemId === d["itemId"] && o.itemKind === d["itemKind"]) &&
+          items.every(k => repairChoices.some(o => same(o) && o.automatic && o.itemKind === "possession" && o.itemId === k));
+      }
+      case "province.summonSovereign": return grant(d);
+      case "province.orbitalRescue": {
+        const area = actorArea(d["pilotId"]), passengers = d["passengerIds"];
+        return onlyKeys(d, "planetId", "pilotId", "transportId", "passengerIds") && id(p) && atPlanet &&
+          matches(d["pilotId"], "pilotId") && matches(d["transportId"], "transportId") &&
+          area?.kind === "orbit" && area.id === p && pilotEligible(d, true) &&
+          (!corrections.enforceSingleOrbitalRescuePerOrbit || !(slice.orbits?.[p]?.orbitalRescueUsedThisPhase ||
+            slice.planetsById?.[p]?.orbitalRescueUsedThisPhase || ctx["orbitalRescueUsedThisPhase"])) &&
+          areas.some(a => a.kind === "orbit" && a.id === p && a.stack.operatives.some(o => o.role === role && o.lane === "prisoner")) &&
+          ids(passengers) && passengers.length + 2 <= (catalog.transports.find(t => t.id === d["transportId"])?.passengers ?? 0) &&
+          passengers.every(k => k !== d["pilotId"] && area.stack.operatives.some(o => o.id === k && active(o)) &&
+            (!ctx["eligibleOperativeIds"] || offered(k, ctx["eligibleOperativeIds"])));
+      }
+      case "hq.initiateRelocation": {
+        if (d["relocate"] === false) return canPass() && onlyKeys(d, "relocate");
+        const hq = slice.hq, e = d["destinationEnvironId"], dest = parent(e);
+        if (role !== "insurgent" || catalog.ruleset.hqMode !== "relocatable_extension" ||
+            hq?.mode !== "relocatable_extension" || hq.role !== role || hq.destroyed || hq.inTransit ||
+            hq.inTransitDestinationPlanetId || hq.cooldownRemainingPlayerTurns || !hq.locationEnvironId ||
+            (economy?.forcePointsByRole?.insurgent ?? hq.privateBalance ?? 0) < getHqRelocationCost("province") ||
+            !dest || !publicSite(e) || e === hq.locationEnvironId || dest.id !== d["destinationPlanetId"] ||
+            !onlyKeys(d, "relocate", "destinationPlanetId", "destinationEnvironId", "transportId", "pilotId",
+              "attemptBreakOffOnDeparture", "attemptBreakOffOnArrival") || d["relocate"] !== true ||
+            !pilotEligible(d, false) || ["attemptBreakOffOnDeparture", "attemptBreakOffOnArrival"].some(k =>
+              k in d && typeof d[k] !== "boolean")) return false;
+        const from = system(hq.locationPlanetId), to = system(dest.id);
+        return !!from && !!to && findShortestSpaceRoute(catalog.systems, from, to).reachable &&
+          !areas.find(a => a.id === e)?.stack.military.some(m => m.role === "hegemony");
+      }
+      case "hq.sweep": {
+        const e = d["environId"], mode = d["mode"], ops = d["operativeIds"];
+        const stack = areas.find(a => a.kind === "environ" && a.id === e)?.stack;
+        const items = "declaredItemIds" in d ? d["declaredItemIds"] : [];
+        if (!onlyKeys(d, "environId", "mode", "operativeIds", "declaredItemIds") || !id(e) || !publicSite(e) ||
+            role !== "hegemony" || catalog.ruleset.hqMode !== "relocatable_extension" || !stack || !ids(items) ||
+            slice.closedHqSweepEnvironIds?.includes(e) || (mode !== "character" && mode !== "military") ||
+            slice.hqSearchGroupsUsedThisPhase?.includes(e + "::" + mode)) return false;
+        if (mode === "military") return !("operativeIds" in d) && !items.length && stack.military.some(m => m.role === role);
+        return ids(ops, true) && ops.every(k => stack.operatives.some(o => o.id === k && active(o)) &&
+          !slice.searchersConsumedThisPhase?.includes(k) && (!ctx["searcherIds"] || offered(k, ctx["searcherIds"]))) &&
+          items.every(k => searchItems?.(e, ops).includes(k));
+      }
       case "province.purchaseUnits": return purchase(d);
       case "province.upgradePdb": return upgrade(d);
       case "province.deployReinforcements": return deploy(d);
@@ -715,6 +880,21 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
   if (valid({ pass: true })) option("Pass", { pass: true });
   const planetId = ctx["planetId"], battleId = ctx["battleId"];
   const suggest = (label: string, data: Draft) => { if (valid(data)) option(label, data); };
+  if (kind === "province.repairPossession") for (const { repairer, itemId, itemKind } of repairChoices)
+    suggest(itemId, { repairer, itemId, itemKind });
+  if (kind === "province.summonSovereign") for (const t of templates.values())
+    suggest(t.name, { role, sovereignId: grantId, environId: home, purchases: [{ unitTemplateId: t.id, count: 1 }] });
+  if (kind === "hq.sweep") for (const a of areas) if (a.kind === "environ") {
+    suggest(a.id, { environId: a.id, mode: "military" });
+    for (const o of a.stack.operatives) suggest(o.id, { environId: a.id, mode: "character", operativeIds: [o.id] });
+  }
+  if (kind === "province.orbitalRescue" || kind === "hq.initiateRelocation")
+    for (const a of areas) for (const op of a.stack.operatives) if (op.transportId && active(op)) {
+      const pilot = { pilotId: op.id, transportId: op.transportId };
+      if (kind === "province.orbitalRescue") suggest(op.id, { ...pilot, planetId: a.id, passengerIds: [] });
+      else if (ids(ctx["eligibleEnvironIds"])) for (const e of ctx["eligibleEnvironIds"])
+        suggest(e, { ...pilot, relocate: true, destinationEnvironId: e, destinationPlanetId: parent(e)?.id });
+    }
   if (kind === "province.purchaseUnits") {
     const source = setup ? "setup_fp" : role === "hegemony" ? "turn_fp" : "off_map_fp";
     for (const t of templates.values()) for (const terrain of t.purchasableEnvironTypes ?? [t.environAffinity]) {
@@ -769,6 +949,9 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
     },
     build(draft): GameAction | null {
       if (!valid(draft)) return null;
+      if (draft["pass"] && kind === "hq.initiateRelocation") return { kind, payload: { relocate: false } };
+      if (draft["pass"] && kind === "province.summonSovereign")
+        return { kind, payload: { role, sovereignId: grantId, environId: home, purchases: [] } };
       if (kind === "province.purchaseUnits" && Array.isArray(draft["purchases"]) && !draft["purchases"].length)
         return { kind, payload: { pass: true } };
       if (kind === "space.fleetDetachAttack" && draft["attemptBreakOff"] !== undefined)

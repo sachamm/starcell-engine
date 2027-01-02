@@ -13,7 +13,7 @@ import type {
 import type { MissionCode } from "../../core/ids.js";
 import { classifyReorganizePayload } from "../effects/helpers.js";
 import { oppositeRole } from "../queries/tables.js";
-import { evaluateObservedMissionPrerequisites } from "./mission-prerequisites.js";
+import { evaluateObservedCondition, evaluateObservedMissionPrerequisites, normalizeMissionAssignDeclarations } from "./mission-prerequisites.js";
 
 type ObservedPlanet = NonNullable<ObservedState["planets"]>[number];
 type ObservedEnviron = ObservedPlanet["environs"][number];
@@ -497,7 +497,8 @@ export function buildItemResponseOptions(
     })),
   ];
 
-  return { options, eligibleItems };
+  return { options: catalog.ruleset.tier === "province" && typeof ctx["triggerKey"] !== "string"
+    ? options.filter(o => o.id !== "pass_opt_out") : options, eligibleItems };
 }
 
 /**
@@ -514,6 +515,8 @@ export function listEligibleViewerItems(
     readonly planetId?: string | null;
     readonly eventTags?: readonly string[];
     readonly missionCode?: string | null;
+    readonly assignmentCode?: MissionCode;
+    readonly members?: readonly string[];
     readonly currentPhase?: "movement" | "search" | "mission";
     readonly allowedLanes?: readonly ("mission_stack" | "military_stack")[];
     readonly ownerOperativeIds?: ReadonlySet<string>;
@@ -573,6 +576,15 @@ export function listEligibleViewerItems(
           if (def === undefined) continue;
           for (const mode of def.modes) {
             if (!allowedTriggers.includes(mode.trigger)) continue;
+            if (province) {
+              const limit = mode.durability?.usesPerPhase;
+              if (limit !== undefined && (op.possessionModeUsesThisPhase?.[posId]?.[mode.id] ?? 0) >= limit) continue;
+              if (mode.when && evaluateObservedCondition(mode.when, view as ObservedState, catalog,
+                p as ObservedPlanet, { missionGroups: [], hasInsurgentCamp: false, ...e }, {
+                  role: op.role, memberIds: scope.members ?? [op.id], isCamp: false, environId: e.id ?? "",
+                  missionCode: (scope.assignmentCode ?? scope.missionCode ?? "") as MissionCode,
+                }) === false) continue;
+            }
             // Respect activationWindows (turn & phase)
             if (mode.activationWindows !== undefined && mode.activationWindows.length > 0) {
               const windowOk = mode.activationWindows.some((w) => {
@@ -653,6 +665,16 @@ function validateDeclaredItemIds(
  * Zero hotseat constructs (`PublicState`, `PublicClient`, privacy curtains).
  * Browser-safe: depends only on `ObservedState`, `VisiblePrompt`, and `PublicCatalog`.
  */
+function validateModes(draft: Readonly<Record<string, unknown>>, eligible: ReturnType<typeof listEligibleViewerItems>) {
+  const modes = draft["declaredItemModes"];
+  if (modes === undefined) return null;
+  const items = draft["declaredItemIds"];
+  if (!modes || typeof modes !== "object" || Array.isArray(modes) ||
+      Object.entries(modes).some(([id, mode]) => !Array.isArray(items) || !items.includes(id) ||
+        !eligible.some(i => i.possessionId === id && i.modeId === mode))) return "Invalid declared item mode.";
+  return null;
+}
+
 export function createIntentKernel(): IntentKernel {
   return {
     legalFor(view: ObservedState, prompt: VisiblePrompt, catalog: PublicCatalog): LegalActionSet {
@@ -660,7 +682,9 @@ export function createIntentKernel(): IntentKernel {
 
       const province = catalog.ruleset.tier === "province";
       if (province && (TIER2_DECISION_KINDS.some(k => k === prompt.kind) || prompt.kind === "ops.move"))
-        return legalForProvince(view, prompt, catalog);
+        return legalForProvince(view, prompt, catalog, (environId, owners) =>
+          listEligibleViewerItems(view, catalog, prompt.role, ["on_search_attempt", "passive"],
+            { environId, ownerOperativeIds: new Set(owners) }).map(i => i.possessionId));
       switch (prompt.kind) {
         // --- Enumerated compact choices ---
         case "base.detect": {
@@ -853,11 +877,25 @@ export function createIntentKernel(): IntentKernel {
           }
           return makeSimpleBuilder("opcombat.engage", "engage_operative_combat", options, (draft) => {
             if (draft["pass"] === true) {
-              if (!passAllowed) return "Passing is not allowed for this engagement.";
+              if (!passAllowed || (province && !onlyKeys(draft, "pass"))) return "Passing is not allowed for this engagement.";
               return null;
             }
             const mode = draft["mode"];
             const objective = draft["objective"];
+            if (province) {
+              if (!onlyKeys(draft, "mode", "objective", "declaredItemIds", "declaredItemModes") ||
+                  validateModes(draft, eligibleItems)) return "Invalid combat declaration.";
+              const defenders = ctx["defenderIds"];
+              const env = envId && findObservedEnviron(view, envId);
+              if (Array.isArray(defenders) && !defenders.some(id =>
+                  (env && env.environ.operatives.some(o => o.id === id && o.role !== prompt.role &&
+                    !o.disabledThisPhase && (o.lane === "mission_stack" || o.lane === "military_stack"))) ||
+                  provinceSovereigns(view, oppositeRole(prompt.role)).some(s => s.id === id && s.environId === envId)))
+                return "No active defender.";
+              if (ctx["source"] === "squad" && (mode !== "firefight" ||
+                  (Array.isArray(draft["declaredItemIds"]) && draft["declaredItemIds"].length)))
+                return "Squads cannot declare items or engage in hand-to-hand combat.";
+            }
             if (typeof mode !== "string" || !allowedModes.includes(mode)) {
               return `Combat mode "${String(mode)}" is not allowed.`;
             }
@@ -2313,6 +2351,7 @@ export function createIntentKernel(): IntentKernel {
               : [],
           );
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          if (province) for (const id of provinceObservation(view).searchersConsumedThisPhase ?? []) consumed.add(id);
           const searcherOpIds: string[] = [];
           const eligibleLeaderIds: string[] = [];
           let hasFriendlyMilitary = envId === null;
@@ -2373,7 +2412,9 @@ export function createIntentKernel(): IntentKernel {
             },
           ];
           return makeSimpleBuilder("search.declare", "declare_search", options, (draft) => {
-            if (draft["pass"] === true) return null;
+            if (draft["pass"] === true) return !province || onlyKeys(draft, "pass") ? null : "Invalid search pass.";
+            if (province && (validateModes(draft, eligibleSearchItems) || "declaredSearcherItemIds" in draft ||
+                "declaredSearcherSelections" in draft)) return "Invalid search declaration.";
             const st = draft["searchType"];
             if (typeof st !== "string" || !remaining.includes(st)) {
               return "Select an available search type or pass.";
@@ -2450,7 +2491,15 @@ export function createIntentKernel(): IntentKernel {
               ...(ownerOperativeIds !== undefined ? { ownerOperativeIds } : {}),
             },
           );
-          const uniqueItemIds = [...new Set(eligibleItems.map((i) => i.possessionId))];
+          // Searcher selections are frozen prompt data. They cannot be reused as hiding items.
+          const committed = new Set<string>();
+          if (province) {
+            const ids = ctx["declaredSearcherItemIds"], selections = ctx["declaredSearcherSelections"];
+            if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string") committed.add(id);
+            if (Array.isArray(selections)) for (const selection of selections)
+              if (typeof selection?.possessionId === "string") committed.add(selection.possessionId);
+          }
+          const uniqueItemIds = [...new Set(eligibleItems.map((i) => i.possessionId).filter(id => !committed.has(id)))];
           const uniqueSet = new Set(uniqueItemIds);
           const options: DecisionOptionEntry[] = [
             { id: "none", label: "Declare No Items", enabled: true, data: { declaredItemIds: [] } },
@@ -2465,6 +2514,8 @@ export function createIntentKernel(): IntentKernel {
             }),
           ];
           return makeSimpleBuilder("search.respond", "declare_hiding_items", options, (draft) => {
+            if (province && (!onlyKeys(draft, "declaredItemIds", "declaredItemModes") ||
+                validateModes(draft, eligibleItems))) return "Invalid hiding declaration.";
             return validateDeclaredItemIds(draft["declaredItemIds"], uniqueSet);
           });
         }
@@ -2667,7 +2718,14 @@ export function createIntentKernel(): IntentKernel {
         case "item.respond": {
           const { options, eligibleItems } = buildItemResponseOptions(view, catalog, prompt.role, ctx);
           return makeSimpleBuilder("item.respond", "respond_with_item", options, (draft) => {
-            if (draft["pass"] === true) return null;
+            if (draft["pass"] === true) {
+              if (province && !onlyKeys(draft, "pass") && !(onlyKeys(draft, "pass", "optOut", "optOutTriggerKey") &&
+                  draft["optOut"] === true && typeof ctx["triggerKey"] === "string" &&
+                  draft["optOutTriggerKey"] === ctx["triggerKey"])) return "Invalid response trigger.";
+              return null;
+            }
+            if (province && (!onlyKeys(draft, "possessionId", "modeId") ||
+                ("modeId" in draft && typeof draft["modeId"] !== "string"))) return "Invalid item response.";
             const posId = draft["possessionId"];
             if (typeof posId !== "string" || posId.length === 0) {
               return "Non-pass item.respond requires a valid possessionId.";
@@ -2943,8 +3001,13 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "missions.assign": {
+          const normalize = (draft: Readonly<Record<string, unknown>>) =>
+            normalizeMissionAssignDeclarations(draft, catalog.possessions, id =>
+              [...view.planets?.flatMap(p => p.environs) ?? [], ...provinceStacks(view).map(a => a.stack)]
+                .flatMap(e => e.operatives).find(o => o.role === prompt.role && o.ownedPossessionIds?.includes(id))?.id);
           const tierMissions = catalog.missions
-            .filter((m) => m.role === prompt.role && m.availableTiers.includes(catalog.ruleset.tier))
+            .filter((m) => m.role === prompt.role && m.availableTiers.includes(catalog.ruleset.tier) &&
+              (!province || (!["H", "Q"].includes(m.code) && (m.locationScope ?? "environ") === "environ")))
             .sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
           const validCodes = new Set(tierMissions.map((m) => m.code));
           const defaultCode: MissionCode =
@@ -2960,7 +3023,7 @@ export function createIntentKernel(): IntentKernel {
               : null;
           const hostReservePoolNonEmpty =
             typeof ctx["reservePoolNonEmpty"] === "boolean" ? ctx["reservePoolNonEmpty"] : undefined;
-          const hostPossessionDeckNonEmpty =
+          const hostPossessionDeckNonEmpty = province && prompt.role === "hegemony" ? undefined :
             typeof ctx["possessionDeckNonEmpty"] === "boolean" ? ctx["possessionDeckNonEmpty"] : undefined;
           const hostActiveOpsLteStarting =
             typeof ctx["activeOperativesLteStartingCount"] === "boolean"
@@ -3043,6 +3106,12 @@ export function createIntentKernel(): IntentKernel {
             if (scopedEnvId !== null && eid !== scopedEnvId) {
               return `Mission assignment must target environ "${scopedEnvId}".`;
             }
+            const offeredCodes = ctx[isCamp ? "eligibleCampMissionCodes" : "eligibleMissionCodes"];
+            if (province && code === "P" && prompt.role === "insurgent" && Array.isArray(offeredCodes) &&
+                !offeredCodes.includes(code)) return "Possession mission unavailable.";
+            if (province && ((promptEligibleEnvIds && !promptEligibleEnvIds.includes(eid)) ||
+                (isCamp && Array.isArray(ctx["usableCampEnvironIds"]) && !ctx["usableCampEnvironIds"].includes(eid))))
+              return "Mission site unavailable.";
             const envFound = findObservedEnviron(view, eid);
             if (envFound === null) return `Unknown environ "${eid}".`;
             if (!validCodes.has(code as MissionCode)) {
@@ -3084,7 +3153,7 @@ export function createIntentKernel(): IntentKernel {
                 catalog,
                 prompt.role,
                 ["on_declare_mission", "passive"],
-                { environId: eid },
+                { environId: eid, ...(province && { assignmentCode: code as MissionCode, members: memberIds }) },
               ).filter((i) => memberSet.size === 0 || memberSet.has(i.ownerOperativeId));
               const err = validateDeclaredItemIds(
                 rawItems,
@@ -3109,8 +3178,10 @@ export function createIntentKernel(): IntentKernel {
             return null;
           };
 
+          const cleanAssignment = (draft: Readonly<Record<string, unknown>>) => stripInternalDraftKeys(draft,
+            ["select_environ", "select_mission", "select_members", "select_target", "confirm_or_add", "assign_missions"]);
           const validateMissionAssignDraft = (draft: Readonly<Record<string, unknown>>): string | null => {
-            if (draft["pass"] === true) return null;
+            if (draft["pass"] === true) return !province || onlyKeys(draft, "pass") ? null : "Invalid pass.";
             if (
               draft["_stage"] === "select_mission" ||
               draft["_stage"] === "select_members" ||
@@ -3118,7 +3189,8 @@ export function createIntentKernel(): IntentKernel {
             ) {
               return "Finish configuring the current mission group or skip.";
             }
-            const assignments = draft["assignments"];
+            const assignments = province ? normalize(cleanAssignment(draft)) : draft["assignments"];
+            const usedSovereigns = new Set<string>();
             const usedCodePerEnv = new Set<string>();
             const usedCampPerEnv = new Set<string>();
             const usedOps = new Set<string>();
@@ -3140,6 +3212,41 @@ export function createIntentKernel(): IntentKernel {
                 const rec = asgn as Record<string, unknown>;
                 const eid = typeof rec?.["environId"] === "string" ? rec["environId"] : null;
                 const code = typeof rec?.["missionCode"] === "string" ? rec["missionCode"] : null;
+                if (province) {
+                  if (!onlyKeys(rec, "environId", "missionCode", "memberIds", "isCamp", "targetOperativeId",
+                      "declaredPossessionIds", "sovereignIds", "location") ||
+                      ("isCamp" in rec && typeof rec["isCamp"] !== "boolean")) return "Invalid mission fields.";
+                  const sovereignIds = "sovereignIds" in rec ? rec["sovereignIds"] : [];
+                  if (!Array.isArray(sovereignIds) || new Set(sovereignIds).size !== sovereignIds.length ||
+                      sovereignIds.some(id => typeof id !== "string" || usedSovereigns.has(id) || rec["isCamp"] ||
+                      !provinceSovereigns(view, prompt.role).some(s => s.id === id && s.environId === eid && !s.host) ||
+                      !catalog.sovereigns?.some(s => s.id === id && s.homeEnvironId === eid) ||
+                      view.planets?.some(p => p.environs.some(e => e.missionGroups.some(g =>
+                        !g.aborted && g.sovereignIds?.includes(id)))))) return "Invalid mission sovereign.";
+                  for (const id of sovereignIds) usedSovereigns.add(id);
+                  const location = rec["location"];
+                  if (location !== undefined) {
+                    if (!onlyKeys(location, "kind", "planetId") || location["kind"] !== "orbit" ||
+                        typeof location["planetId"] !== "string" || code !== "J" || rec["isCamp"] ||
+                        sovereignIds.length || eid !== null || !Array.isArray(rec["memberIds"]) ||
+                        (ctx["planetId"] && ctx["planetId"] !== location["planetId"])) return "Invalid orbital assignment.";
+                    const planetId = location["planetId"], memberIds = rec["memberIds"] as string[];
+                    if (memberIds.some(id => usedOps.has(id)) ||
+                        (catalog.ruleset.corrections.enforceSingleOrbitalRescuePerOrbit &&
+                          usedCodePerEnv.has("orbit:" + planetId))) return "Duplicate rescue.";
+                    for (const id of memberIds) usedOps.add(id);
+                    usedCodePerEnv.add("orbit:" + planetId);
+                    const eligible = listEligibleViewerItems(view, catalog, prompt.role, ["on_declare_mission", "passive"],
+                      { planetId, assignmentCode: "J", members: memberIds, ownerOperativeIds: new Set(memberIds) });
+                    const err = validateDeclaredItemIds(rec["declaredPossessionIds"], new Set(eligible.map(i => i.possessionId)));
+                    if (err) return err;
+                    const result = evaluateObservedMissionPrerequisites(view, catalog, { role: prompt.role,
+                      memberIds, isCamp: false, missionCode: "J", location: { kind: "orbit", planetId },
+                      coAssignedCodesInEnviron: [], ...hostPrereqFlags });
+                    if (!result.eligible) return result.reasons[0] ?? "Invalid rescue.";
+                    continue;
+                  }
+                }
                 if (eid === null || code === null) {
                   return "Each assignment requires environId and missionCode.";
                 }
@@ -3208,6 +3315,17 @@ export function createIntentKernel(): IntentKernel {
             );
           };
 
+          const orbitalOptions: DecisionOptionEntry[] = [];
+          if (province) for (const a of provinceStacks(view)) {
+            if (a.kind !== "orbit" || a.intercepted || (ctx["planetId"] && a.id !== ctx["planetId"])) continue;
+            for (const op of a.stack.operatives) {
+              if (op.role !== prompt.role || !op.transportId) continue;
+              const data = { assignments: [{ missionCode: "J", memberIds: [op.id],
+                location: { kind: "orbit", planetId: a.id } }], _stage: "done" };
+              if (validateMissionAssignDraft(data) === null) orbitalOptions.push({
+                id: "rescue_" + op.id, label: "Orbital rescue with " + resolveOperativeName(catalog, op.id), enabled: true, data });
+            }
+          }
           const autoEnvId =
             scopedEnvId ?? (eligibleEnvEntries.length === 1 ? eligibleEnvEntries[0]!.environId : null);
 
@@ -3221,7 +3339,7 @@ export function createIntentKernel(): IntentKernel {
                 typeof draft["_stage"] === "string"
                   ? draft["_stage"]
                   : Array.isArray(draft["assignments"]) ||
-                      typeof draft["environId"] === "string" ||
+                      typeof draft["environId"] === "string" || (province && draft["location"] !== undefined) ||
                       draft["pass"] === true
                     ? "done"
                     : autoEnvId !== null
@@ -3241,6 +3359,7 @@ export function createIntentKernel(): IntentKernel {
               // Step 1: Select Environ (skipped automatically when scoped to 1 environ)
               if (stage === "select_environ") {
                 const envOpts: DecisionOptionEntry[] = [
+                  ...orbitalOptions,
                   {
                     id: "skip",
                     label: "Skip Missions",
@@ -3300,6 +3419,7 @@ export function createIntentKernel(): IntentKernel {
               // Step 2: Select Mission Code (shows EVERY tier-filtered mission code + disabledReason + camp option)
               if (stage === "select_mission") {
                 const options: DecisionOptionEntry[] = [
+                  ...(existingAssignments.length === 0 ? orbitalOptions : []),
                   {
                     id: existingAssignments.length > 0 ? "commit" : "skip",
                     label:
@@ -3592,14 +3712,11 @@ export function createIntentKernel(): IntentKernel {
             },
             (draft) => {
               if (validateMissionAssignDraft(draft) !== null) return null;
-              const clean = stripInternalDraftKeys(draft, [
-                "select_environ",
-                "select_mission",
-                "select_members",
-                "select_target",
-                "confirm_or_add",
-                "assign_missions",
-              ]);
+              const clean = cleanAssignment(draft);
+              if (province && clean["pass"] !== true) {
+                const assignments = normalize(clean);
+                return assignments ? { kind: "missions.assign", payload: { assignments } } : null;
+              }
               return { kind: "missions.assign", payload: clean };
             },
           );
@@ -3677,6 +3794,9 @@ export function createIntentKernel(): IntentKernel {
               : [],
             (draft) => {
               const submitted = draft["groupIds"];
+              if (province && (!onlyKeys(draft, "groupIds") || !Array.isArray(submitted) ||
+                  submitted.length !== groupIds.length || new Set(submitted).size !== groupIds.length))
+                return "Order every group exactly once.";
               if (submitted === undefined) return null;
               if (!Array.isArray(submitted)) return "groupIds must be an array.";
               for (const gid of submitted) {
@@ -3693,7 +3813,33 @@ export function createIntentKernel(): IntentKernel {
           const eligibleTargets = Array.isArray(ctx["eligibleTargetIds"])
             ? (ctx["eligibleTargetIds"] as readonly string[])
             : [];
-          const required = ctx["requiredCount"];
+          if (province && (ctx["targetKind"] === "domino_targets" || ctx["targetKind"] === "sovereign_assassination")) {
+            const choices: Record<string, unknown>[] = [];
+            if (ctx["targetKind"] === "sovereign_assassination") {
+              for (const targetId of eligibleTargets) choices.push({ targetId });
+            } else {
+              if (ctx["canPass"] === true) choices.push({ pass: true });
+              const system = catalog.systems.find(s => s.planets.some(p => p.id === ctx["sourcePlanetId"]));
+              if (Number(ctx["systemTargetsRemaining"]) > 0) for (const targetId of eligibleTargets)
+                if (!system || system.planets.some(p => p.id === targetId)) choices.push({ targetId, quotaSource: "system" });
+              const pops = ctx["homeworldSubstitutionEligiblePopIds"];
+              for (const [populationId, quota] of Object.entries(ctx["colonyQuotasByPopulation"] ?? {})) {
+                if (quota !== "all" && !(Number(quota) > 0)) continue;
+                const homes = catalog.populationHomeworlds?.[populationId] ?? [];
+                for (const targetId of eligibleTargets) {
+                  const planet = catalog.systems.flatMap(s => s.planets).find(p => p.id === targetId);
+                  if (!homes.includes(targetId) && planet?.starFaringPopulations?.includes(populationId))
+                    choices.push({ targetId, quotaSource: { populationId } });
+                }
+                if (Array.isArray(pops) && pops.includes(populationId) && (quota === "all" || Number(quota) >= 2))
+                  for (const homeworldPlanetId of homes) choices.push({ homeworldSubstitution: { populationId, homeworldPlanetId } });
+              }
+            }
+            return makeSimpleBuilder(prompt.kind, "choose_mission_target", choices.map((data, i) =>
+              ({ id: String(i), label: String(data["targetId"] ?? (data["pass"] ? "Pass" : "Homeworld")), enabled: true, data })),
+              d => choices.some(c => canonicalJson(c) === canonicalJson(d)) ? null : "Invalid mission target.");
+          }
+          const required = province && Array.isArray(ctx["subvertOptions"]) ? undefined : ctx["requiredCount"];
           if (typeof required === "number" || Array.isArray(ctx["subvertOptions"])) {
             const targetKind = ctx["targetKind"];
             const field = typeof required === "number" && targetKind !== "unit" ? "operativeIds" : "unitIds";
@@ -3703,14 +3849,16 @@ export function createIntentKernel(): IntentKernel {
             // A complete subset identifies its option by membership and count.
             const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
               // Preserve single-target actions recorded before counted casualty prompts.
-              if (required === 1 && typeof draft["targetId"] === "string" &&
+              if (province && typeof required === "number" && (!Number.isSafeInteger(required) || required < 1 || required > 250))
+                return { step: field, options: [], canCommit: false };
+              if (required === 1 && (!province || onlyKeys(draft, "targetId")) && typeof draft["targetId"] === "string" &&
                   Object.keys(draft).every((key) => key === "targetId" ||
                     (key === "choose_mission_target" && draft[key] === draft["targetId"]))) {
                 return { step: field, options: [], canCommit: eligibleTargets.includes(draft["targetId"]) };
               }
               const raw = draft[field];
               const ids: readonly string[] = Array.isArray(raw) ? Array.from(raw) : [];
-              const valid = Object.keys(draft).every((key) => key === field) &&
+              const valid = (!province || raw === undefined || Array.isArray(raw)) && Object.keys(draft).every((key) => key === field) &&
                 new Set(ids).size === ids.length && ids.every((id) => eligibleTargets.includes(id));
               const matching = valid ? groups.filter((group) =>
                 ids.length <= group.count && ids.every((id) => group.unitIds.includes(id)),

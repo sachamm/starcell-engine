@@ -1,3 +1,6 @@
+import type { ProvinceBoard } from "./province/types.js";
+import { markParticipantActed } from "./operatives/combat.js";
+import { normalizeMissionAssignDeclarations } from "./legal/mission-prerequisites.js";
 import { planOrbitalArrival } from "../core/arrival.js";
 import { checkedIncrementSafeInt, MAX_PUBLIC_ENTITY_SEQ } from "../core/allocators.js";
 import { compareOrdinal } from "../core/canonical.js";
@@ -286,6 +289,10 @@ export function applyNaturalHealing(state: GameState, role: Role): GameState {
     }
   }
 
+  if (board.province) {
+    for (const op of Object.values(nextOps)) if (op.actedThisTurn) nextOps[op.id] = { ...op, actedThisTurn: false };
+    if (!healedIds.length) return { ...state, board: { ...board, operatives: nextOps } };
+  }
   if (healedIds.length === 0) {
     return state;
   }
@@ -298,7 +305,7 @@ export function applyNaturalHealing(state: GameState, role: Role): GameState {
     kind: "turn.natural_healing",
     actorRole: role,
     visibility: "public",
-    payload: { role, healedOperativeIds: healedIds.sort(compareOrdinal) },
+    payload: { role, healedOperativeIds: board.province ? healedIds : healedIds.sort(compareOrdinal) },
   });
   return nextState;
 }
@@ -552,7 +559,8 @@ function findAllActiveMissionEnvirons(
 ): readonly { readonly environId: EnvironId; readonly groupIds: readonly EntityId[] }[] {
   const board = requireBoard(state);
   const groupsByEnv = new Map<EnvironId, EntityId[]>();
-  for (const g of Object.values(board.missionGroups).sort((a, b) => compareOrdinal(a.id, b.id))) {
+  for (const g of Object.values(board.missionGroups).sort((a, b) => board.province ?
+    (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0) : compareOrdinal(a.id, b.id))) {
     if (g.role === phasingRole && !g.aborted && !g.completed) {
       const list = groupsByEnv.get(g.environId) ?? [];
       list.push(g.id);
@@ -1921,7 +1929,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             targetEnvId: EnvironId,
           ): ReturnType<PhaseDriver["advance"]> => {
             const curBoard = requireBoard(curState) as ExtendedBoardState;
-            const envOps = getOperativesInEnviron(curBoard, targetEnvId, activeRole, "mission_stack").filter(
+            const envOps = (curBoard.province ? Object.values(curBoard.operatives).filter(o =>
+              o.role === activeRole && o.environId === targetEnvId && o.lane === "mission_stack")
+              .sort((a,b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)) :
+              getOperativesInEnviron(curBoard, targetEnvId, activeRole, "mission_stack")).filter(
               (op) => !op.disabledThisPhase,
             );
             const campUsableHere =
@@ -1966,7 +1977,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const eligibleMissionCodes: MissionCode[] = [];
             const eligibleCampMissionCodes: MissionCode[] = [];
             for (const m of roleMissions) {
-              if (excludedSet.has(m.code)) continue;
+              if (excludedSet.has(m.code) || (curBoard.province && (["H", "Q"].includes(m.code) ||
+                  (m.locationScope ?? "environ") !== "environ"))) continue;
               const coCodes = baseCoCodes.filter((c) => c !== m.code);
               if (
                 envOps.length > 0 &&
@@ -2016,10 +2028,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               environId: targetEnvId,
               planetId: curBoard.environs[targetEnvId]!.planetId,
               eligibleEnvironIds: [targetEnvId],
-              eligibleOperativeIds: envOps.map((o) => o.id).sort(compareOrdinal),
+              eligibleOperativeIds: curBoard.province ? envOps.map(o => o.id) : envOps.map((o) => o.id).sort(compareOrdinal),
               usableCampEnvironIds: campUsableHere ? [targetEnvId] : [],
               reservePoolNonEmpty,
-              possessionDeckNonEmpty,
+              ...(!curBoard.province || activeRole === "insurgent" ? { possessionDeckNonEmpty } : {}),
               activeOperativesLteStartingCount,
               eligibleMissionCodes: eligibleMissionCodes.sort(compareOrdinal),
               eligibleCampMissionCodes: eligibleCampMissionCodes.sort(compareOrdinal),
@@ -2113,8 +2125,9 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             // 2. camp.sweep (strictly AFTER missions.rearrange and BEFORE missions.assign on Insurgent turn)
             if (!afterCampSweep && activeRole === "insurgent") {
               const attemptedSet = new Set(curBoard.attemptedCampSweepEnvironIds ?? []);
-              const sweepableCampEnvIds = Object.keys(curBoard.environs)
-                .sort(compareOrdinal)
+              const sweepableCampEnvIds = (curBoard.province ? services.context.campaign.galaxy.systems
+                .flatMap(s => s.planets.flatMap(p => p.environs.map(e => e.id))).filter(id => curBoard.environs[id]) :
+                Object.keys(curBoard.environs).sort(compareOrdinal))
                 .filter((eid) => {
                   if (attemptedSet.has(eid)) return false;
                   const env = curBoard.environs[eid]!;
@@ -2168,13 +2181,18 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const b2 = requireBoard(curState);
             const { frameId, allocators } = allocateFrameId(b2, "mission_env");
             const envDef = findEnvironDef(services.context.campaign, target.environId);
+            const group = b2.province ? b2.missionGroups[target.groupIds[0]!] as
+              (MissionGroupState & { sovereignIds?: readonly string[] }) | undefined : undefined;
             const missionEnvFrame: MissionEnvironFrame = {
+              ...(group?.location && { location: group.location }),
+              ...(group?.missionDefId && { missionDefId: group.missionDefId }),
+              ...(group?.sovereignIds && { sovereignIds: group.sovereignIds }),
               kind: "mission_environ",
               frameId,
               phasingRole: activeRole,
               environId: target.environId,
               remainingGroupIds: target.groupIds,
-              drawLimit: envDef?.size ?? 1,
+              drawLimit: group?.location?.kind === "orbit" ? 0 : envDef?.size ?? 1,
               drawCount: 0,
               stopReason: null,
               bonusEligible: true,
@@ -2236,6 +2254,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           }
 
           if (input?.kind === "action" && input.action.kind === "camp.sweep") {
+            if (board.province && (activeRole !== "insurgent" || input.role !== "hegemony"))
+              return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
             let nextState = state;
             const payload = input.action.payload;
             const sweepEnvId = payload["environId"] as EnvironId | undefined;
@@ -2293,7 +2313,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const payload = input.action.payload;
             const extBoard = board as ExtendedBoardState;
             const selectedEnvId = extBoard.selectedMissionEnvironId ?? undefined;
-            const rawAssignments = payload["assignments"] as
+            const normalized = board.province && payload["pass"] !== true ?
+              normalizeMissionAssignDeclarations(payload, services.context.campaign.possessions.possessions, id => {
+                const pos = board.possessions[id];
+                return pos?.zone === "owned" ? pos.ownerOperativeId : null;
+              }) : payload["assignments"];
+            if (board.province && normalized === null) return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+            const assignedSovereigns = new Set((board.province ? Object.values(board.missionGroups) : []).flatMap(g =>
+              g.aborted ? [] : (g as MissionGroupState & { sovereignIds?: readonly string[] }).sovereignIds ?? []));
+            const rawAssignments = normalized as
               | readonly {
                   readonly environId: EnvironId;
                   readonly missionCode: MissionCode;
@@ -2301,6 +2329,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   readonly isCamp?: boolean;
                   readonly targetOperativeId?: OperativeId | null;
                   readonly declaredPossessionIds?: readonly PossessionId[];
+                  readonly sovereignIds?: readonly string[];
+                  readonly location?: { kind: "orbit"; planetId: string };
                 }[]
               | undefined;
 
@@ -2333,14 +2363,34 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 readonly validMembers: readonly OperativeId[];
                 readonly isCamp: boolean;
                 readonly validDeclaredPoss: readonly PossessionId[];
+                readonly sovereignIds?: readonly string[];
+                readonly location?: { kind: "orbit"; planetId: string };
                 readonly targetOpId: OperativeId | null;
               }
               const prepared: PreparedAssignment[] = [];
               const coCodesByEnv = new Map<EnvironId, MissionCode[]>();
 
-              for (const asgn of rawAssignments) {
+              for (const raw of rawAssignments) {
+                const orbit = board.province ? raw.location : undefined;
+                const asgn = orbit ? { ...raw, environId: orbit.planetId } : raw;
                 attemptedCount += 1;
-                if (selectedEnvId !== undefined && asgn.environId !== selectedEnvId) {
+                if (board.province) {
+                  const sovereigns = (board as ProvinceBoard).province.sovereigns;
+                  const ids = asgn.sovereignIds ?? [];
+                  if (["H", "Q"].includes(asgn.missionCode) || (orbit && (orbit.kind !== "orbit" ||
+                      asgn.missionCode !== "J" || asgn.isCamp || ids.length ||
+                      (selectedEnvId && board.environs[selectedEnvId]?.planetId !== orbit.planetId))) ||
+                      !Array.isArray(ids) || new Set(ids).size !== ids.length || ids.some(id => {
+                        const s = sovereigns?.[id];
+                        return typeof id !== "string" || asgn.isCamp || assignedSovereigns.has(id) ||
+                          s?.status !== "summoned" || s.controller !== activeRole ||
+                          s.assassinated || s.capturedOrRemoved || s.currentMilitaryUnitId ||
+                          s.location?.kind !== "environ" || s.location.environId !== asgn.environId ||
+                          s.homeEnvironId !== asgn.environId;
+                      })) return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+                  for (const id of ids) assignedSovereigns.add(id);
+                }
+                if (!orbit && selectedEnvId !== undefined && asgn.environId !== selectedEnvId) {
                   rejectedCount += 1;
                   if (validMissionCodes.has(asgn.missionCode)) rejectedCodes.add(asgn.missionCode);
                   continue;
@@ -2351,7 +2401,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 }
                 const envCodeKey = `${asgn.environId}:${asgn.missionCode}`;
                 // R2-P1-7: Enforce one-code-per-environ limit!
-                if (usedCodePerEnv.has(envCodeKey)) {
+                if (usedCodePerEnv.has(envCodeKey) && (!orbit ||
+                    services.context.ruleset.config.corrections.enforceSingleOrbitalRescuePerOrbit)) {
                   rejectedCount += 1;
                   rejectedCodes.add(asgn.missionCode);
                   continue;
@@ -2373,11 +2424,11 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                       op !== undefined &&
                       op.role === activeRole &&
                       op.lane === "mission_stack" &&
-                      op.environId === asgn.environId &&
+                      (orbit ? op.planetId === orbit.planetId && !op.environId : op.environId === asgn.environId) &&
                       !op.disabledThisPhase
                     );
                   });
-                  if (validMembers.length === 0) {
+                  if (validMembers.length === 0 || (board.province && validMembers.length !== asgn.memberIds?.length)) {
                     rejectedCount += 1;
                     rejectedCodes.add(asgn.missionCode);
                     continue;
@@ -2407,7 +2458,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 let targetOpId: OperativeId | null = asgn.targetOperativeId ?? null;
                 if (asgn.missionCode === "A") {
                   const enemyRole = opponentOf(activeRole);
-                  const detectedEnemies = getOperativesInEnviron(board, asgn.environId, enemyRole).filter(
+                  const detectedEnemies = (board.province ? Object.values(board.operatives)
+                    .filter(o => o.environId === asgn.environId && o.role === enemyRole)
+                    .sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)) :
+                    getOperativesInEnviron(board, asgn.environId, enemyRole)).filter(
                     (o) =>
                       (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)),
                   );
@@ -2430,6 +2484,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 usedCodePerEnv.add(envCodeKey);
                 if (isCamp) usedCampPerEnv.add(asgn.environId);
                 prepared.push({
+                  ...(board.province && asgn.sovereignIds?.length && { sovereignIds: asgn.sovereignIds }),
+                  ...(orbit && { location: orbit }),
                   environId: asgn.environId,
                   missionCode: asgn.missionCode,
                   validMembers,
@@ -2452,6 +2508,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   workingState,
                   {
                     environId: item.environId,
+                    ...(board.province && { location: item.location, freeze: true }),
                     missionCode: item.missionCode,
                     role: activeRole,
                     memberIds: item.validMembers,
@@ -2461,7 +2518,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   },
                   services.context,
                 );
-                if (!profile.eligible) {
+                if (!profile.eligible || (board.province && item.validDeclaredPoss.length !== (profile.selectedModes?.length ?? 0))) {
                   rejectedCount += 1;
                   rejectedCodes.add(item.missionCode);
                   continue;
@@ -2501,9 +2558,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                     throw new Error(`Mission group ID collision detected for "${gid}".`);
                   }
                   nextEntitySeq = checkedIncrementSafeInt(nextEntitySeq, "nextEntitySeq");
+                  const missionDef = board.province && services.context.campaign.missions.find(m =>
+                    m.role === activeRole && m.code === item.missionCode && m.availableTiers.includes("province") &&
+                    (m.locationScope ?? "environ") === (item.location ? "orbit_prisoner" : "environ"));
                   const provinceGroupFields =
                     board.province !== undefined
-                      ? { creationOrdinal: nextGroupCreationOrdinal }
+                      ? { creationOrdinal: nextGroupCreationOrdinal,
+                          ...(item.location && { location: item.location }),
+                          ...(item.sovereignIds && { sovereignIds: item.sovereignIds }),
+                          ...(missionDef && { missionDefId: missionDef.id }) }
                       : undefined;
                   if (board.province !== undefined) {
                     nextGroupCreationOrdinal += 1;
@@ -2524,6 +2587,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                     searchedThisPhase: false,
                     ...provinceGroupFields,
                   };
+                  if (board.province) for (const id of [...item.validMembers, ...item.sovereignIds ?? []])
+                    workingState = markParticipantActed(workingState, id);
                   createdCount += 1;
                   createdEnvIds.add(item.environId);
                 }
@@ -2701,7 +2766,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               rejectedMissionCodesByEnviron: _prevRejCodes,
               missionAssignRetryCount: _prevRetries,
               ...boardWithoutRetryState
-            } = board as ExtendedBoardState;
+            } = (board.province ? requireBoard(workingState) : board) as ExtendedBoardState;
             const nextRejectedMap =
               selectedEnvId !== undefined && _prevRejCodes !== undefined
                 ? Object.fromEntries(
@@ -2788,7 +2853,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             }
           }
 
-          const instantOutcome = evaluateInstantVictory(nextState, services.context, "active_turn");
+          const instantOutcome = board.province ? null : evaluateInstantVictory(nextState, services.context, "active_turn");
           if (instantOutcome !== null) {
             const b2 = requireBoard(nextState);
             nextState = {
