@@ -1,3 +1,4 @@
+import type { Effect } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import { resolveCharacterDefById } from "../../core/character-resolve.js";
 import type {
@@ -6,9 +7,11 @@ import type {
   OperativeCombatFrame,
 } from "../../core/frames.js";
 import type {
+  ActualController,
   EntityId,
   EnvironId,
   GrantId,
+  MissionCode,
   OperativeId,
   PlanetId,
   PossessionId,
@@ -22,8 +25,15 @@ import {
   resolveEffectiveUnitTemplate,
   type EffectiveUnitTemplate,
 } from "../../core/unit-resolve.js";
-import type { FrameHandler } from "../contracts.js";
-import { addRevealGrant as addNonMutatingRevealGrant } from "../effects/helpers.js";
+import type { FrameHandler, HandlerServices } from "../contracts.js";
+import {
+  addRevealGrant as addNonMutatingRevealGrant,
+  byCreation,
+  dispatchProvinceAbort,
+  hasSurvivingMissionGroupMember,
+} from "../effects/helpers.js";
+import { executeEffects } from "../effects/interpreter.js";
+import type { EffectChoices, EffectExecutionResult } from "../effects/types.js";
 import {
   addRevealGrant,
   allocateFrameId,
@@ -236,23 +246,222 @@ function computeEffectiveGroundLeadershipBigInt(
   return total > 0n ? total : 0n;
 }
 
+interface PendingMilitaryAbort {
+  readonly groupId: EntityId;
+  readonly role: Role;
+  readonly missionCode: MissionCode;
+  readonly environId: EnvironId;
+  readonly memberIds: readonly OperativeId[];
+  readonly promptKind: "event.chooseOption" | "missions.chooseTarget" | "reward.assign";
+  readonly remainingEffects: readonly Effect[];
+  readonly boundBaseController?: ActualController;
+  readonly remainingAbortGroupIds: readonly EntityId[];
+  readonly resumeStage: MilitaryCombatFrame["declarationStage"];
+  readonly resumeLeaderStep?: string;
+}
+
+function buildAbortPromptStep(
+  res: EffectExecutionResult,
+  frame: MilitaryCombatFrame,
+  group: Pick<MissionGroupState, "id" | "role" | "missionCode" | "environId" | "memberIds">,
+  remainingAbortGroupIds: readonly EntityId[],
+  resumeStage: MilitaryCombatFrame["declarationStage"],
+  resumeLeaderStep: string | undefined,
+): ReturnType<FrameHandler<"military_combat">> | null {
+  const chooseOpt = res.sideEffects.find((se) => se.kind === "choose_option_prompt");
+  if (chooseOpt !== undefined && chooseOpt.kind === "choose_option_prompt") {
+    const prompted = makePrompt(res.state, chooseOpt.chooserRole, "event.chooseOption", {
+      frameId: frame.frameId,
+      environId: group.environId,
+      groupId: group.id,
+      missionCode: group.missionCode,
+      continuationStage: "abort",
+      options: chooseOpt.options,
+    });
+    const pendingAbort: PendingMilitaryAbort = {
+      groupId: group.id,
+      role: group.role,
+      missionCode: group.missionCode,
+      environId: group.environId,
+      memberIds: group.memberIds,
+      promptKind: "event.chooseOption",
+      remainingEffects: res.remainingEffects ?? [],
+      ...(res.boundBaseController !== undefined ? { boundBaseController: res.boundBaseController } : {}),
+      remainingAbortGroupIds,
+      resumeStage,
+      ...(resumeLeaderStep !== undefined ? { resumeLeaderStep } : {}),
+    };
+    return {
+      state: prompted.state,
+      step: {
+        kind: "await",
+        frame: {
+          ...frame,
+          frozenInputs: { ...(frame.frozenInputs ?? {}), pendingAbort },
+        },
+        decision: { mode: "single", prompt: prompted.prompt },
+      },
+    };
+  }
+
+  const chooseTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
+  if (chooseTarget !== undefined && chooseTarget.kind === "choose_target_prompt") {
+    const prompted = makePrompt(res.state, chooseTarget.chooserRole, "missions.chooseTarget", {
+      frameId: frame.frameId,
+      environId: group.environId,
+      groupId: group.id,
+      missionCode: group.missionCode,
+      continuationStage: "abort",
+      targetKind: chooseTarget.targetKind,
+      eligibleTargetIds: chooseTarget.eligibleTargetIds,
+      ...(chooseTarget.requiredCount !== undefined ? { requiredCount: chooseTarget.requiredCount } : {}),
+      ...(chooseTarget.subvertOptions !== undefined ? { subvertOptions: chooseTarget.subvertOptions } : {}),
+    });
+    const pendingAbort: PendingMilitaryAbort = {
+      groupId: group.id,
+      role: group.role,
+      missionCode: group.missionCode,
+      environId: group.environId,
+      memberIds: group.memberIds,
+      promptKind: "missions.chooseTarget",
+      remainingEffects: res.remainingEffects ?? [],
+      ...(res.boundBaseController !== undefined ? { boundBaseController: res.boundBaseController } : {}),
+      remainingAbortGroupIds,
+      resumeStage,
+      ...(resumeLeaderStep !== undefined ? { resumeLeaderStep } : {}),
+    };
+    return {
+      state: prompted.state,
+      step: {
+        kind: "await",
+        frame: {
+          ...frame,
+          frozenInputs: { ...(frame.frozenInputs ?? {}), pendingAbort },
+        },
+        decision: { mode: "single", prompt: prompted.prompt },
+      },
+    };
+  }
+
+  const rewardNext = res.sideEffects.find((se) => se.kind === "reward_assign_prompt");
+  if (rewardNext !== undefined && rewardNext.kind === "reward_assign_prompt") {
+    const prompted = makePrompt(res.state, rewardNext.chooserRole, "reward.assign", {
+      frameId: frame.frameId,
+      environId: group.environId,
+      continuationStage: "abort",
+      possessionId: rewardNext.possessionId,
+      eligibleOperativeIds: rewardNext.eligibleOperativeIds,
+    });
+    const pendingAbort: PendingMilitaryAbort = {
+      groupId: group.id,
+      role: group.role,
+      missionCode: group.missionCode,
+      environId: group.environId,
+      memberIds: group.memberIds,
+      promptKind: "reward.assign",
+      remainingEffects: res.remainingEffects ?? [],
+      ...(res.boundBaseController !== undefined ? { boundBaseController: res.boundBaseController } : {}),
+      remainingAbortGroupIds,
+      resumeStage,
+      ...(resumeLeaderStep !== undefined ? { resumeLeaderStep } : {}),
+    };
+    return {
+      state: prompted.state,
+      step: {
+        kind: "await",
+        frame: {
+          ...frame,
+          frozenInputs: { ...(frame.frozenInputs ?? {}), pendingAbort },
+        },
+        decision: { mode: "single", prompt: prompted.prompt },
+      },
+    };
+  }
+
+  return null;
+}
+
+function resumeFrameAfterAbort(
+  frame: MilitaryCombatFrame,
+  resumeStage: MilitaryCombatFrame["declarationStage"],
+  resumeLeaderStep: string | undefined,
+): MilitaryCombatFrame {
+  const { pendingAbort: _omit, ...restFrozen } = frame.frozenInputs ?? {};
+  const nextFrozen: Record<string, unknown> = {
+    ...restFrozen,
+    ...(resumeLeaderStep !== undefined ? { leaderStep: resumeLeaderStep } : {}),
+  };
+  return {
+    ...frame,
+    ...(resumeStage === "select_environ" ? { currentEnvironId: null } : {}),
+    declarationStage: resumeStage,
+    frozenInputs: Object.keys(nextFrozen).length > 0 ? nextFrozen : null,
+  };
+}
+
+function processProvinceAbortQueue(
+  state: GameState,
+  frame: MilitaryCombatFrame,
+  services: HandlerServices,
+  groupIds: readonly EntityId[],
+  resumeStage: MilitaryCombatFrame["declarationStage"],
+  resumeLeaderStep: string | undefined,
+): ReturnType<FrameHandler<"military_combat">> {
+  let nextState = state;
+  for (let i = 0; i < groupIds.length; i += 1) {
+    const gId = groupIds[i]!;
+    const curBoard = requireBoard(nextState);
+    const group = curBoard.missionGroups[gId];
+    if (group === undefined || group.aborted || group.completed || group.banked) {
+      continue;
+    }
+    const res = dispatchProvinceAbort(
+      nextState,
+      group,
+      { ruleContext: services.context, actorRole: group.role },
+      false,
+    );
+    nextState = res.state;
+    const awaited = buildAbortPromptStep(
+      res,
+      frame,
+      group,
+      groupIds.slice(i + 1),
+      resumeStage,
+      resumeLeaderStep,
+    );
+    if (awaited !== null) {
+      return awaited;
+    }
+  }
+  return {
+    state: nextState,
+    step: {
+      kind: "continue",
+      frame: resumeFrameAfterAbort(frame, resumeStage, resumeLeaderStep),
+    },
+  };
+}
+
 /**
  * Transfers a named leader from `mission_stack` to `military_stack` (RUL-07 / RUL-15).
  * On Province, summoned sovereigns update `board.province.sovereigns[leaderId]`
  * (`performedActiveActionThisTurn`, `currentMilitaryUnitId`) without touching `board.operatives`.
  * If an operative belonged to an active MissionGroup (e.g. during Rebellion Combat per RUL-15),
- * removes them from that MissionGroup and aborts it if 0 operatives remain.
+ * removes them from that MissionGroup and aborts it if 0 operatives remain (via centralized
+ * `dispatchProvinceAbort` on Province so genuine abort effects and choices run).
  */
 function assignLeaderToMilitaryStack(
   state: GameState,
   leaderId: OperativeId,
   environId: EnvironId,
   role: Role,
-): GameState {
+): { readonly state: GameState; readonly emptiedGroupIds: readonly EntityId[] } {
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
   const sovs = getProvinceSovereignsMap(board);
   if (
-    board.province !== undefined &&
+    isProvince &&
     sovs !== undefined &&
     Object.hasOwn(sovs, leaderId) &&
     board.operatives[leaderId] === undefined
@@ -275,20 +484,23 @@ function assignLeaderToMilitaryStack(
       },
     };
     return {
-      ...state,
-      board: {
-        ...board,
-        province: {
-          ...board.province,
-          sovereigns: nextSovs,
+      state: {
+        ...state,
+        board: {
+          ...board,
+          province: {
+            ...board.province,
+            sovereigns: nextSovs,
+          },
         },
       },
+      emptiedGroupIds: [],
     };
   }
 
   const op = board.operatives[leaderId];
   if (op === undefined) {
-    return state;
+    return { state, emptiedGroupIds: [] };
   }
   const nextOps: Record<OperativeId, OperativeState> = {
     ...board.operatives,
@@ -302,25 +514,34 @@ function assignLeaderToMilitaryStack(
   // RUL-15: detach from any active MissionGroup and abort if empty
   const nextGroups: Record<EntityId, MissionGroupState> = { ...board.missionGroups };
   let groupsChanged = false;
+  const emptiedGroups: MissionGroupState[] = [];
   for (const [gId, group] of Object.entries(board.missionGroups)) {
     if (!group.completed && !group.aborted && group.memberIds.includes(leaderId)) {
       const remaining = group.memberIds.filter((id) => id !== leaderId);
       nextGroups[gId] = {
         ...group,
         memberIds: remaining,
-        aborted: remaining.length === 0 ? true : group.aborted,
+        // On Province, leave aborted: false so dispatchProvinceAbort executes genuine abort effects.
+        aborted: !isProvince && remaining.length === 0 ? true : group.aborted,
       };
+      if (isProvince && remaining.length === 0 && !group.isCamp && !group.banked) {
+        emptiedGroups.push(group);
+      }
       groupsChanged = true;
     }
   }
+  emptiedGroups.sort(byCreation);
 
   return {
-    ...state,
-    board: {
-      ...board,
-      operatives: nextOps,
-      missionGroups: groupsChanged ? nextGroups : board.missionGroups,
+    state: {
+      ...state,
+      board: {
+        ...board,
+        operatives: nextOps,
+        missionGroups: groupsChanged ? nextGroups : board.missionGroups,
+      },
     },
+    emptiedGroupIds: emptiedGroups.map((g) => g.id),
   };
 }
 
@@ -398,6 +619,79 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
   const campaign = services.context.campaign;
   const config = services.context.ruleset.config;
   const isRebellionCombat = frame.frozenInputs?.["isRebellionCombat"] === true;
+
+  // Resume interrupted Province abort choice (preserving save/restore continuity)
+  if (isProvince && frame.frozenInputs?.["pendingAbort"] !== undefined) {
+    const pendingAbort = frame.frozenInputs["pendingAbort"] as PendingMilitaryAbort;
+    if (input.kind !== "action" || input.action.kind !== pendingAbort.promptKind) {
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
+    const payload = input.action.payload;
+    let choices: EffectChoices = {};
+    if (pendingAbort.promptKind === "event.chooseOption") {
+      const optionId = payload["optionId"];
+      if (typeof optionId !== "string" || optionId.length === 0) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      choices = { chosenOptionId: optionId };
+    } else if (pendingAbort.promptKind === "missions.chooseTarget") {
+      const targetId = payload["targetId"] as string | undefined;
+      const unitIds =
+        (payload["unitIds"] as readonly UnitId[] | undefined) ??
+        (targetId !== undefined ? [targetId as UnitId] : undefined);
+      const operativeIds =
+        (payload["operativeIds"] as readonly OperativeId[] | undefined) ??
+        (targetId !== undefined ? [targetId as OperativeId] : undefined);
+      choices = {
+        ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
+        ...(operativeIds !== undefined ? { chosenOperativeIds: operativeIds } : {}),
+      };
+    } else if (pendingAbort.promptKind === "reward.assign") {
+      const operativeId = payload["operativeId"] as OperativeId | undefined;
+      if (operativeId === undefined) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      choices = { chosenTargetOperativeId: operativeId };
+    }
+    const res = executeEffects(pendingAbort.remainingEffects, state, {
+      ruleContext: services.context,
+      actorRole: pendingAbort.role,
+      groupId: pendingAbort.groupId,
+      missionCode: pendingAbort.missionCode,
+      environId: pendingAbort.environId,
+      memberIds: pendingAbort.memberIds,
+      ...(pendingAbort.boundBaseController !== undefined
+        ? { boundBaseController: pendingAbort.boundBaseController }
+        : {}),
+      choices,
+      deferPlayerChoices: true,
+    });
+    const chained = buildAbortPromptStep(
+      res,
+      frame,
+      {
+        id: pendingAbort.groupId,
+        role: pendingAbort.role,
+        missionCode: pendingAbort.missionCode,
+        environId: pendingAbort.environId,
+        memberIds: pendingAbort.memberIds,
+      },
+      pendingAbort.remainingAbortGroupIds,
+      pendingAbort.resumeStage,
+      pendingAbort.resumeLeaderStep,
+    );
+    if (chained !== null) {
+      return chained;
+    }
+    return processProvinceAbortQueue(
+      res.state,
+      frame,
+      services,
+      pendingAbort.remainingAbortGroupIds,
+      pendingAbort.resumeStage,
+      pendingAbort.resumeLeaderStep,
+    );
+  }
 
   // Stage 1: Select next Environ
   if (frame.declarationStage === "select_environ") {
@@ -603,14 +897,26 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         if (leaderId !== null && !eligible.includes(leaderId)) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
-        const nextState =
-          leaderId !== null ? assignLeaderToMilitaryStack(state, leaderId, environId, attackerRole) : state;
+        const assigned =
+          leaderId !== null
+            ? assignLeaderToMilitaryStack(state, leaderId, environId, attackerRole)
+            : { state, emptiedGroupIds: [] as readonly EntityId[] };
         const nextFrame: MilitaryCombatFrame = {
           ...frame,
           attackerLeaderId: leaderId,
           frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "defender" },
         };
-        return { state: nextState, step: { kind: "continue", frame: nextFrame } };
+        if (isProvince && assigned.emptiedGroupIds.length > 0) {
+          return processProvinceAbortQueue(
+            assigned.state,
+            nextFrame,
+            services,
+            assigned.emptiedGroupIds,
+            "name_leaders",
+            "defender",
+          );
+        }
+        return { state: assigned.state, step: { kind: "continue", frame: nextFrame } };
       }
 
       if (eligible.length === 0) {
@@ -644,14 +950,26 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         if (leaderId !== null && !eligible.includes(leaderId)) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
-        const nextState =
-          leaderId !== null ? assignLeaderToMilitaryStack(state, leaderId, environId, defenderRole) : state;
+        const assigned =
+          leaderId !== null
+            ? assignLeaderToMilitaryStack(state, leaderId, environId, defenderRole)
+            : { state, emptiedGroupIds: [] as readonly EntityId[] };
         const nextFrame: MilitaryCombatFrame = {
           ...frame,
           defenderLeaderId: leaderId,
           frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "item_respond" },
         };
-        return { state: nextState, step: { kind: "continue", frame: nextFrame } };
+        if (isProvince && assigned.emptiedGroupIds.length > 0) {
+          return processProvinceAbortQueue(
+            assigned.state,
+            nextFrame,
+            services,
+            assigned.emptiedGroupIds,
+            "name_leaders",
+            "item_respond",
+          );
+        }
+        return { state: assigned.state, step: { kind: "continue", frame: nextFrame } };
       }
 
       if (eligible.length === 0) {
@@ -1196,6 +1514,51 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         nextState = detachSovereignsFromMilitary(nextState, toDetach);
       }
 
+      if (isProvince) {
+        const preSquadIds = (frame.frozenInputs?.["preSquadActiveMissionGroupIds"] as readonly EntityId[] | undefined) ?? [];
+        const curBoard = requireBoard(nextState);
+        const candidates = new Set<EntityId>(preSquadIds);
+        for (const g of Object.values(curBoard.missionGroups)) {
+          if (!g.isCamp && !g.completed && !g.banked && g.environId === environId) {
+            candidates.add(g.id);
+          }
+        }
+        const toAbort: MissionGroupState[] = [];
+        const resetGroups: Record<EntityId, MissionGroupState> = { ...curBoard.missionGroups };
+        let resetChanged = false;
+        for (const gId of candidates) {
+          const g = curBoard.missionGroups[gId];
+          if (g === undefined || g.isCamp || g.completed || g.banked) continue;
+          if (hasSurvivingMissionGroupMember(curBoard, g)) continue;
+          const alreadyDispatched =
+            (nextState.events ?? []).some(
+              (ev) =>
+                ev.kind === "mission.aborted" &&
+                Array.isArray(ev.payload["abortedGroupIds"]) &&
+                (ev.payload["abortedGroupIds"] as readonly unknown[]).includes(g.id),
+            );
+          if (alreadyDispatched) continue;
+          resetGroups[g.id] = { ...g, memberIds: [], aborted: false };
+          resetChanged = true;
+          toAbort.push(resetGroups[g.id]!);
+        }
+        if (resetChanged) {
+          toAbort.sort(byCreation);
+          nextState = {
+            ...nextState,
+            board: { ...curBoard, missionGroups: resetGroups },
+          };
+          return processProvinceAbortQueue(
+            nextState,
+            frame,
+            services,
+            toAbort.map((g) => g.id),
+            "select_environ",
+            undefined,
+          );
+        }
+      }
+
       const nextFrame: MilitaryCombatFrame = {
         ...frame,
         currentEnvironId: null,
@@ -1440,9 +1803,25 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
             combatCaptiveIds: [],
             returnStage: "engage",
           };
+          const preSquadActiveMissionGroupIds = isProvince
+            ? Object.values(b2.missionGroups)
+                .filter((g) => !g.isCamp && !g.aborted && !g.completed && !g.banked && g.environId === environId)
+                .sort(byCreation)
+                .map((g) => g.id)
+            : undefined;
+          const parentWithSnapshot: MilitaryCombatFrame =
+            preSquadActiveMissionGroupIds !== undefined
+              ? {
+                  ...frame,
+                  frozenInputs: {
+                    ...(frame.frozenInputs ?? {}),
+                    preSquadActiveMissionGroupIds,
+                  },
+                }
+              : frame;
           return {
             state: { ...nextState, board: { ...b2, allocators } },
-            step: { kind: "push", parent: frame, child: squadFrame },
+            step: { kind: "push", parent: parentWithSnapshot, child: squadFrame },
           };
         }
       }

@@ -1,7 +1,10 @@
+import { resolveCharacterDef } from "../../core/character-resolve.js";
 import type { DetectionFrame, ProvinceTransitInterruptFrame } from "../../core/frames.js";
 import type { PlanetId, Role, UnitId } from "../../core/ids.js";
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState } from "../../core/state.js";
+import { evaluateOperativeTraits, type TraitParticipant } from "../../core/trait-resolve.js";
 import type { FrameHandler, HandlerServices } from "../contracts.js";
 import { activateDetectionLeg, applyDetectionOutcome, detectionModifiers } from "../movement/detection.js";
 import { isDetectionOptional } from "../policies/index.js";
@@ -15,7 +18,7 @@ import {
 import { buildRakingFireProfile, resolveLostHosts, resolveRakingFireRoll } from "./space-combat.js";
 import { returnToProvincePool } from "./economy.js";
 import type { ProvinceBoard, ProvinceEconomyState } from "./types.js";
-import type { DetectionOutcomeCode } from "../queries/tables/detection.js";
+import { computeTransportEvasion, evasionToColumnIndex, type DetectionOutcomeCode } from "../queries/tables/detection.js";
 import { buildOrbitalDetectionProfile, resolveOrbitalDetectionRoll } from "../queries/orbital-detection.js";
 export * from "../queries/orbital-detection.js";
 
@@ -24,6 +27,7 @@ export type ProvinceFlightFrame = ProvinceTransitInterruptFrame &
     readonly moverRole?: Role;
     readonly operativeIds?: readonly string[];
     readonly covertCourier?: boolean;
+    readonly courierEvasion?: number;
     readonly attemptBreakOff?: boolean;
     readonly pendingAttack?: { readonly strength: number; readonly outcome: DetectionOutcomeCode };
   };
@@ -222,13 +226,52 @@ export const handleProvinceTransitInterruptFrame: Handler = (state, raw, service
         isIntercepting: u.orbitalStackKind === "interception" }));
     const hostile = getActualController(board, frame.planetId, config) === enemy;
     const mods = detectionModifiers(state, frame, services);
+    const ignoreNavCap = ship.ignorePilotNavCap || mods.ignorePilotNavCap;
+    const baseEvasion = computeTransportEvasion(ship.maneuver, nav, ignoreNavCap);
+    let effectiveEvasion = baseEvasion;
+    if (frame.covertCourier && typeof frame.courierEvasion === "number") {
+      effectiveEvasion = frame.courierEvasion;
+    } else {
+      const participants: TraitParticipant[] = [];
+      for (const id of crew) {
+        const op = board.operatives[id];
+        if (!op || op.disabledThisPhase) continue;
+        const def = resolveCharacterDef(campaign, op);
+        if (!def) continue;
+        participants.push({
+          id: op.id,
+          traits: def.traits ?? [],
+          activeModifiers: op.activeModifiers,
+          baseStat: baseEvasion,
+        });
+      }
+      const actualController = getActualController(board, frame.planetId, config);
+      let evasionTraitDelta = 0;
+      for (const trigger of ["passive", "on_detection_check"] as const) {
+        evasionTraitDelta += evaluateOperativeTraits({
+          tier: "province",
+          trigger,
+          stat: "evasion",
+          role: frame.role,
+          location: { kind: "orbit", planetId: frame.planetId },
+          controlState: planet.controlState,
+          actualController,
+          loyalty: planet.loyalty,
+          pdbStatus: planet.pdbStatus,
+          pdbLevel: planet.pdbLevel,
+          participants,
+        }).delta;
+      }
+      effectiveEvasion = getEffectiveOperativeStat(pilot, baseEvasion + evasionTraitDelta, "evasion");
+    }
+    const evasionColumnShift = evasionToColumnIndex(effectiveEvasion) - evasionToColumnIndex(baseEvasion);
     const profile = buildOrbitalDetectionProfile({
-      maneuver: ship.maneuver, pilotNavigation: nav, ignorePilotNavCap: ship.ignorePilotNavCap || mods.ignorePilotNavCap,
+      maneuver: ship.maneuver, pilotNavigation: nav, ignorePilotNavCap: ignoreNavCap,
       pdbLevel: hostile || planet.pdbStatus === "down" ? planet.pdbLevel : null,
       pdbStatus: hostile ? planet.pdbStatus : "absent",
       alreadyDetected: crew.some(id => board.operatives[id]?.detected), orbitalUnits,
       scannerPdbShift: mods.effectivePdbDelta, scannerMode: config.corrections.scannerVsLevel0Mode,
-      extraColumnShift: mods.extraColumnShift,
+      extraColumnShift: mods.extraColumnShift + evasionColumnShift,
     });
     const optional = !frame.covertCourier && isDetectionOptional(config);
     if (!profile.skipped && optional && input.kind === "enter")

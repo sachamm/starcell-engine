@@ -1,8 +1,10 @@
 import { provinceLossMultiplier } from "../queries/province-queries.js";
 import { PDB_RAKING_COLUMN, lookupPdbSpaceProfile, resolvePdbSpaceDamage } from "../queries/tables/pdb-space.js";
+import { resolveCharacterDef } from "../../core/character-resolve.js";
 import { formatStationaryInterceptScopeRawId } from "../../core/ephemeral-handles.js";
 import { computeActualController } from "../../core/projection/board.js";
 import { rollDieRouted } from "../../core/rng-adapter.js";
+import { evaluateOperativeTraits, type TraitParticipant } from "../../core/trait-resolve.js";
 import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { GameState, StarSystemBoardState, ProvinceStateSlice } from "../../core/state.js";
 import type { ProvinceOrbitalInterceptFrame, ProvinceSpaceCombatFrame, StepResult } from "../../core/frames.js";
@@ -825,7 +827,7 @@ function leaders(board: StarSystemBoardState, context: RuleContext, hosts: reado
   for (const op of Object.values(board.operatives)) {
     if (!op.currentMilitaryUnitId || !hosts.includes(op.currentMilitaryUnitId) || op.disabledThisPhase ||
         op.lane !== "military_stack") continue;
-    const def = context.campaign.characters.find(c => c.id === op.id);
+    const def = resolveCharacterDef(context.campaign, op);
     const base = def?.spaceLeadership ?? def?.leadership ?? 0;
     if (base <= 0) continue;
     let score = BigInt(base) + (def?.royalHomePlanetIds?.includes(planetId) ? 1n : 0n);
@@ -841,6 +843,50 @@ function leaders(board: StarSystemBoardState, context: RuleContext, hosts: reado
       choices.set(def.id, BigInt(def.spaceLeadership));
   }
   return choices;
+}
+
+function spaceLeaderTraitShift(
+  board: StarSystemBoardState,
+  context: RuleContext,
+  leaderId: EntityId | null | undefined,
+  role: Role,
+  combatSide: "attacker" | "defender",
+  planetId: PlanetId,
+): number {
+  if (!leaderId) return 0;
+  const op = board.operatives[leaderId];
+  if (!op || op.disabledThisPhase) return 0;
+  const def = resolveCharacterDef(context.campaign, op);
+  if (!def?.traits?.length) return 0;
+  const planet = board.planets[planetId];
+  const participant: TraitParticipant = {
+    id: op.id,
+    traits: def.traits,
+    activeModifiers: op.activeModifiers,
+    baseStat: def.spaceLeadership ?? def.leadership,
+  };
+  let delta = 0;
+  for (const trigger of ["passive", "on_military_combat"] as const) {
+    delta += evaluateOperativeTraits({
+      tier: "province",
+      trigger,
+      stat: "military_combat_shift",
+      role,
+      combatSide,
+      location: { kind: "orbit", planetId },
+      ...(planet !== undefined
+        ? {
+            controlState: planet.controlState,
+            actualController: computeActualController(planet, board.units, context.ruleset.config),
+            loyalty: planet.loyalty,
+            pdbStatus: planet.pdbStatus,
+            pdbLevel: planet.pdbLevel,
+          }
+        : {}),
+      participants: [participant],
+    }).delta;
+  }
+  return delta;
 }
 
 function markLeader(board: StarSystemBoardState, id: string): StarSystemBoardState {
@@ -1046,11 +1092,15 @@ export const handleProvinceSpaceCombatFrame: FrameHandler<"province_space_combat
   }
   if (stage === "roll") {
     const defense = lookupPdbSpaceProfile(planet.pdbLevel, planet.pdbStatus, controller === defender);
+    const pdbShift = base ? defense.defenseShift : frame.usePdbAid ? defense.aidShift : 0;
+    const traitShift =
+      spaceLeaderTraitShift(board, context, frame.attackerLeader, attacker, "attacker", planetId) -
+      spaceLeaderTraitShift(board, context, frame.defenderLeader, defender, "defender", planetId);
     const profile = buildSpaceCombatProfile({
       attackerUnits: attackers, defenderUnits: defenders,
       attackerSpaceLeadership: attackLeaders.get(frame.attackerLeader ?? "") ?? 0n,
       defenderSpaceLeadership: defenseLeaders.get(frame.defenderLeader ?? "") ?? 0n,
-      extraColumnShift: base ? defense.defenseShift : frame.usePdbAid ? defense.aidShift : 0,
+      extraColumnShift: pdbShift + traitShift,
       ...(base && { pdbDefense: defense.defense }),
       determinedAssault: !!frame.determinedAssault,
       largeBattleCasualtyScaling: variant(context, "largeBattleCasualtyScaling"),

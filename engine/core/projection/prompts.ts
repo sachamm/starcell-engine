@@ -32,6 +32,18 @@ export interface PromptProjectionOptions {
  * - When `seatPromptToken` is supplied by the host, emits the seat-local opaque token
  *   rather than global internal `prompt_N` identifiers.
  */
+const NON_PHASING_CHOOSER_PRIVATE_KEYS = new Set([
+  "groupId",
+  "missionCode",
+  "memberIds",
+  "accumulatedLetters",
+  "isCamp",
+  "remainingGroupIds",
+  "choicePathOrdinal",
+  "cardId",
+  "eventId",
+]);
+
 export function projectPrompts(
   state: GameState,
   viewerRole: Role,
@@ -44,9 +56,38 @@ export function projectPrompts(
         ? { barrierCommittedRoles: barrierCommittedRolesOrOptions }
         : barrierCommittedRolesOrOptions;
   const isProvince = state.board?.province !== undefined;
+  const phasingRole = isProvince
+    ? (state.board?.province?.clock.activeRole ?? state.activeTurnRole)
+    : state.activeTurnRole;
   function visibleFields(prompt: VisiblePrompt, context = prompt.context) {
+    let projected = projectPromptContext(prompt.kind, context, {
+      isProvince,
+      viewerRole,
+      promptRole: prompt.role,
+      ...(phasingRole !== undefined ? { phasingRole, activeTurnRole: phasingRole } : {}),
+    });
+    if (isProvince) {
+      if (
+        phasingRole !== undefined &&
+        viewerRole !== phasingRole &&
+        (prompt.kind === "missions.chooseTarget" ||
+          prompt.kind === "event.chooseOption" ||
+          prompt.kind === "event.chooseForce")
+      ) {
+        const redacted: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(projected)) {
+          if (!NON_PHASING_CHOOSER_PRIVATE_KEYS.has(k)) {
+            redacted[k] = v;
+          }
+        }
+        projected = redacted;
+      } else if (prompt.kind === "opcombat.engage" && projected["source"] === "squad" && "attackerIds" in projected) {
+        const { attackerIds: _omit, ...rest } = projected;
+        projected = rest;
+      }
+    }
     return {
-      context: projectPromptContext(prompt.kind, context, { isProvince, viewerRole, promptRole: prompt.role }),
+      context: projected,
       ...(isProvince && prompt.draftResumeKey !== undefined && { draftResumeKey: prompt.draftResumeKey }),
     };
   }
@@ -77,7 +118,11 @@ export function projectPrompts(
           const remainingArrivals = Object.values(state.board.operatives)
             .filter(op => op.role === viewerRole && op.lane === "in_transit" &&
               !op.movedThisSegment && !aboard.has(op.id))
-            .sort((a, b) => compareOrdinal(a.id, b.id))
+            .sort((a, b) =>
+              isProvince
+                ? (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0) || compareOrdinal(a.id, b.id)
+                : compareOrdinal(a.id, b.id),
+            )
             .map(op => ({ operativeId: op.id, lane: op.lane, transportId: op.transportId }));
           if (remainingArrivals.length) context = { ...context, remainingArrivals };
         }

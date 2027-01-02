@@ -1,9 +1,11 @@
 import type { PublicCatalog } from "./catalog.js";
 import { compareOrdinal } from "./canonical.js";
+import { resolveCharacterDef, type CharacterCatalog } from "./character-resolve.js";
 import type { Role } from "./ids.js";
 import type { StarSystemBoardState } from "./state.js";
 
-type FlightData = Pick<PublicCatalog, "characters" | "transports" | "possessions">;
+type FlightData = Pick<PublicCatalog, "characters" | "transports" | "possessions" | "substituteTemplates"> &
+  Pick<CharacterCatalog, "allCharacterDefsById">;
 
 // The private projected manifest and the movement frame must allocate exactly
 // the same seats. Only historical command prompts omit the equipment profile.
@@ -13,9 +15,14 @@ export function planOrbitalArrival(
   data: FlightData,
   profile?: PublicCatalog["ruleset"]["corrections"]["possessionClassification"],
 ) {
+  const isProvince = board.province !== undefined;
   const waiting = Object.values(board.operatives)
     .filter(op => op.role === role && op.lane === "in_transit" && !op.movedThisSegment)
-    .sort((a, b) => compareOrdinal(a.id, b.id));
+    .sort((a, b) =>
+      isProvince
+        ? (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0) || compareOrdinal(a.id, b.id)
+        : compareOrdinal(a.id, b.id),
+    );
   const first = waiting[0];
   if (!first) return null;
   const extraSeats = new Map<string, number>();
@@ -35,7 +42,10 @@ export function planOrbitalArrival(
     const trId = pilot.transportId;
     if (!trId) return [];
     const available = (data.transports.find(t => t.id === trId)?.passengers ?? 2) - seats(pilot.id);
-    const navigation = data.characters.find(c => c.id === pilot.id)?.navigation ?? 0;
+    const charDef = isProvince
+      ? resolveCharacterDef(data, pilot)
+      : data.characters.find(c => c.id === pilot.id);
+    const navigation = charDef?.navigation ?? 0;
     if (available < 0 || navigation < 1) {
       if (profile !== undefined) grounded.push(trId);
       return [];
