@@ -80,6 +80,7 @@ import {
   SEARCH_COLUMNS,
 } from "../../../engine/rules/queries/tables/search.js";
 import { buildOrbitalDetectionProfile } from "../../../engine/rules/province/orbital-detection.js";
+import { OPERATIVE_CRT_COLUMNS } from "../../../engine/rules/tables/operative-crt.js";
 import { createOracleEvidenceCollector } from "./oracle-evidence-recorder.js";
 
 const SUITE_ID = "province-hq-transactions.test.ts";
@@ -1493,9 +1494,8 @@ function fillSearchTable(value: string | number): Record<string, string | number
 }
 
 function fillOperativeCrt(value: string): Record<string, string> {
-  const cols = ["-7", "-6", "-5", "-4", "-3", "-2", "-1", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"];
   return Object.fromEntries(
-    cols.flatMap((col) => [1, 2, 3, 4, 5, 6].map((d) => [`${col}:${d}`, value])),
+    OPERATIVE_CRT_COLUMNS.flatMap((col) => [1, 2, 3, 4, 5, 6].map((d) => [`${col}:${d}`, value])),
   );
 }
 
@@ -2756,12 +2756,9 @@ test("T2-ORC-HQ-044: Live covert courier snapshotted profile and departure/arriv
     // Successful Active Break-Off on BOTH departure and arrival (active & inactive = 6 guarantees break-off success)
     const fixOk = buildLiveHqFixture({
       detectionOverride: "D*",
-      breakOffOverride: {
-        "active:0": 6, "inactive:0": 6,
-        "active:1": 6, "inactive:1": 6,
-        "active:2": 6, "inactive:2": 6,
-        "active:-1": 6, "inactive:-1": 6,
-      },
+      breakOffOverride: Object.fromEntries(
+        OPERATIVE_CRT_COLUMNS.flatMap((col) => [[`active:${col}`, 6], [`inactive:${col}`, 6]]),
+      ),
       operativeCrtOverride: fillOperativeCrt("0/2"),
     });
     const withFleets = patchBoard(fixOk.state, { units: { u_orb_o: fleetOrigin, u_orb_d: fleetDest } });
@@ -2788,10 +2785,12 @@ test("T2-ORC-HQ-044: Live covert courier snapshotted profile and departure/arriv
     assert.equal(getHq(afterArr).locationEnvironId, ENV_DEST_URBAN);
     assert.equal(getHqCounters(afterArr).courier, 4); // +1 arrival detection + 1 arrival break-off
 
-    // Failed Active Break-Off ("active:0": 0 -> always fails break-off -> CRT "0/2" destroys courier) with 0 unauthorized prompts!
+    // Failed Active Break-Off ("active:<col>": 0 -> always fails break-off -> CRT "0/2" destroys courier) with 0 unauthorized prompts!
     const fixFail = buildLiveHqFixture({
       detectionOverride: "D*",
-      breakOffOverride: { "active:0": 0, "active:1": 0, "active:2": 0, "active:-1": 0 },
+      breakOffOverride: Object.fromEntries(
+        OPERATIVE_CRT_COLUMNS.map((col) => [`active:${col}`, 0]),
+      ),
       operativeCrtOverride: fillOperativeCrt("0/2"),
     });
     const withFleetsFail = patchBoard(fixFail.state, { units: { u_orb_o: fleetOrigin, u_orb_d: fleetDest } });
@@ -3782,7 +3781,7 @@ test("T2-ORC-HQ-058: Live HQ transit save/import/replay preserves transit state,
     // Export scv3 save & import into fresh LocalGameHost
     const saveBlob = host.exportScv3Save({
       slotId: "hq_transit_58",
-      publicationId: "pub_hq_58",
+      publicationId: "pub_hq_transit_58_01",
       generation: 1,
     });
     const restored = new LocalGameHost(fix.state, { kernel: fix.kernel });
