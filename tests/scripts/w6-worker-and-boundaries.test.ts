@@ -173,6 +173,11 @@ test("virtual:starcell-campaign-public strips private scenario startingForces an
   assert.ok(legacyCode !== null && legacyCode.includes("export const BUNDLED_CAMPAIGN_PACK ="));
 });
 
+test("production engine/rules and engine/ui pass checkRawCatalogCharacterLookups with 0 violations", () => {
+  const violations = checkRawCatalogCharacterLookups(process.cwd());
+  assert.deepEqual(violations, []);
+});
+
 test("checkRawCatalogCharacterLookups flags raw runtime-ID lookups while allowing substitute-aware resolution", (t) => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-w6-raw-chars-"));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));

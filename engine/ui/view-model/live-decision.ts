@@ -259,7 +259,7 @@ export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvel
         if (!bytes || bytes.length > MAX_PUBLIC_PAYLOAD_BINARY_BYTES || bytesToBase64(bytes) !== wire.publicPayload ||
             sha256Hex(bytes) !== header.publicPayloadDigest) return null;
         return { formatVersion: 1, provinceEnvelope: raw,
-          hostBlob: { formatVersion: 1, encoded: raw, checksum: header.publicPayloadDigest } };
+          hostBlob: { formatVersion: 1, encoded: raw, checksum: sha256Hex(raw) } };
       }
       if (wire.privateBlock !== null || !wire.publicPayload.startsWith("scv2:") ||
           sha256Hex(wire.publicPayload) !== header.publicPayloadDigest) return null;

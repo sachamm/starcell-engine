@@ -119,14 +119,17 @@ export async function saveGameToSlot(params: {
     previousPayload = null;
   }
   let released = metadata;
+  let wrotePayload = false;
   try {
     if (persistence.captureSlotSnapshot) {
       const snapshot = await persistence.captureSlotSnapshot(metadata);
       released = snapshot.metadata;
       storage.setItem(slotKey, snapshot.payload);
+      wrotePayload = true;
     } else {
       const saveRes = await persistence.saveToLocalSlot(slotKey, storage);
       if (!saveRes.ok) return saveRes;
+      wrotePayload = true;
     }
     const existing = listSaveSlotMetadata(storage).filter((m) => m.slotId !== metadata.slotId);
     writeSaveSlotIndex(storage, [released, ...existing]);
@@ -134,19 +137,34 @@ export async function saveGameToSlot(params: {
   } catch (e) {
     if (e instanceof Error && e.message === "Save cancelled")
       return { ok: false, code: "STORAGE_UNAVAILABLE", message: e.message, offerExport: false };
-    try {
-      if (previousPayload !== null) {
-        storage.setItem(slotKey, previousPayload);
-      } else {
-        storage.removeItem?.(slotKey);
+    if (wrotePayload) {
+      try {
+        if (previousPayload !== null) {
+          storage.setItem(slotKey, previousPayload);
+        } else {
+          storage.removeItem?.(slotKey);
+        }
+      } catch {
+        // Ignore rollback cleanup failure when storage quota is exhausted.
       }
-    } catch {
-      // Ignore rollback cleanup failure when storage quota is exhausted.
+    }
+    const isQuota =
+      e instanceof Error &&
+      (e.name === "QuotaExceededError" ||
+        e.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+        /quota/i.test(e.message));
+    if (isQuota) {
+      return {
+        ok: false,
+        code: "QUOTA_EXCEEDED",
+        message: "Save slot index could not be updated (storage full). Try deleting an older slot or exporting.",
+        offerExport: true,
+      };
     }
     return {
       ok: false,
-      code: "QUOTA_EXCEEDED",
-      message: "Save slot index could not be updated (storage full). Try deleting an older slot or exporting.",
+      code: "STORAGE_UNAVAILABLE",
+      message: "Save failed: unable to write to browser storage. Use Export Save to download your snapshot.",
       offerExport: true,
     };
   }
