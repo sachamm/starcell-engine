@@ -335,21 +335,117 @@ export function checkImmediateProvinceVictory(state: GameState, context: RuleCon
   const outcome = evaluateProvinceVictory(state, context, "immediate");
   if (!outcome) return null;
   const provinceBoard = board as ProvinceBoard;
+  // Drain frame-dependent mission deck zones before clearing frameStack so
+  // DECK_STRANDED_RESOLVING_CARDS cannot fire on mid-mission immediate victory.
+  let nextActionDeck = state.actionDeck;
+  if (nextActionDeck !== undefined) {
+    const stranded: string[] = [...nextActionDeck.resolving];
+    const batchKeys = Object.keys(nextActionDeck.reservedBonusBatches);
+    for (const key of batchKeys) {
+      const cards = nextActionDeck.reservedBonusBatches[key];
+      if (cards !== undefined && cards.length > 0) stranded.push(...cards);
+    }
+    if (stranded.length > 0 || batchKeys.length > 0) {
+      nextActionDeck = {
+        ...nextActionDeck,
+        discardPile: [...nextActionDeck.discardPile, ...stranded],
+        resolving: [],
+        reservedBonusBatches: {},
+      };
+    }
+  }
+  const pendingOps = new Set<string>();
+  const pendingTransports = new Set<string>();
+  for (const r of ["insurgent", "hegemony"] as const) {
+    const roster = provinceBoard.province.pendingOffMapEntryByRole?.[r];
+    if (!roster) continue;
+    for (const id of roster.operativeIds ?? []) pendingOps.add(id);
+    for (const id of roster.heldOperativeIds ?? []) pendingOps.add(id);
+    for (const id of roster.transportIds ?? []) pendingTransports.add(id);
+    for (const id of roster.heldTransportIds ?? []) pendingTransports.add(id);
+  }
+  const nextUnits = { ...provinceBoard.units };
+  const nextPool = provinceBoard.province.economy?.poolRemainingByTemplate
+    ? { ...provinceBoard.province.economy.poolRemainingByTemplate }
+    : undefined;
+  let unitsChanged = false;
+  for (const [uid, u] of Object.entries(nextUnits)) {
+    if (u.status !== "in_transit") continue;
+    unitsChanged = true;
+    nextUnits[uid] = {
+      ...u,
+      status: "pool",
+      environId: null,
+      originEnvironId: null,
+      planetId: null,
+      driftSystemId: null,
+      orbitalStackKind: null,
+      carrierUnitId: null,
+    };
+    if (nextPool !== undefined) {
+      nextPool[u.templateId] = (nextPool[u.templateId] ?? 0) + 1;
+    }
+  }
+  const nextOperatives = { ...provinceBoard.operatives };
+  let opsChanged = false;
+  for (const [oid, op] of Object.entries(nextOperatives)) {
+    if (op.lane !== "in_transit" || pendingOps.has(oid)) continue;
+    opsChanged = true;
+    nextOperatives[oid] = {
+      ...op,
+      lane: "reserve",
+      environId: null,
+      planetId: null,
+      driftSystemId: null,
+      orbitalStackKind: null,
+      transportId: null,
+      currentMilitaryUnitId: null,
+    };
+  }
+  const nextTransports = { ...provinceBoard.transports };
+  let transportsChanged = false;
+  for (const [tid, tr] of Object.entries(nextTransports)) {
+    if (tr.zone !== "in_transit" || pendingTransports.has(tid)) continue;
+    transportsChanged = true;
+    nextTransports[tid] = {
+      ...tr,
+      zone: "deck",
+      environId: null,
+      planetId: null,
+      driftSystemId: null,
+      ownerOperativeId: null,
+      currentMilitaryUnitId: null,
+    };
+  }
+  const cleanedBoard: ProvinceBoard = {
+    ...provinceBoard,
+    ...(unitsChanged ? { units: nextUnits } : {}),
+    ...(opsChanged ? { operatives: nextOperatives } : {}),
+    ...(transportsChanged ? { transports: nextTransports } : {}),
+    outcome,
+    province: {
+      ...provinceBoard.province,
+      ...(unitsChanged && nextPool !== undefined && provinceBoard.province.economy
+        ? {
+            economy: {
+              ...provinceBoard.province.economy,
+              poolRemainingByTemplate: nextPool,
+              unitPoolRemaining: nextPool,
+            },
+          }
+        : {}),
+      clock: {
+        ...provinceBoard.province.clock,
+        phase: "game_over",
+        strategicStage: "game_over",
+        interruptStack: [],
+      },
+    },
+  };
   return {
     state: {
-      ...sync(state, {
-        ...provinceBoard,
-        outcome,
-        province: {
-          ...provinceBoard.province,
-          clock: {
-            ...provinceBoard.province.clock,
-            phase: "game_over",
-            strategicStage: "game_over",
-            interruptStack: [],
-          },
-        },
-      }),
+      ...sync(state, cleanedBoard),
+      ...(nextActionDeck !== undefined ? { actionDeck: nextActionDeck } : {}),
       frameStack: [],
       activeDecisionWindow: null,
       pendingDecisions: [],

@@ -17,8 +17,12 @@ import {
   handleProvinceTurnEconomyFrame,
   recordProvinceUnitElimination,
 } from "../../../engine/rules/province/economy.js";
+import { checkStateInvariants } from "../../../engine/core/invariants.js";
 import { composeProvinceKernel } from "../../../engine/rules/province/kernel.js";
-import { handleProvinceControlCheckpointFrame } from "../../../engine/rules/province/phase-driver.js";
+import {
+  checkImmediateProvinceVictory,
+  handleProvinceControlCheckpointFrame,
+} from "../../../engine/rules/province/phase-driver.js";
 import { createProvinceInitialState } from "../../../engine/rules/province/session.js";
 import { handleProvinceSetupStageFrame } from "../../../engine/rules/province/setup-frame.js";
 import { handleProvinceSpaceCombatFrame } from "../../../engine/rules/province/space-combat.js";
@@ -925,4 +929,93 @@ test("P2-10: forward-model enumerates feasible two-unit split-destination deploy
   };
   const sampled = space.sample(rng);
   assert.equal(space.contains(sampled), true);
+});
+
+test("P1-8b: checkImmediateProvinceVictory drains stranded mission actionDeck cards and passes invariants", () => {
+  const ast: VictoryConditionAstDef = {
+    instantPredicates: [
+      {
+        id: "heg_zero_ins_units",
+        winner: "hegemony",
+        evaluationWindow: "immediate",
+        condition: { kind: "active_military_unit_count", role: "insurgent", op: "eq", count: 0 },
+      },
+    ],
+    terminalPrecedence: ["heg_zero_ins_units"],
+  };
+  const { campaign, scenario, ruleset } = buildCombatCampaign(ast);
+  const compiled = compileRuleset(ruleset);
+  const baseState = createProvinceInitialState({ campaign, scenarioId: scenario.id, seed: 19 });
+  const baseBoard = baseState.board as ProvinceBoard;
+  const deck = baseState.actionDeck!;
+  const resolvingCard = deck.drawPile[0]!;
+  const bonusCard = deck.drawPile[1]!;
+  const remainingDraw = deck.drawPile.slice(2);
+  const envId = Object.keys(baseBoard.environs)[0]!;
+  const stateWithMissionDeck: GameState = {
+    ...baseState,
+    turn: 2,
+    activeTurnRole: "hegemony",
+    phase: "active_missions",
+    actionDeck: {
+      drawPile: remainingDraw,
+      discardPile: deck.discardPile,
+      resolving: [resolvingCard],
+      reservedBonusBatches: { batch_1: [bonusCard] },
+    },
+    frameStack: [
+      {
+        kind: "mission_environ",
+        frameId: "mission_env_1",
+        phasingRole: "hegemony",
+        environId: envId,
+        remainingGroupIds: [],
+        drawLimit: 2,
+        drawCount: 1,
+        stopReason: null,
+        bonusEligible: true,
+        seenEventIds: [],
+        resolvedConflictGroups: [],
+      },
+    ],
+    board: {
+      ...baseBoard,
+      activeTurnPhase: "active_missions",
+      units: Object.fromEntries(
+        Object.entries(baseBoard.units).filter(([, u]) => u.role !== "insurgent"),
+      ),
+      province: {
+        ...baseBoard.province,
+        clock: {
+          ...baseBoard.province.clock,
+          gameTurn: 2,
+          strategicStage: "player_turn",
+          turnSlot: 2,
+          activeRole: "hegemony",
+          phase: "active_missions",
+          segment: "hegemony_turn",
+          interruptStack: [],
+        },
+      },
+    },
+  };
+
+  const res = checkImmediateProvinceVictory(stateWithMissionDeck, { campaign, ruleset: compiled });
+  assert.ok(res !== null, "Expected immediate victory to trigger");
+  assert.equal(res.step.kind, "terminal");
+  assert.equal(res.state.frameStack?.length ?? 0, 0);
+  assert.deepEqual(res.state.actionDeck?.resolving, []);
+  assert.deepEqual(res.state.actionDeck?.reservedBonusBatches, {});
+  assert.ok(res.state.actionDeck?.discardPile.includes(resolvingCard));
+  assert.ok(res.state.actionDeck?.discardPile.includes(bonusCard));
+
+  const inv = checkStateInvariants(res.state, {
+    expectedDeckMultiset: [
+      ...deck.drawPile,
+      ...deck.discardPile,
+      ...deck.resolving,
+      ...Object.values(deck.reservedBonusBatches).flat(),
+    ],
+  });
+  assert.equal(inv.ok, true, `Expected clean invariants after immediate victory, got: ${JSON.stringify(inv.ok ? [] : inv.violations)}`);
 });
